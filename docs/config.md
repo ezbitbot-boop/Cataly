@@ -460,8 +460,9 @@ request of is read whole from the session's file and posted in the room the mess
 split into parts as Cataly's own answers are, also when the turn made a report. A message that
 waits (the work session is in a dialog, or busy) goes with the turn that takes it in. When one
 turn takes in messages from several rooms (its own thread included), its final message answers
-the newest one; a turn that ends without a final message answers none of them. The messages are
-kept in the store until their answer is posted: an answer whose post a hub restart cut short is
+the newest one; a turn that ends without a final message answers none of them. When OMP starts
+another turn for a background result, that turn follows the work session's usual posting rules.
+The messages are kept in the store until their answer is posted: an answer whose post a hub restart cut short is
 posted after the restart, and a turn the restart cut short answers nothing (the next turn, started
 by anything else, answers where its words always go). These messages owe no reply from Cataly: no
 reminder comes when the work session stays silent, and one not taken in within a day is

@@ -68,6 +68,123 @@ fn desk_working(hub: &TestHub) {
     });
 }
 
+/// Only the answer to the category request goes back to its room. Once that turn ends, OMP's
+/// background results belong to the work thread, including after the same session resumes.
+#[test]
+fn a_work_sessions_background_results_go_to_its_thread_after_a_category_reply() {
+    for (source, results, restart) in [
+        ("kickoff", &["BG_KICKOFF"][..], false),
+        ("work.send", &["BG_LOCAL"][..], false),
+        ("category", &["BG_CATEGORY"][..], false),
+        ("category", &["BG_AFTER_CATEGORY"][..], false),
+        (
+            "category",
+            &["BG_CATEGORY_ONE", "BG_CATEGORY_TWO"][..],
+            false,
+        ),
+        (
+            "category",
+            &["BG_CATEGORY_ONE", "BG_CATEGORY_TWO"][..],
+            true,
+        ),
+    ] {
+        let fake = FakeDiscord::start();
+        let thread = "800000000000000301";
+        let (mut hub, file, asked) = desk_hub(&fake, thread);
+        desk_idle(&hub);
+        match source {
+            "category" => {
+                hub.fixture(
+                    "omp",
+                    "lane-answer.json",
+                    Some(&json!("DESK_FIRST").to_string()),
+                );
+                fake.say(FakeDiscord::message(CH, asked, OWNER, "start the backup"));
+                fake.wait(WAIT, |f| posts_with(f, CH, "DESK_FIRST").pop());
+                desk_idle(&hub);
+                assert_eq!(replies_to(&fake, CH, "DESK_FIRST"), [asked.to_string()]);
+            }
+            "work.send" => local_turn(&hub, &fake, &[thread], "WS_FIRST"),
+            _ => {}
+        }
+
+        let key = hub.json(&["status", "work", "--all", "--json"])[0]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        for (index, &result) in results.iter().enumerate() {
+            if restart && index == 1 {
+                assert!(hub.stop().success());
+                hub.start();
+                ready(&hub);
+                desk_idle(&hub);
+            }
+            hub.fixture(
+                "omp",
+                &format!("background-{key}"),
+                Some(&json!(result).to_string()),
+            );
+            in_file(&hub, &file, result);
+            fake.wait(WAIT, |f| {
+                f.bot_messages(thread)
+                    .into_iter()
+                    .find(|m| m["content"] == result)
+            });
+            desk_idle(&hub);
+        }
+        assert!(hub.stop().success());
+        for &result in results {
+            assert_eq!(posts_with(&fake, CH, result), Vec::<String>::new());
+            assert_eq!(
+                posts_with(&fake, thread, result),
+                [result],
+                "{source}, restart={restart}"
+            );
+        }
+        assert_eq!(
+            posts_with(&fake, thread, "DESK_FIRST"),
+            Vec::<String>::new()
+        );
+    }
+}
+
+/// An untagged lead steer doesn't take the category's reply or make a duplicate in the work thread.
+#[test]
+fn a_category_answer_with_a_work_send_steer_is_only_posted_to_its_request() {
+    let fake = FakeDiscord::start();
+    let thread = "800000000000000303";
+    let (mut hub, file, asked) = desk_hub(&fake, thread);
+    desk_idle(&hub);
+    hub.fixture(
+        "omp",
+        "lane-answer.json",
+        Some(&json!("ONE_RESPONSE").to_string()),
+    );
+    hub.fixture("omp", "hold", Some("DESK_HOLD"));
+    hub.fixture("omp", "hold-busy", Some(""));
+    fake.say(FakeDiscord::message(CH, asked, OWNER, "DESK_HOLD question"));
+    in_file(&hub, &file, "DESK_HOLD");
+    desk_working(&hub);
+    let detail = "Please include one more detail please";
+    hub.call(
+        "lane",
+        json!({"op": "send", "key": "w-3", "text": detail,
+        "steer": true, "id": "review-steer"}),
+    )
+    .unwrap();
+    in_file(&hub, &file, detail);
+    hub.fixture("omp", "release", Some(""));
+    fake.wait(WAIT, |f| posts_with(f, CH, "ONE_RESPONSE").pop());
+    desk_idle(&hub);
+    local_turn(&hub, &fake, &[thread], "AFTER_MIXED_TURN");
+    assert!(hub.stop().success());
+    assert_eq!(replies_to(&fake, CH, "ONE_RESPONSE"), [asked.to_string()]);
+    assert_eq!(
+        posts_with(&fake, thread, "ONE_RESPONSE"),
+        Vec::<String>::new()
+    );
+}
+
 /// A steer that enters a running turn is answered as before: the final message replies to the
 /// last request, not twice or against a boundary that doesn't exist.
 #[test]

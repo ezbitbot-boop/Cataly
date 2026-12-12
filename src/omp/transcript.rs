@@ -1793,9 +1793,8 @@ fn replies_from_entries(
                 offsets.remember(tag, ReplyPosition::Request(request.offset));
                 return Reply::Pending;
             }
-            if takes_answer(rest, prefix)
-                || turn.iter().any(|e| e.user && takes_answer(&e.text, prefix))
-            {
+            let inputs = entries.get(at..at + answer + 1).unwrap_or_default();
+            if latest_reply_request(inputs, prefix, bounds).is_some_and(|latest| latest != tag) {
                 offsets.tags.remove(tag);
                 return Reply::Joined;
             }
@@ -1834,14 +1833,20 @@ fn boundary_positions(
             if bounds.starts.contains(id) {
                 starts.push(at);
             }
-            if let Some(outcome) = bounds.ends.get(id)
-                && *outcome != TurnBoundary::Continued
-            {
-                ends.push((at, *outcome));
+            if let Some(outcome) = run_end_at(entry, bounds) {
+                ends.push((at, outcome));
             }
         }
     }
     (starts, ends)
+}
+
+fn run_end_at(entry: &Said, bounds: &AnswerBounds) -> Option<TurnBoundary> {
+    bounds
+        .ends
+        .get(entry.id.as_deref()?)
+        .copied()
+        .filter(|&outcome| outcome != TurnBoundary::Continued)
 }
 
 /// Don't read across a failed loop before OMP proves it continued. The reply reader can see the
@@ -1878,15 +1883,33 @@ fn handed_for_tool(rest: &str, line: &str) -> bool {
     rest.lines().any(|l| l.trim_end() == line)
 }
 
-/// Whether `text` carries a request of `prefix` that the turn's final message answers: a hand-off
-/// (its tag starts a line followed by [`REQUEST_FROM_OWNER`], as the envelope puts it; a reminder
-/// or recap only names a tag) not handed for the lead's tool.
-fn takes_answer(text: &str, prefix: &str) -> bool {
-    answered_tags(text, prefix).next().is_some()
+/// The latest request a final message answers, or none when its turn had no eligible request.
+///
+/// | Entry read backwards before the assistant message | Decision |
+/// | --- | --- |
+/// | Recorded process start or finished run (including failure) | Stop; no older request counts. |
+/// | Owner's relay hand-off for a final reply | Use its last eligible request tag. |
+/// | Untagged `work.send` steer, tool answer hand-off, background input, or continued loop | Keep looking. |
+///
+/// The relay selects the reply with this rule; the work thread omits words only when the
+/// same rule selects an external room.
+fn latest_reply_request<'a>(
+    entries: &'a [Said],
+    prefix: &'a str,
+    bounds: &AnswerBounds,
+) -> Option<&'a str> {
+    entries
+        .iter()
+        .rev()
+        .take_while(|e| {
+            run_end_at(e, bounds).is_none()
+                && e.id.as_ref().is_none_or(|id| !bounds.starts.contains(id))
+        })
+        .filter(|e| e.user)
+        .find_map(|e| answered_tags(&e.text, prefix).last())
 }
 
-/// The tags of the requests of `prefix` in `text` that a turn's final message answers
-/// ([`takes_answer`]).
+/// Final-reply tags on an envelope line, excluding quoted text, recaps and tool answers.
 fn answered_tags<'a>(text: &'a str, prefix: &'a str) -> impl Iterator<Item = &'a str> {
     let mut at = 0;
     text.split_inclusive('\n').filter_map(move |line| {
@@ -1907,32 +1930,31 @@ fn answered_tags<'a>(text: &'a str, prefix: &'a str) -> impl Iterator<Item = &'a
 
 /// Whether the turn containing `message` took a request of `prefix` from a room other than
 /// `own` as its latest input, so that request's relay posts the turn's final message as its
-/// answer ([`replies`]). Only the newest 8 MiB of `path` are read.
+/// answer ([`replies`]). Do not carry a request across a recorded run end or process start:
+/// an autonomous run after that uses the work session's own destination. Only the newest
+/// 8 MiB of `path` are read.
 pub(crate) fn takes_request(
     path: &Path,
     message: &AssistantMessage,
     prefix: &str,
     own: Option<&str>,
+    bounds: &AnswerBounds,
 ) -> Result<bool> {
     let entries = recent_messages(path)?;
     let Some((end, _)) = find_assistant(&entries, message) else {
         return Ok(false);
     };
-    let Some(input) = entries
-        .get(..end)
-        .and_then(|e| e.iter().rev().find(|e| e.user))
-    else {
-        return Ok(false);
-    };
-    Ok(answered_tags(&input.text, prefix)
-        .last()
-        .is_some_and(|tag| {
-            let room = tag
-                .get(prefix.len()..)
-                .and_then(|t| t.split_once('/'))
-                .map(|(room, _)| room);
-            room.is_some() && room != own
-        }))
+    Ok(
+        latest_reply_request(entries.get(..end).unwrap_or_default(), prefix, bounds).is_some_and(
+            |tag| {
+                let room = tag
+                    .get(prefix.len()..)
+                    .and_then(|t| t.split_once('/'))
+                    .map(|(room, _)| room);
+                room.is_some() && room != own
+            },
+        ),
+    )
 }
 
 fn recent_messages(path: &Path) -> Result<Vec<Said>> {

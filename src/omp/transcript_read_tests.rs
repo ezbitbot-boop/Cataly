@@ -5,6 +5,71 @@ use super::*;
 use serde_json::json;
 use std::io::Write as _;
 
+#[test]
+fn reply_destination_matches_the_rule_table_for_three_entries() {
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        Owner,
+        WorkThread,
+        LeadSteer,
+        Background,
+        RunEnd,
+        Restart,
+    }
+    use Step::{Background, LeadSteer, Owner, Restart, RunEnd, WorkThread};
+    let kinds = [Owner, WorkThread, LeadSteer, Background, RunEnd, Restart];
+    for sequence in kinds.into_iter().flat_map(|a| {
+        kinds
+            .into_iter()
+            .flat_map(move |b| kinds.into_iter().map(move |c| [a, b, c]))
+    }) {
+        // Reference: advance through the run, replacing the active request for a tagged
+        // hand-off, and clearing it only when OMP or the host records that the run is over.
+        let mut expected = None;
+        let mut bounds = AnswerBounds::default();
+        let mut entries = Vec::new();
+        for (i, step) in sequence.into_iter().enumerate() {
+            let id = i.to_string();
+            let line = match step {
+                Owner | WorkThread => {
+                    let (tag, text) = if matches!(step, Owner) {
+                        ("[d category/1]", "Which result?")
+                    } else {
+                        ("[d work/2]", "In the work thread")
+                    };
+                    expected = Some(tag);
+                    json!({"type":"message","id":id,"message":{"role":"user",
+                        "content":format!("{tag}{REQUEST_FROM_OWNER}, room r\n> {text}")}})
+                }
+                LeadSteer => json!({"type":"message","id":id,"message":{
+                    "role":"user","content":"[cataly:9] from cataly\nAdd one detail"}}),
+                Background => json!({"type":"custom_message","id":id,
+                    "customType":"async-result","content":"A job finished."}),
+                RunEnd => {
+                    expected = None;
+                    bounds
+                        .ends
+                        .insert(id.clone(), TurnBoundary::EndedWithoutAnswer);
+                    json!({"type":"message","id":id,"message":{
+                        "role":"assistant","content":[],"stopReason":"aborted"}})
+                }
+                Restart => {
+                    expected = None;
+                    bounds.starts.push(id.clone());
+                    json!({"type":"message","id":id,"message":{
+                        "role":"assistant","content":[],"stopReason":"toolUse"}})
+                }
+            };
+            entries.extend(said(&line, 0));
+        }
+        assert_eq!(
+            latest_reply_request(&entries, "[d ", &bounds),
+            expected,
+            "{sequence:?}"
+        );
+    }
+}
+
 /// A number sequence that is the same on every run.
 struct Dice(u64);
 

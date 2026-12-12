@@ -58,6 +58,15 @@ impl<R: Runtime> Lanes<R> {
         let (Some(file), Some(message)) = (rec.session_file.clone(), message) else {
             return false;
         };
+        let journal = file.clone();
+        let Ok(bounds) = self
+            .env
+            .store
+            .read(move |r| r.answer_bounds(&journal))
+            .await
+        else {
+            return false;
+        };
         let own = rec.discord_thread().map(str::to_string);
         let prefix = format!("[{} ", crate::relay::discord::intake::NAME);
         tokio::task::spawn_blocking(move || {
@@ -66,6 +75,7 @@ impl<R: Runtime> Lanes<R> {
                 &message,
                 &prefix,
                 own.as_deref(),
+                &bounds,
             )
             .unwrap_or(false)
         })
