@@ -294,10 +294,11 @@ pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Res
         let some_threads = hub.config().lead_takes_some_lane_threads();
         for e in page.iter().filter(|e| !e.dry) {
             // An alert's subject is its work session: Cataly's thread or not, by its category.
-            let cataly_threads = some_threads
-                && e.kind == EventKind::LaneAlert.name()
-                && hub.lanes.cataly_takes_lane(&e.subject).await;
-            if !routed(e, cataly_threads) {
+            let to_lead = routed(e, false)
+                || (some_threads
+                    && e.kind == EventKind::LaneAlert.name()
+                    && hub.lanes.cataly_takes_lane(&e.subject).await);
+            if !to_lead {
                 continue;
             }
             // A store read or inbox write that failed may pass: retry under the same identity

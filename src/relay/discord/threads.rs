@@ -25,6 +25,8 @@ const OLD_WORDS: [&str; 3] = ["[working] ", "[waiting] ", "[done] "];
 /// How long a room's category, once read, is used without reading it again: a channel moved to
 /// another category counts there after this long at most.
 const CATEGORY_FRESH: Duration = Duration::from_mins(10);
+/// How long a room's category is used after a failed read, before it is read again.
+const CATEGORY_RETRY: Duration = Duration::from_mins(1);
 /// Rooms whose category is kept; a full cache starts over.
 const CATEGORIES_MAX: usize = 512;
 
@@ -35,7 +37,7 @@ pub(crate) struct DiscordThreads {
     config: watch::Receiver<Arc<Config>>,
     rest: MakeRest,
     found: Mutex<Option<Found>>,
-    /// Room -> when its category was read, and the category.
+    /// Room -> until when its category is used without reading it again, and the category.
     categories: Mutex<HashMap<Snowflake, (Instant, Option<Snowflake>)>>,
 }
 
@@ -247,7 +249,7 @@ impl DiscordThreads {
     }
 
     /// [`Threads::category`]: read from Discord at most every [`CATEGORY_FRESH`]. A failed read
-    /// keeps the category read before, else gives `None`.
+    /// keeps the category read before, else gives `None`, for [`CATEGORY_RETRY`].
     async fn category_now(&self, room: &str) -> Option<Snowflake> {
         let room = Snowflake::parse(room)?;
         let kept = self
@@ -256,13 +258,14 @@ impl DiscordThreads {
             .unwrap_or_else(PoisonError::into_inner)
             .get(&room)
             .copied();
-        if let Some((at, category)) = kept
-            && at.elapsed() < CATEGORY_FRESH
+        if let Some((until, category)) = kept
+            && Instant::now() < until
         {
             return category;
         }
-        let Ok(found) = self.read_category(room).await else {
-            return kept.and_then(|(_, category)| category);
+        let (found, fresh) = match self.read_category(room).await {
+            Ok(found) => (found, CATEGORY_FRESH),
+            Err(_) => (kept.and_then(|(_, category)| category), CATEGORY_RETRY),
         };
         let mut categories = self
             .categories
@@ -271,7 +274,7 @@ impl DiscordThreads {
         if categories.len() >= CATEGORIES_MAX && !categories.contains_key(&room) {
             categories.clear();
         }
-        categories.insert(room, (Instant::now(), found));
+        categories.insert(room, (Instant::now() + fresh, found));
         found
     }
 

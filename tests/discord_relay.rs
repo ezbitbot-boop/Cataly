@@ -1740,11 +1740,16 @@ fn a_category_decides_who_takes_its_work_threads() {
 
 /// A `[lead.categories.<id>] answer_work` hands the owner's messages in that category's channels
 /// to the open work session it names, whose turn's last words answer in the channel; Cataly does
-/// not get them. Naming a work session that is not open leaves them with Cataly.
+/// not get them. Naming a work session that is not open, or one closed since, leaves them with
+/// Cataly.
 #[test]
 fn a_category_hands_its_messages_to_its_open_work_session() {
     const CATEGORY: &str = "600000000000000900";
-    for (desk, open) in [("w-3", true), ("nobody", false)] {
+    for (desk, open, closed) in [
+        ("w-3", true, false),
+        ("nobody", false, false),
+        ("w-3", false, true),
+    ] {
         let fake = FakeDiscord::start();
         let source = "800000000000000197";
         let (mut hub, file, asked) = lane_thread_to_lead(
@@ -1754,6 +1759,17 @@ fn a_category_hands_its_messages_to_its_open_work_session() {
             &format!("[lead.categories.{CATEGORY}]\nanswer_work = \"{desk}\"\n"),
             Some(CATEGORY),
         );
+        if closed {
+            hub.call(
+                "lane",
+                json!({ "op": "close", "key": "w-3", "note": "done" }),
+            )
+            .unwrap();
+            hub.until(WAIT, || {
+                let lanes = hub.json(&["status", "work", "--all", "--json"]);
+                (lanes[0]["state"] == "closed").then_some(())
+            });
+        }
         let text = "what did the run show?";
         fake.say(FakeDiscord::message(CH, asked, OWNER, text));
         let in_lane = || {
@@ -1793,7 +1809,7 @@ fn a_category_hands_its_messages_to_its_open_work_session() {
             assert!(!in_lane());
             assert!(lane_words(&fake).is_none());
         }
-        assert!(hub.stop().success(), "{desk}");
+        assert!(hub.stop().success(), "{desk}, closed: {closed}");
     }
 }
 

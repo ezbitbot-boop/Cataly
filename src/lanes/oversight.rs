@@ -315,19 +315,29 @@ impl<R: Runtime> Lanes<R> {
     /// the hub's other posts; in Cataly's thread, or when the lane has no thread, they go to
     /// Cataly instead. A report recorded in the turn already spoke for it; one of a later turn
     /// does not. A turn that took an owner message from its category's room (`answer_work`)
-    /// answers it there, report or not ([`Lanes::answer_room`]).
+    /// answers it there, report or not ([`Lanes::answer_room`]); a silent turn still uses up the
+    /// messages it took.
     pub(super) async fn turn_words(&self, key: &str, turn: super::life::Turn) {
+        let desk = self.cfg().answers_by_work(Some(key));
+        if turn.words.is_none() && !desk {
+            return;
+        }
         let Ok((rec, _)) = self.load(key).await else {
             return;
         };
         if !rec.open() {
             return;
         }
-        if let Some(room) = self
-            .answer_room(key, rec.discord_thread(), turn.until)
-            .await
-        {
-            let text = crate::sys::secrets::mask(&turn.words);
+        let room = if desk {
+            self.answer_room(key, rec.discord_thread(), &turn).await
+        } else {
+            None
+        };
+        let Some(words) = turn.words else {
+            return;
+        };
+        if let Some(room) = room {
+            let text = crate::sys::secrets::mask(&words);
             let seed = format!("lane-answer:{key}:{}:{}", rec.run_id, turn.until);
             if let Posted::Rejected(why) | Posted::Uncertain(why) =
                 self.env.threads.post(&room, &text, &seed, &[]).await
@@ -355,14 +365,14 @@ impl<R: Runtime> Lanes<R> {
             .as_deref()
             .and_then(|t| t.strip_prefix("discord:"))
         else {
-            self.emit(lane_words(key, &turn.words, false).with("turn", "ended"));
+            self.emit(lane_words(key, &words, false).with("turn", "ended"));
             return;
         };
         if self.cataly_thread(&rec).await {
-            self.emit(to_cataly(key, &turn.words).with("turn", "ended"));
+            self.emit(to_cataly(key, &words).with("turn", "ended"));
             return;
         }
-        let text = crate::sys::secrets::mask(&turn.words);
+        let text = crate::sys::secrets::mask(&words);
         let seed = format!("lane-turn:{key}:{}:{until}", rec.run_id);
         if let Posted::Rejected(why) | Posted::Uncertain(why) =
             self.env.threads.post(thread, &text, &seed, &[]).await

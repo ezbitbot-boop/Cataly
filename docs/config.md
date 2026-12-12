@@ -455,13 +455,16 @@ kept; a room never read follows `[cataly]`. 0.2.16 and earlier refuse a config w
 `answer_work = "<key>"` in the same table hands that category's messages to a work session
 instead of Cataly: each message of yours in a channel of the category, or in a thread there that
 no work session owns, goes to the open work session `<key>` (open it yourself, with the model you
-want answering there). The last words of the turn that takes it are posted in the room the message
-came from, also when the turn made a report. When one turn takes messages from several rooms
-(its own thread included), its last words go to the room of the newest one handed to it by the
-turn's end; the rooms are kept in the store, so a turn that ends after a hub restart still
-answers there. These messages owe no reply from Cataly: no reminder comes when the work session
-stays silent. While `<key>` is not open, or is closing, Cataly takes the messages as before.
-Messages in a work session's thread follow `work_threads`, never `answer_work`.
+want answering there). The last words of the turn that takes it in are posted in the room the
+message came from, also when the turn made a report. A message that waits (the work session is in
+a dialog, or its turn ends before it is written) goes with the turn that takes it in. When one
+turn takes in messages from several rooms (its own thread included), its last words go to the
+room of the newest one; a turn that ends without words answers none of them. The rooms are kept
+in the store, so a turn that ends after a hub restart still answers there. These messages owe no
+reply from Cataly: no reminder comes when the work session stays silent. A stop word in such a
+room stops the work session's turn. While `<key>` is not open, or is closing, Cataly takes the
+messages as before. Messages in a work session's thread follow `work_threads`, never
+`answer_work`.
 
 ```toml
 [cataly.categories.100000000000000050]

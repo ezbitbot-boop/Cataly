@@ -1423,24 +1423,29 @@ impl<T: Runtime> Core<T> {
         if let Some(key) = lane {
             self.store.relay(handed).await.map_err(|e| e.to_string())?;
             self.mark_seen(&row.room, &row.message);
-            if self.discord_room(&row.room).is_some()
-                && let Err(why) = self.lanes.asked(&key, &row.room, &row.message).await
-            {
-                log::warn(
-                    "the room to answer in was not kept",
-                    &[("message", &row.message), ("error", &why)],
-                );
-            }
             let message = Message {
                 sender: "owner".into(),
                 text,
                 urgent: true,
                 owner: true,
                 identity: None,
-                request_id: Some(request_id),
+                request_id: Some(request_id.clone()),
             };
             return match self.lanes.hand_off(&key, message).await {
-                Ok(r) => self.apply(row, &r, &key).await,
+                Ok(r) => {
+                    if self.discord_room(&row.room).is_some()
+                        && let Err(why) = self
+                            .lanes
+                            .asked(&key, &row.room, &row.message, &request_id)
+                            .await
+                    {
+                        log::warn(
+                            "the room to answer in was not kept",
+                            &[("message", &row.message), ("error", &why)],
+                        );
+                    }
+                    self.apply(row, &r, &key).await
+                }
                 Err(refused) => self.hold(&row.room, &row.message, &refused).await,
             };
         }
@@ -1453,7 +1458,10 @@ impl<T: Runtime> Core<T> {
     /// must know; `None`: Cataly takes it; `Err`: the room is held. A thread one open lane names
     /// goes to that lane; two claimants hold the room (DISC-IN req. 41-42).
     async fn lane_route(&self, room: &str, text: &mut String) -> Result<Option<String>, String> {
-        let mut route = self.lanes.route(self.name, room).await;
+        // A failed read is "no work session" as before, but never hands the room to `answer_work`.
+        let owner = self.lanes.owner(self.name, room).await;
+        let read = owner.is_ok();
+        let mut route = owner.ok().flatten();
         let in_work_thread = route.is_some();
         // With `[lead] lane_threads = "lead"` the lead takes a lane's thread too, told whose it is
         // (or which lanes claim it), and passes the lane its part with `lane.send`; a
@@ -1470,13 +1478,19 @@ impl<T: Runtime> Core<T> {
         // A Discord message no work session's thread takes goes to the work session its category
         // names (`answer_work`), if open; it answers in this room with its turn's last words.
         if !in_work_thread
-            && let Some(room) = self.discord_room(room)
-            && let Some(key) = self.lanes.answer_work_for(room).await
+            && read
+            && let Some(key) = self.answer_work_for(room).await
         {
             text.push_str(ANSWER_WORK_LINE);
             return Ok(Some(key));
         }
         Ok(route.and_then(Result::ok))
+    }
+
+    /// The work session the category of Discord `room` hands its messages to (`answer_work`);
+    /// `None` on another relay.
+    async fn answer_work_for(&self, room: &str) -> Option<String> {
+        self.lanes.answer_work_for(self.discord_room(room)?).await
     }
 
     /// `room` as a Discord room, for its category; `None` on another relay.
@@ -1643,9 +1657,16 @@ impl<T: Runtime> Core<T> {
                     Ok(turn) => Aim::Work(key, turn),
                     Err(why) => Aim::None(Some(key), why),
                 },
-                Ok(None) => match stop::meant(self.lead.running_turn(), sent) {
-                    Ok(turn) => Aim::Lead(turn),
-                    Err(why) => Aim::None(None, why),
+                // A room its category hands to a work session (`answer_work`) stops that session.
+                Ok(None) => match self.answer_work_for(&row.room).await {
+                    Some(key) => match stop::meant(self.lanes.running_turn(&key), sent) {
+                        Ok(turn) => Aim::Work(key, turn),
+                        Err(why) => Aim::None(Some(key), why),
+                    },
+                    None => match stop::meant(self.lead.running_turn(), sent) {
+                        Ok(turn) => Aim::Lead(turn),
+                        Err(why) => Aim::None(None, why),
+                    },
                 },
             },
         };
