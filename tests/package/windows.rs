@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use crate::support::github::FakeGithub;
 use crate::support::release::{
@@ -85,6 +86,16 @@ fn local_dependencies_cannot_select_a_global_manager() {
     }
 }
 
+fn build_manager(tool: &Path) {
+    let built = Command::new("rustc")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/package/manager.rs"))
+        .args(["--edition=2024", "-o"])
+        .arg(tool)
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{}", text(&built));
+}
+
 #[test]
 fn npm_restarts_on_the_new_package_and_bun_leaves_the_answering_hub_alone() {
     let version = bump(V1, 1);
@@ -110,13 +121,7 @@ fn npm_restarts_on_the_new_package_and_bun_leaves_the_answering_hub_alone() {
             hub.env.push(("BUN_INSTALL".into(), home.clone()));
             (home.join("install/global/node_modules"), "bun.exe")
         };
-        let built = Command::new("rustc")
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/package/manager.rs"))
-            .args(["--edition=2024", "-o"])
-            .arg(bin.join(tool))
-            .output()
-            .unwrap();
-        assert!(built.status.success(), "{}", text(&built));
+        build_manager(&bin.join(tool));
         let exe = place(&dir.join("cataly-windows-x64"));
         github.publish(
             &format!("v{version}"),
@@ -139,7 +144,18 @@ fn npm_restarts_on_the_new_package_and_bun_leaves_the_answering_hub_alone() {
             if !npm {
                 cmd.arg("--no-restart");
             }
-            cmd.output().unwrap()
+            // The replacement hub must not keep the update command's output pipes open.
+            let (tx, rx) = std::sync::mpsc::channel();
+            let reader = std::thread::spawn(move || {
+                let _ = tx.send(cmd.output());
+            });
+            let result = rx.recv_timeout(crate::support::patience(Duration::from_secs(45)));
+            let output = result.unwrap_or_else(|e| {
+                let log = fs::read_to_string(hub.root.join("manager.log"));
+                panic!("update did not release its pipes (npm={npm}): {e}; manager: {log:?}")
+            });
+            reader.join().unwrap();
+            output.unwrap()
         };
         if npm {
             // A successful manager exit is not sufficient: an unusable image must

@@ -833,24 +833,7 @@ async fn start_and_wait(l: &Layout, paths: &Paths, version: &str, say: Say) -> R
             .map_err(|e| say.hub_not_started(&e.to_string()))?;
     }
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        use std::process::Stdio;
-
-        layout_ops::sync_runtime(l)?;
-        if l.service_marker().exists() {
-            crate::sys::service::start_registered(l)?;
-        } else {
-            std::process::Command::new(l.hub_command())
-                .arg("hub")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-                .spawn()
-                .map_err(|e| say.hub_not_started(&e.to_string()))?;
-        }
-    }
+    spawn_detached_hub(l).map_err(|err| say.hub_not_started(&err))?;
     wait_for_started_hub(paths, version, say).await
 }
 
@@ -865,25 +848,22 @@ async fn wait_for_started_hub(paths: &Paths, version: &str, say: Say) -> Result<
     Err(say.no_hub_reported(version, START_WAIT.as_secs()))
 }
 
-/// Do not give the detached hub any of the long-lived wizard's private stdio handles.
+/// Keep the wizard's and updater's pipes out of the long-lived hub. Redirecting stdio
+/// alone leaves the original inheritable handles open, so the caller never gets EOF.
 #[cfg(windows)]
-fn spawn_onboarding_hub(layout: &Layout) -> Result<(), String> {
+fn spawn_detached_hub(layout: &Layout) -> Result<(), String> {
     layout_ops::sync_runtime(layout)?;
     let (binary, arg) = if layout.service_marker().exists() {
-        // The facade reads the registered startup environment. Start it without the wizard's
-        // handles, so its child cannot inherit them either.
+        // The installed command loads the registered environment before starting its child.
         (layout.installed_command(), crate::sys::service::STARTUP_ARG)
     } else {
         (layout.hub_command(), "hub")
     };
-    spawn_onboarding(&binary, arg).map(drop)
+    spawn_detached(&binary, arg).map(drop)
 }
 
 #[cfg(windows)]
-fn spawn_onboarding(
-    binary: &Path,
-    arg: &str,
-) -> Result<winsafe::guard::CloseHandlePiGuard, String> {
+fn spawn_detached(binary: &Path, arg: &str) -> Result<winsafe::guard::CloseHandlePiGuard, String> {
     let binary = binary
         .to_str()
         .ok_or("The installed path is not Unicode.")?;
@@ -918,7 +898,7 @@ pub(super) async fn start_onboarding_hub(
             let layout = Layout::of_running()?;
             let version = layout.current_version().ok_or("Cataly is not installed")?;
             let say = Say(language);
-            spawn_onboarding_hub(&layout).map_err(|err| say.hub_not_started(&err))?;
+            spawn_detached_hub(&layout).map_err(|err| say.hub_not_started(&err))?;
             wait_for_started_hub(paths, &version, say).await?;
             Client::connect(&paths.socket).map_err(|err| err.to_string())?
         }
@@ -1657,7 +1637,7 @@ pub(super) fn register_onboarding_startup(
 pub(super) fn supervise_onboarding_hub(layout: &Layout) -> Result<(), String> {
     // The monitor must not keep the wizard's pipes open. Cross the handle boundary before
     // building the monitor's restricted environment.
-    let helper = spawn_onboarding(&layout.hub_command(), crate::sys::service::ADOPT_ARG)?;
+    let helper = spawn_detached(&layout.hub_command(), crate::sys::service::ADOPT_ARG)?;
     if helper
         .hProcess
         .WaitForSingleObject(Some(10_000))
