@@ -235,8 +235,6 @@ turn() {
         exit $?
     fi
     echo '{"type":"agent_start"}'
-    # As OMP does, the run reports the prompt's user message, as it does a steer's.
-    printf '{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":%s}]}}\n' "$msg"
     [ -f "$dir/fallback" ] && printf '%s' "$msg" | grep -q FALLBACK && fallen
     if [ -f "$dir/ask" ] && printf '%s' "$msg" | grep -q ASK; then
         asked=$2

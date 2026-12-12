@@ -1813,6 +1813,172 @@ fn a_category_hands_its_messages_to_its_open_work_session() {
     }
 }
 
+/// The category `answer_work` tests use: `CH` is in it, and it hands its messages to `w-3`.
+const DESK_CATEGORY: &str = "600000000000000900";
+
+/// A started hub whose category hands `CH`'s messages to the open work session `w-3`, which owns
+/// the thread started from `source` (see [`lane_thread_to_lead`]). The message that started the
+/// thread, which these tests never hand on, is gone from the history, so a catch-up after a hub
+/// restart does not find it.
+fn desk_hub(fake: &FakeDiscord, source: &str) -> (TestHub, String, u64) {
+    let made = lane_thread_to_lead(
+        fake,
+        source,
+        "",
+        &format!("[lead.categories.{DESK_CATEGORY}]\nanswer_work = \"w-3\"\n"),
+        Some(DESK_CATEGORY),
+    );
+    fake.remove(CH, source);
+    fake.remove(source, source);
+    made
+}
+
+/// The bot's posts in `room` that carry `marker`.
+fn posts_with(fake: &FakeDiscord, room: &str, marker: &str) -> Vec<String> {
+    fake.bot_messages(room)
+        .into_iter()
+        .filter_map(|m| m["content"].as_str().map(str::to_string))
+        .filter(|c| c.contains(marker))
+        .collect()
+}
+
+/// Waits until work session `w-3` runs with no turn under way.
+fn desk_idle(hub: &TestHub) {
+    hub.until(WAIT, || {
+        let lanes = hub.json(&["status", "work", "--all", "--json"]);
+        (lanes[0]["state"] == "running" && lanes[0]["agent"] == "idle").then_some(())
+    });
+}
+
+/// Waits until `file` holds `text`.
+fn in_file(hub: &TestHub, file: &str, text: &str) {
+    hub.until(WAIT, || {
+        std::fs::read_to_string(file)
+            .unwrap_or_default()
+            .contains(text)
+            .then_some(())
+    });
+}
+
+/// A desk answer longer than the session event's 1,536 characters is posted whole, read from the
+/// session file and split by the usual Discord posting: every word arrives once, the first one
+/// included.
+#[test]
+fn a_long_desk_answer_is_posted_whole_in_parts() {
+    let fake = FakeDiscord::start();
+    let (mut hub, _file, asked) = desk_hub(&fake, "800000000000000198");
+    let words: Vec<String> = (0..900).map(|n| format!("W{n:04}")).collect();
+    let answer = words.join(" ");
+    hub.fixture("omp", "lane-answer.json", Some(&json!(answer).to_string()));
+    fake.say(FakeDiscord::message(CH, asked, OWNER, "the long one"));
+    let last = words.last().unwrap();
+    let parts = fake.wait(WAIT, |f| {
+        let parts = posts_with(f, CH, "W0");
+        parts.iter().any(|p| p.contains(last)).then_some(parts)
+    });
+    assert!(
+        parts.len() >= 3,
+        "{} parts of {} bytes",
+        parts.len(),
+        answer.len()
+    );
+    let posted = parts.join(" ");
+    for word in &words {
+        assert_eq!(posted.matches(word.as_str()).count(), 1, "{word}");
+    }
+    assert!(hub.stop().success());
+}
+
+/// A message the work session took in, whose turn the hub's restart cut short, answers nothing:
+/// the next turn, started by something else (`work.send`), answers in the session's own thread,
+/// not in the room of that earlier message.
+#[test]
+fn a_turn_cut_by_a_restart_leaves_its_room_to_no_later_turn() {
+    let fake = FakeDiscord::start();
+    let source = "800000000000000199";
+    let (mut hub, file, asked) = desk_hub(&fake, source);
+    for (name, text) in [("hold", "A_HOLD"), ("hold-busy", ""), ("no-boundary", "")] {
+        hub.fixture("omp", name, Some(text));
+    }
+    hub.fixture(
+        "omp",
+        "lane-answer.json",
+        Some(&json!("OLD_TURN").to_string()),
+    );
+    fake.say(FakeDiscord::message(CH, asked, OWNER, "A_HOLD"));
+    in_file(&hub, &file, "A_HOLD");
+    assert!(hub.stop().success());
+    for name in ["hold", "hold-busy", "no-boundary"] {
+        hub.fixture("omp", name, None);
+    }
+    hub.start();
+    desk_idle(&hub);
+    hub.fixture(
+        "omp",
+        "lane-answer.json",
+        Some(&json!("LATER_TURN").to_string()),
+    );
+    hub.call(
+        "lane",
+        json!({ "op": "send", "key": "w-3", "text": "an unrelated request" }),
+    )
+    .unwrap();
+    fake.wait(WAIT, |f| posts_with(f, source, "LATER_TURN").pop());
+    assert!(
+        posts_with(&fake, CH, "LATER_TURN").is_empty(),
+        "not in the old room"
+    );
+    assert!(hub.stop().success());
+}
+
+/// A desk answer whose post the hub's restart cut short (the channel read before the post still
+/// unanswered) is posted once after the restart, in the room of the message it answers; a later
+/// restart posts it no more.
+#[test]
+fn a_desk_answer_cut_off_before_its_post_is_posted_after_the_restart() {
+    let fake = FakeDiscord::start();
+    let source = "800000000000000200";
+    let (mut hub, file, asked) = desk_hub(&fake, source);
+    hub.fixture("omp", "hold", Some("POSTGAP"));
+    hub.fixture(
+        "omp",
+        "lane-answer.json",
+        Some(&json!("GAP_ANSWER").to_string()),
+    );
+    fake.say(FakeDiscord::message(CH, asked, OWNER, "POSTGAP"));
+    in_file(&hub, &file, "POSTGAP");
+    let channel = format!("/channels/{CH}");
+    let reads = || {
+        fake.calls("GET", &channel)
+            .iter()
+            .filter(|s| s.path == channel)
+            .count()
+    };
+    let before = reads();
+    let held = fake.hold("GET", &channel);
+    hub.fixture("omp", "release", Some(""));
+    fake.wait(WAIT, |_| (reads() > before).then_some(()));
+    assert!(hub.stop().success());
+    drop(held);
+    assert!(
+        posts_with(&fake, CH, "GAP_ANSWER").is_empty(),
+        "the post was cut off"
+    );
+    for name in ["hold", "release"] {
+        hub.fixture("omp", name, None);
+    }
+    hub.start();
+    fake.wait(WAIT, |f| posts_with(f, CH, "GAP_ANSWER").pop());
+    desk_idle(&hub);
+    assert_eq!(posts_with(&fake, CH, "GAP_ANSWER").len(), 1);
+    // A restart after the post posts nothing again.
+    assert!(hub.stop().success());
+    hub.start();
+    desk_idle(&hub);
+    assert_eq!(posts_with(&fake, CH, "GAP_ANSWER").len(), 1);
+    assert!(hub.stop().success());
+}
+
 /// With `follow_threads = false` the hub reads no threads, so the answer stays in the channel and
 /// the source message is not even read.
 #[test]

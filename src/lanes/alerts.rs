@@ -557,8 +557,6 @@ mod tests {
             after: 0,
             until: crate::sys::now_ms(),
             words: Some("Waiting on the deploy window.".into()),
-            first: false,
-            taken: Vec::new(),
         };
         rig.lanes.turn_words("a-1", turn).await;
         assert_eq!(rig.posts(), NO_POSTS);

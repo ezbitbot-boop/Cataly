@@ -3054,7 +3054,7 @@ enum FollowUp {
 }
 
 /// The tag that names a request of the relay `relay` in the envelope and the session file.
-fn tag(relay: &str, room: &str, message: &str) -> String {
+pub(crate) fn tag(relay: &str, room: &str, message: &str) -> String {
     format!("[{relay} {room}/{message}]")
 }
 

@@ -314,36 +314,23 @@ impl<R: Runtime> Lanes<R> {
     /// A turn of the lane ended without a report: its last words go to its thread once, masked as
     /// the hub's other posts; in Cataly's thread, or when the lane has no thread, they go to
     /// Cataly instead. A report recorded in the turn already spoke for it; one of a later turn
-    /// does not. A turn that took an owner message from its category's room (`answer_work`)
-    /// answers it there, report or not ([`Lanes::answer_room`]); a silent turn still uses up the
-    /// messages it took.
+    /// does not. When the lane answers a category (`answer_work`), the answers its turns gave to
+    /// that category's messages are posted first ([`Lanes::answer_asks`]); a turn whose answer went
+    /// to such a message's room posts nothing more. A silent turn is looked at too.
     pub(super) async fn turn_words(&self, key: &str, turn: super::life::Turn) {
-        let desk = self.cfg().answers_by_work(Some(key));
-        if turn.words.is_none() && !desk {
+        if self
+            .answer_asks(key, super::desk::Moment::TurnEnd(turn.until))
+            .await
+        {
             return;
         }
+        let Some(words) = turn.words else {
+            return;
+        };
         let Ok((rec, _)) = self.load(key).await else {
             return;
         };
         if !rec.open() {
-            return;
-        }
-        let room = if desk {
-            self.answer_room(key, rec.discord_thread(), &turn).await
-        } else {
-            None
-        };
-        let Some(words) = turn.words else {
-            return;
-        };
-        if let Some(room) = room {
-            let text = crate::sys::secrets::mask(&words);
-            let seed = format!("lane-answer:{key}:{}:{}", rec.run_id, turn.until);
-            if let Posted::Rejected(why) | Posted::Uncertain(why) =
-                self.env.threads.post(&room, &text, &seed, &[]).await
-            {
-                self.alert_home(key, "answer not posted", &why, false).await;
-            }
             return;
         }
         let (k, run) = (rec.key.clone(), rec.run_id.clone());

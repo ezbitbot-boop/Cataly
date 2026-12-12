@@ -27,8 +27,9 @@
   same choice. Any other thread follows `[cataly] work_threads`; a config without the table
   works as before. `answer_work = "<key>"` in the same table hands the category's other messages
   (channels, and threads no work session owns) to the open work session `<key>` instead of
-  Cataly; the last words of the turn that takes one are posted in the room it came from, kept
-  across a hub restart. While that session is not open or is closing, Cataly takes them.
+  Cataly; the final message of the turn that answers one, read whole from the session's file, is
+  posted in the room it came from, also after a hub restart cut its post short. While that session
+  is not open, is closing or runs on a worker, Cataly takes them.
   0.2.16 and earlier refuse a config with `[cataly.categories]` (an unknown setting): remove it
   before rolling back.
 - A decisions board, `[decisions] destination`: a Discord room where Cataly keeps one message per

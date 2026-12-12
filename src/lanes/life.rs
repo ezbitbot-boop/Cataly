@@ -62,11 +62,6 @@ pub(super) struct Turn {
     pub(super) until: i64,
     /// Its last words; `None` for a silent turn.
     pub(super) words: Option<String>,
-    /// The first turn end this watch read: the turn may have begun before the watch did.
-    pub(super) first: bool,
-    /// The inbox deliveries the session took in since the previous turn it told, by the markers
-    /// of their user messages ([`crate::host::inbox::delivery_id`]).
-    pub(super) taken: Vec<String>,
 }
 
 /// A lane's turns as its watch follows them. A turn runs from the previous turn end the session
@@ -81,23 +76,15 @@ struct Spoken {
     following: bool,
     /// The followed turn's last words so far.
     words: Option<String>,
-    /// No turn end was read yet.
-    first: bool,
-    /// Deliveries taken in for the next turn told.
-    taken: Vec<String>,
 }
 
 impl Spoken {
-    /// `following`: a turn already runs and is followed from here (a work session that answers a
-    /// category keeps its turn across a hub restart).
-    fn new(since: i64, following: bool) -> Self {
+    fn new(since: i64) -> Self {
         Self {
             since,
             ended: since,
-            following,
+            following: false,
             words: None,
-            first: true,
-            taken: Vec::new(),
         }
     }
 
@@ -107,14 +94,6 @@ impl Spoken {
         let until = match event {
             SessionEvent::TurnStarted => {
                 self.following = true;
-                return None;
-            }
-            SessionEvent::Message { role, text, .. } if role == "user" => {
-                if let Some(id) = crate::host::inbox::delivery_id(text)
-                    && !self.taken.iter().any(|t| t == id)
-                {
-                    self.taken.push(id.to_string());
-                }
                 return None;
             }
             // A message with no text (only tool calls) leaves the last words as they were.
@@ -139,7 +118,6 @@ impl Spoken {
         let after = self.since;
         self.since = until.max(after);
         let followed = std::mem::take(&mut self.following);
-        let first = std::mem::take(&mut self.first);
         let words = self.words.take();
         if !followed && words.is_none() {
             return None;
@@ -148,8 +126,6 @@ impl Spoken {
             after,
             until,
             words,
-            first,
-            taken: std::mem::take(&mut self.taken),
         })
     }
 }
@@ -753,14 +729,6 @@ impl<R: Runtime> Lanes<R> {
         }
     }
 
-    /// The turn follower of a new watch. A work session answering a category follows a turn
-    /// already running when the watch starts (after a hub restart), so its words still answer the
-    /// room it took.
-    fn spoken(&self, key: &str, session: &R::Session) -> Spoken {
-        let running = self.cfg().answers_by_work(Some(key)) && session.snapshot().streaming;
-        Spoken::new(now_ms(), running)
-    }
-
     /// Follows one lane session: lost on an exit not asked for (LANE req. 67), the held-lane turn
     /// notice once per active stretch (LANE req. 47), inbox flushes at turn end, shortly after a user
     /// message and on a beat while a written batch is unconfirmed, oversight wakes, and the lane's
@@ -774,7 +742,10 @@ impl<R: Runtime> Lanes<R> {
         let mut beat = std::pin::pin!(tokio::time::sleep(CONFIRM_BEAT));
         let mut armed = true;
         let mut rechecks = crate::host::inbox::Rechecks::default();
-        let mut spoken = self.spoken(&key, &*session);
+        let mut spoken = Spoken::new(now_ms());
+        // Answers an earlier process of a session that answers a category gave before a restart,
+        // and the asks its turns can no longer answer, before this process gives any.
+        self.answer_asks(&key, super::desk::Moment::Start).await;
         loop {
             let got = tokio::select! {
                 got = events.recv() => got,
@@ -935,10 +906,11 @@ mod tests {
     }
 
     /// A turn's last assistant words come out once, at its end; a turn that goes on, a user's
-    /// message, a tool-call-only message, a silent turn and words outside a turn give nothing.
+    /// message, a tool-call-only message and words outside a turn give nothing; a silent turn
+    /// gives no words.
     #[test]
     fn a_turn_gives_its_last_words_once_at_its_end() {
-        let mut spoken = Spoken::new(10, false);
+        let mut spoken = Spoken::new(10);
         assert_eq!(spoken.follow(&said("assistant", "before any turn")), None);
         assert_eq!(spoken.follow(&ended(20)), None);
         assert_eq!(spoken.follow(&SessionEvent::TurnStarted), None);
@@ -959,11 +931,10 @@ mod tests {
         let turn = spoken.follow(&SessionEvent::Quiet).unwrap();
         assert_eq!((turn.after, turn.until), (20, 30));
         assert_eq!(turn.words.as_deref(), Some("last"));
-        assert!(!turn.first, "the end read before it was the first");
         assert_eq!(spoken.follow(&ended(40)), None, "once");
         spoken.follow(&SessionEvent::TurnStarted);
         let silent = spoken.follow(&ended(50)).unwrap();
-        assert_eq!((silent.words, silent.first), (None, false), "a silent turn");
+        assert_eq!(silent.words, None, "a silent turn");
         spoken.follow(&SessionEvent::TurnStarted);
         spoken.follow(&said("assistant", "waiting on a job"));
         let awaiting = SessionEvent::TurnEnded {
@@ -981,7 +952,7 @@ mod tests {
     /// read before this turn's post is decided, does not.
     #[test]
     fn a_turn_window_does_not_depend_on_when_the_watch_reads_it() {
-        let mut spoken = Spoken::new(100, false);
+        let mut spoken = Spoken::new(100);
         spoken.follow(&ended(200));
         // The session started and reported before the watch read the start: the window still
         // begins at the previous end, not when the watch read the start.
@@ -993,41 +964,6 @@ mod tests {
         spoken.follow(&said("assistant", "next"));
         let next = spoken.follow(&ended(400)).unwrap();
         assert_eq!((next.after, next.until), (300, 400));
-    }
-
-    /// A watch that starts during a turn follows it only when told to: its words then come out at
-    /// its end, marked as the watch's first.
-    #[test]
-    fn a_turn_running_at_the_start_is_followed_only_when_asked() {
-        let mut spoken = Spoken::new(100, false);
-        spoken.follow(&said("assistant", "unseen"));
-        assert_eq!(spoken.follow(&ended(200)), None);
-        let mut spoken = Spoken::new(100, true);
-        spoken.follow(&said("assistant", "answer"));
-        let turn = spoken.follow(&ended(200)).unwrap();
-        assert_eq!(turn.words.as_deref(), Some("answer"));
-        assert!(turn.first && turn.after == 100);
-    }
-
-    /// A turn tells the deliveries taken in since the previous turn it told: a wake read before
-    /// its start and a steer during it; one taken in after a turn's end (a stray `Quiet`
-    /// between) goes with the next turn, and a user message without a marker is none.
-    #[test]
-    fn a_turn_tells_the_deliveries_it_took_in() {
-        let mut spoken = Spoken::new(10, false);
-        spoken.follow(&said("user", "[cataly:wake1] hello"));
-        spoken.follow(&SessionEvent::TurnStarted);
-        spoken.follow(&said("user", "[cataly:steer2] more"));
-        spoken.follow(&said("user", "[cataly:steer2] more"));
-        spoken.follow(&said("user", "no marker"));
-        spoken.follow(&said("assistant", "done"));
-        let turn = spoken.follow(&ended(20)).unwrap();
-        assert_eq!(turn.taken, ["wake1", "steer2"]);
-        spoken.follow(&said("user", "[cataly:late3] waiting"));
-        assert_eq!(spoken.follow(&SessionEvent::Quiet), None);
-        spoken.follow(&SessionEvent::TurnStarted);
-        let next = spoken.follow(&ended(40)).unwrap();
-        assert_eq!(next.taken, ["late3"]);
     }
 
     /// The goal changes `op` the session asked OMP for (a readback is no change).

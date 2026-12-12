@@ -252,6 +252,8 @@ pub(crate) struct Lanes<R: Runtime> {
     /// Serialises the changes to the owner's messages a work session answers in their rooms
     /// ([`desk`]).
     asks: AsyncMutex<()>,
+    /// One look at a work session's asks at a time, so an answer is posted once ([`desk`]).
+    answering: AsyncMutex<()>,
     /// Path reservations (open, reopen, registration) share this lock; a worktree removal takes
     /// it alone, so no path is reserved while a removal checks and removes it, and reservations
     /// never wait on each other. When both locks are needed, acquire the lane's turn first.
@@ -300,6 +302,7 @@ impl<R: Runtime> Lanes<R> {
             proof_queue: AsyncMutex::default(),
             closing: AsyncMutex::new(()),
             asks: AsyncMutex::new(()),
+            answering: AsyncMutex::new(()),
             worktree_use: RwLock::new(()),
             overlay: OnceLock::new(),
             spend: Mutex::new(HashMap::new()),
