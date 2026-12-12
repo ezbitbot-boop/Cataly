@@ -1421,6 +1421,18 @@ impl<T: Runtime> Core<T> {
             owed: lane.is_none().then(owed),
         };
         if let Some(key) = lane {
+            // Noted before the hand-off is stored: a restart between them keeps the room.
+            if self.discord_room(&row.room).is_some()
+                && let Err(why) = self
+                    .lanes
+                    .asked(&key, &row.room, &row.message, &request_id)
+                    .await
+            {
+                log::warn(
+                    "the room to answer in was not kept",
+                    &[("message", &row.message), ("error", &why)],
+                );
+            }
             self.store.relay(handed).await.map_err(|e| e.to_string())?;
             self.mark_seen(&row.room, &row.message);
             let message = Message {
@@ -1429,23 +1441,10 @@ impl<T: Runtime> Core<T> {
                 urgent: true,
                 owner: true,
                 identity: None,
-                request_id: Some(request_id.clone()),
+                request_id: Some(request_id),
             };
             return match self.lanes.hand_off(&key, message).await {
-                Ok(r) => {
-                    if self.discord_room(&row.room).is_some()
-                        && let Err(why) = self
-                            .lanes
-                            .asked(&key, &row.room, &row.message, &request_id)
-                            .await
-                    {
-                        log::warn(
-                            "the room to answer in was not kept",
-                            &[("message", &row.message), ("error", &why)],
-                        );
-                    }
-                    self.apply(row, &r, &key).await
-                }
+                Ok(r) => self.apply(row, &r, &key).await,
                 Err(refused) => self.hold(&row.room, &row.message, &refused).await,
             };
         }

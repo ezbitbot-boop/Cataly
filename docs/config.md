@@ -457,7 +457,7 @@ instead of Cataly: each message of yours in a channel of the category, or in a t
 no work session owns, goes to the open work session `<key>` (open it yourself, with the model you
 want answering there). The last words of the turn that takes it in are posted in the room the
 message came from, also when the turn made a report. A message that waits (the work session is in
-a dialog, or its turn ends before it is written) goes with the turn that takes it in. When one
+a dialog, or its turn ends before taking it in) goes with the turn that takes it in. When one
 turn takes in messages from several rooms (its own thread included), its last words go to the
 room of the newest one; a turn that ends without words answers none of them. The rooms are kept
 in the store, so a turn that ends after a hub restart still answers there. These messages owe no

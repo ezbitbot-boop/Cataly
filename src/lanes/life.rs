@@ -64,6 +64,9 @@ pub(super) struct Turn {
     pub(super) words: Option<String>,
     /// The first turn end this watch read: the turn may have begun before the watch did.
     pub(super) first: bool,
+    /// The inbox deliveries the session took in since the previous turn it told, by the markers
+    /// of their user messages ([`crate::host::inbox::delivery_id`]).
+    pub(super) taken: Vec<String>,
 }
 
 /// A lane's turns as its watch follows them. A turn runs from the previous turn end the session
@@ -80,6 +83,8 @@ struct Spoken {
     words: Option<String>,
     /// No turn end was read yet.
     first: bool,
+    /// Deliveries taken in for the next turn told.
+    taken: Vec<String>,
 }
 
 impl Spoken {
@@ -92,6 +97,7 @@ impl Spoken {
             following,
             words: None,
             first: true,
+            taken: Vec::new(),
         }
     }
 
@@ -101,6 +107,14 @@ impl Spoken {
         let until = match event {
             SessionEvent::TurnStarted => {
                 self.following = true;
+                return None;
+            }
+            SessionEvent::Message { role, text, .. } if role == "user" => {
+                if let Some(id) = crate::host::inbox::delivery_id(text)
+                    && !self.taken.iter().any(|t| t == id)
+                {
+                    self.taken.push(id.to_string());
+                }
                 return None;
             }
             // A message with no text (only tool calls) leaves the last words as they were.
@@ -135,6 +149,7 @@ impl Spoken {
             until,
             words,
             first,
+            taken: std::mem::take(&mut self.taken),
         })
     }
 }
@@ -992,6 +1007,27 @@ mod tests {
         let turn = spoken.follow(&ended(200)).unwrap();
         assert_eq!(turn.words.as_deref(), Some("answer"));
         assert!(turn.first && turn.after == 100);
+    }
+
+    /// A turn tells the deliveries taken in since the previous turn it told: a wake read before
+    /// its start and a steer during it; one taken in after a turn's end (a stray `Quiet`
+    /// between) goes with the next turn, and a user message without a marker is none.
+    #[test]
+    fn a_turn_tells_the_deliveries_it_took_in() {
+        let mut spoken = Spoken::new(10, false);
+        spoken.follow(&said("user", "[cataly:wake1] hello"));
+        spoken.follow(&SessionEvent::TurnStarted);
+        spoken.follow(&said("user", "[cataly:steer2] more"));
+        spoken.follow(&said("user", "[cataly:steer2] more"));
+        spoken.follow(&said("user", "no marker"));
+        spoken.follow(&said("assistant", "done"));
+        let turn = spoken.follow(&ended(20)).unwrap();
+        assert_eq!(turn.taken, ["wake1", "steer2"]);
+        spoken.follow(&said("user", "[cataly:late3] waiting"));
+        assert_eq!(spoken.follow(&SessionEvent::Quiet), None);
+        spoken.follow(&SessionEvent::TurnStarted);
+        let next = spoken.follow(&ended(40)).unwrap();
+        assert_eq!(next.taken, ["late3"]);
     }
 
     /// The goal changes `op` the session asked OMP for (a readback is no change).

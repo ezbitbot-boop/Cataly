@@ -2,9 +2,9 @@
 //! Discord category that no work session's thread takes, instead of Cataly. The last words of the
 //! turn that took such a message answer it in the room it came from: of the messages written to
 //! the session during the turn, the newest one's room. Those messages are kept in the store
-//! (`meta`), and which turn took one is read from its delivery's write time, so a turn that ends
-//! after a hub restart still answers in their room and a message waiting for a later turn is left
-//! to that turn.
+//! (`meta`) with their inbox request IDs; a turn takes those whose delivery's marker it took in
+//! (a turn that began before a hub restart: those written by its end), so a turn that ends after a
+//! restart still answers in their room and a message waiting for a later turn is left to it.
 
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +18,8 @@ use crate::sys::now_ms;
 
 /// Messages kept per work session; older ones are dropped first.
 const ASKS_MAX: usize = 16;
+/// A message no turn took in this long after its hand-off is dropped.
+const ASK_KEEP_MS: i64 = 24 * 3600 * 1000;
 
 /// An owner message handed to a work session that answers a category.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,13 +34,13 @@ struct Ask {
 }
 
 /// Where an ask's delivery stands, read from the session's inbox.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Written {
-    /// Not written to the session yet: a later turn takes it.
+    /// Not written to the session yet (or its hand-off not stored yet): a later turn takes it.
     Waiting,
-    /// Written at this time, on the hub's clock.
-    At(i64),
-    /// It will never reach the session (failed, or no longer in the inbox).
+    /// Written as this delivery, at this time on the hub's clock.
+    Sent(String, i64),
+    /// It will never reach the session.
     Never,
 }
 
@@ -47,23 +49,26 @@ fn meta_key(key: &str) -> String {
     format!("answer_work:{key}")
 }
 
-/// The room the turn answers in: the newest (by hand-off) of the asks written to the session
-/// during it, after `turn.after` (or any time before, for the first turn the watch read, which may
-/// have begun before the watch) and no later than `turn.until`. Returns it with the asks still to
-/// come; asks written before an earlier turn ended, or never to be written, are dropped.
-fn answered(asks: Vec<(Ask, Written)>, turn: &Turn) -> (Option<String>, Vec<Ask>) {
+/// The room the turn answers in: the newest (by hand-off) of the asks whose delivery it took in,
+/// or, for the first turn the watch read (which may have begun before the watch), of those written
+/// by its end. Returns it with the asks still to come; asks that will never arrive, or that no
+/// turn took within [`ASK_KEEP_MS`] of `now`, are dropped.
+fn answered(asks: Vec<(Ask, Written)>, turn: &Turn, now: i64) -> (Option<String>, Vec<Ask>) {
     let mut taken: Option<Ask> = None;
     let mut later = Vec::new();
     for (ask, written) in asks {
-        match written {
-            Written::Waiting => later.push(ask),
-            Written::At(at) if at > turn.until => later.push(ask),
-            Written::At(at) if turn.first || at > turn.after => {
-                if taken.as_ref().is_none_or(|t| ask.at >= t.at) {
-                    taken = Some(ask);
-                }
+        let took = match &written {
+            Written::Sent(id, at) => {
+                turn.taken.iter().any(|t| t == id) || (turn.first && *at <= turn.until)
             }
-            Written::At(_) | Written::Never => {}
+            Written::Waiting | Written::Never => false,
+        };
+        if took {
+            if taken.as_ref().is_none_or(|t| ask.at >= t.at) {
+                taken = Some(ask);
+            }
+        } else if written != Written::Never && now - ask.at < ASK_KEEP_MS {
+            later.push(ask);
         }
     }
     (taken.map(|a| a.room), later)
@@ -78,7 +83,7 @@ fn written(r: &Reads, target: &str, request_id: &str) -> rusqlite::Result<Writte
         .transpose()?
         .flatten()
     else {
-        return Ok(Written::Never);
+        return Ok(Written::Waiting);
     };
     if entry.state == "failed" {
         return Ok(Written::Never);
@@ -87,8 +92,7 @@ fn written(r: &Reads, target: &str, request_id: &str) -> rusqlite::Result<Writte
         return Ok(Written::Waiting);
     };
     Ok(match r.delivery(delivery)? {
-        Some(d) if d.sent_ms > 0 => Written::At(d.sent_ms),
-        Some(_) => Written::Waiting,
+        Some(d) => Written::Sent(d.id, d.sent_ms),
         None => Written::Never,
     })
 }
@@ -107,9 +111,10 @@ impl<R: Runtime> Lanes<R> {
         (rec.open() && rec.intent.is_none() && rec.state != State::Closing).then_some(key)
     }
 
-    /// Notes that the owner's `message` in Discord `room` was handed to work session `key` as
+    /// Notes that the owner's `message` in Discord `room` is handed to work session `key` as
     /// `request_id`, when `key` answers a category: the turn the session takes it in answers in
-    /// `room` (or in the room of a newer message it takes in, its own thread included).
+    /// `room` (or in the room of a newer message it takes in, its own thread included). Noted
+    /// before the hand-off is stored, once per request ID, so a restart between them keeps it.
     pub(crate) async fn asked(
         &self,
         key: &str,
@@ -122,6 +127,9 @@ impl<R: Runtime> Lanes<R> {
         }
         let _one = self.asks.lock().await;
         let mut asks = self.asks_of(key).await?;
+        if asks.iter().any(|a| a.request_id == request_id) {
+            return Ok(());
+        }
         asks.push(Ask {
             room: room.to_string(),
             message: message.to_string(),
@@ -171,7 +179,7 @@ impl<R: Runtime> Lanes<R> {
             }
         };
         let before = asks.len();
-        let (room, later) = answered(asks, turn);
+        let (room, later) = answered(asks, turn, now_ms());
         if later.len() != before
             && let Err(why) = self.keep_asks(key, &later).await
         {
@@ -223,37 +231,58 @@ mod tests {
         }
     }
 
-    fn turn(after: i64, until: i64, first: bool) -> Turn {
+    fn turn(until: i64, first: bool, taken: &[&str]) -> Turn {
         Turn {
-            after,
+            after: 0,
             until,
             words: None,
             first,
+            taken: taken.iter().map(ToString::to_string).collect(),
         }
     }
 
-    /// A turn answers in the room of the newest message written to the session during it; one
-    /// waiting, or written after its end, waits for a later turn; one written before it began (an
-    /// earlier turn's) or never to be written is dropped. The first turn a watch reads also takes
-    /// what was written before it began, as it may have begun before the watch.
+    fn sent(id: &str, at: i64) -> Written {
+        Written::Sent(id.into(), at)
+    }
+
+    /// A turn answers in the room of the newest message whose delivery it took in; one waiting,
+    /// or written but taken in by no turn yet, waits for a later turn; one that will never arrive
+    /// or was kept a day is dropped. The first turn a watch reads also takes what was written by
+    /// its end, as it may have begun before the watch.
     #[test]
     fn a_turn_answers_in_the_room_of_the_newest_message_it_took() {
+        let day = ASK_KEEP_MS;
         let asks = vec![
-            (ask("old", 1), Written::At(5)),
-            (ask("a", 10), Written::At(15)),
-            (ask("b", 30), Written::At(31)),
-            (ask("c", 20), Written::At(25)),
-            (ask("queued", 35), Written::Waiting),
-            (ask("next", 40), Written::At(60)),
-            (ask("lost", 41), Written::Never),
+            (ask("a", day + 10), sent("d1", day + 15)),
+            (ask("b", day + 30), sent("d2", day + 31)),
+            (ask("c", day + 20), sent("d3", day + 25)),
+            (ask("queued", day + 35), Written::Waiting),
+            (ask("unread", day + 36), sent("d4", day + 37)),
+            (ask("lost", day + 41), Written::Never),
+            (ask("stale", 5), sent("d5", 6)),
         ];
-        let (room, later) = answered(asks.clone(), &turn(10, 50, false));
+        let now = day + 50;
+        let (room, later) = answered(
+            asks.clone(),
+            &turn(day + 50, false, &["d1", "d2", "d3"]),
+            now,
+        );
         assert_eq!(room.as_deref(), Some("b"));
-        assert_eq!(later, vec![ask("queued", 35), ask("next", 40)]);
-        let (room, later) = answered(asks[..1].to_vec(), &turn(10, 50, false));
-        assert_eq!((room, later), (None, Vec::new()), "an earlier turn's");
-        let (room, _) = answered(asks[..1].to_vec(), &turn(10, 50, true));
-        assert_eq!(room.as_deref(), Some("old"), "the first turn read");
-        assert_eq!(answered(Vec::new(), &turn(0, 1, true)), (None, Vec::new()));
+        assert_eq!(
+            later,
+            vec![ask("queued", day + 35), ask("unread", day + 36)]
+        );
+        let (room, _) = answered(asks.clone(), &turn(day + 50, false, &[]), now);
+        assert_eq!(room, None, "nothing taken in");
+        let (room, later) = answered(asks, &turn(day + 36, true, &[]), now);
+        assert_eq!(room.as_deref(), Some("b"), "the first turn read");
+        assert_eq!(
+            later,
+            vec![ask("queued", day + 35), ask("unread", day + 36)]
+        );
+        assert_eq!(
+            answered(Vec::new(), &turn(1, true, &[]), 1),
+            (None, Vec::new())
+        );
     }
 }
