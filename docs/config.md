@@ -454,7 +454,7 @@ kept; a room never read follows `[cataly]`. 0.2.16 and earlier refuse a config w
 
 `answer_work = "<key>"` in the same table hands that category's messages to a work session
 instead of Cataly: each message of yours in a channel of the category, or in a thread there that
-no work session owns, goes to the open work session `<key>` on this machine (open it yourself,
+no work session owns, goes to the open headless work session `<key>` on this machine (open it yourself,
 with the model you want answering there). The final message of the turn the message is the latest
 request of is read whole from the session's file and posted in the room the message came from,
 split into parts as Cataly's own answers are, also when the turn made a report. A message that
@@ -466,7 +466,8 @@ posted after the restart, and a turn the restart cut short answers nothing (the 
 by anything else, answers where its words always go). These messages owe no reply from Cataly: no
 reminder comes when the work session stays silent, and one not taken in within a day is
 forgotten. A stop word in such a room stops the work session's turn. While `<key>` is not open,
-is closing or runs on a worker, Cataly takes the messages as before. Messages in a work session's
+is closing, runs on a worker, or uses the Tern runtime, Cataly takes the messages as before.
+Tern's turn events do not identify their end in the session file. Messages in a work session's
 thread follow `work_threads`, never `answer_work`.
 
 ```toml

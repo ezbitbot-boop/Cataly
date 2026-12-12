@@ -12,6 +12,8 @@
 // The relay sessions use the POSIX fake OMP engine.
 #![cfg(unix)]
 
+#[path = "discord_relay/category_answer_restart.rs"]
+mod category_answer_restart;
 #[path = "discord_relay/decisions.rs"]
 mod decisions;
 #[path = "discord_relay/migration.rs"]
@@ -1784,7 +1786,11 @@ fn a_category_hands_its_messages_to_its_open_work_session() {
         };
         if open {
             let answer = fake.wait(WAIT, lane_words);
-            assert!(answer["message_reference"].is_null(), "{answer}");
+            assert_eq!(
+                answer["message_reference"]["message_id"],
+                asked.to_string(),
+                "the answer is the message's reply: {answer}"
+            );
             assert!(in_lane());
             assert!(
                 std::fs::read_to_string(&file)
@@ -1931,11 +1937,123 @@ fn a_turn_cut_by_a_restart_leaves_its_room_to_no_later_turn() {
     assert!(hub.stop().success());
 }
 
-/// A desk answer whose post the hub's restart cut short (the channel read before the post still
-/// unanswered) is posted once after the restart, in the room of the message it answers; a later
-/// restart posts it no more.
+/// A category request with no model reply must not receive the next local `work.send` result.
 #[test]
-fn a_desk_answer_cut_off_before_its_post_is_posted_after_the_restart() {
+fn an_unanswered_category_request_does_not_get_a_local_work_reply() {
+    let fake = FakeDiscord::start();
+    let thread = "800000000000000201";
+    let (mut hub, file, asked) = desk_hub(&fake, thread);
+    desk_idle(&hub);
+    hub.fixture("omp", "limit-commentary", Some(""));
+    hub.fixture("omp", "limit", Some("NO_MODEL_REPLY"));
+    fake.say(FakeDiscord::message(CH, asked, OWNER, "NO_MODEL_REPLY"));
+    in_file(&hub, &file, "NO_MODEL_REPLY");
+    desk_idle(&hub);
+    hub.fixture("omp", "limit", None);
+    hub.fixture(
+        "omp",
+        "lane-answer.json",
+        Some(&json!("LOCAL_WORK_RESULT").to_string()),
+    );
+    hub.call(
+        "lane",
+        json!({ "op": "send", "key": "w-3", "text": "unrelated local work" }),
+    )
+    .unwrap();
+    fake.wait(WAIT, |f| posts_with(f, thread, "LOCAL_WORK_RESULT").pop());
+    desk_idle(&hub);
+
+    // A later request's answer proves the relay read past the local result.
+    hub.fixture(
+        "omp",
+        "lane-answer.json",
+        Some(&json!("CATEGORY_RESULT").to_string()),
+    );
+    let next = now_id();
+    fake.say(FakeDiscord::message(
+        CH,
+        next,
+        OWNER,
+        "new category request",
+    ));
+    fake.wait(WAIT, |f| posts_with(f, CH, "CATEGORY_RESULT").pop());
+    assert_eq!(posts_with(&fake, thread, "LOCAL_WORK_RESULT").len(), 1);
+    for room in [thread, CH] {
+        assert!(
+            posts_with(&fake, room, "COMMENTARY_ONLY").is_empty(),
+            "{room}"
+        );
+    }
+    assert!(
+        posts_with(&fake, CH, "LOCAL_WORK_RESULT").is_empty(),
+        "the unanswered request got the local work's result: {:?}",
+        fake.bot_messages(CH)
+    );
+    assert!(hub.stop().success());
+}
+
+/// An unsuccessful model attempt is not the end of the run while OMP is retrying it.
+#[test]
+fn a_category_reply_after_omp_retries_is_posted_once() {
+    let fake = FakeDiscord::start();
+    let thread = "800000000000000202";
+    let (mut hub, file, asked) = desk_hub(&fake, thread);
+    desk_idle(&hub);
+    hub.fixture("omp", "retry-turn", Some("CONTINUE_RETRY"));
+    hub.fixture(
+        "omp",
+        "lane-answer.json",
+        Some(&json!("RETRY_RESULT").to_string()),
+    );
+    fake.say(FakeDiscord::message(CH, asked, OWNER, "CONTINUE_RETRY"));
+    in_file(&hub, &file, "\"stopReason\":\"error\"");
+    fake.wait(WAIT, |f| posts_with(f, CH, "RETRY_RESULT").pop());
+    hub.until(WAIT, || {
+        (answer_state(&hub, &asked.to_string()) == "posted").then_some(())
+    });
+    assert_eq!(posts_with(&fake, CH, "RETRY_RESULT").len(), 1);
+    assert_eq!(
+        posts_with(&fake, thread, "RETRY_RESULT"),
+        Vec::<String>::new()
+    );
+    assert!(hub.stop().success());
+}
+
+/// A failed Discord create doesn't drop an answer or redirect another room's reply.
+#[test]
+fn a_rejected_category_answer_retries_in_its_original_room() {
+    let fake = FakeDiscord::start();
+    let thread = "800000000000000203";
+    let (mut hub, _, asked) = desk_hub(&fake, thread);
+    desk_idle(&hub);
+    let path = format!("/channels/{CH}/messages");
+    fake.script_in(CH, &[400; 32]);
+    hub.fixture(
+        "omp",
+        "lane-answer.json",
+        Some(&json!("RETRY_AFTER_REFUSAL").to_string()),
+    );
+    fake.say(FakeDiscord::message(CH, asked, OWNER, "retry this create"));
+    fake.wait(WAIT, |f| (!f.calls("POST", &path).is_empty()).then_some(()));
+    assert_eq!(
+        posts_with(&fake, CH, "RETRY_AFTER_REFUSAL"),
+        Vec::<String>::new()
+    );
+    fake.unscript_in(CH);
+    let _ = fake.wait(WAIT, |f| posts_with(f, CH, "RETRY_AFTER_REFUSAL").pop());
+    assert!(hub.stop().success());
+    assert_eq!(posts_with(&fake, CH, "RETRY_AFTER_REFUSAL").len(), 1);
+    assert_eq!(
+        posts_with(&fake, thread, "RETRY_AFTER_REFUSAL"),
+        Vec::<String>::new()
+    );
+}
+
+/// A desk answer whose post the hub's crash cut short (Discord made the message, its answer to
+/// the hub was lost) is posted again after the restart under the same nonce, so the room shows it
+/// once; a later restart posts it no more.
+#[test]
+fn a_desk_answer_cut_off_before_its_post_is_posted_once_after_the_restart() {
     let fake = FakeDiscord::start();
     let source = "800000000000000200";
     let (mut hub, file, asked) = desk_hub(&fake, source);
@@ -1947,31 +2065,26 @@ fn a_desk_answer_cut_off_before_its_post_is_posted_after_the_restart() {
     );
     fake.say(FakeDiscord::message(CH, asked, OWNER, "POSTGAP"));
     in_file(&hub, &file, "POSTGAP");
-    let channel = format!("/channels/{CH}");
-    let reads = || {
-        fake.calls("GET", &channel)
-            .iter()
-            .filter(|s| s.path == channel)
-            .count()
-    };
-    let before = reads();
-    let held = fake.hold("GET", &channel);
+    let held = fake.hold_create(CH);
     hub.fixture("omp", "release", Some(""));
-    fake.wait(WAIT, |_| (reads() > before).then_some(()));
-    assert!(hub.stop().success());
+    fake.wait(WAIT, |f| posts_with(f, CH, "GAP_ANSWER").pop());
+    // A graceful stop would wait for the post: the hub dies with it on the wire.
+    hub.crash();
     drop(held);
-    assert!(
-        posts_with(&fake, CH, "GAP_ANSWER").is_empty(),
-        "the post was cut off"
-    );
     for name in ["hold", "release"] {
         hub.fixture("omp", name, None);
     }
+    let creates = || {
+        fake.creates()
+            .iter()
+            .filter(|c| c.path == format!("/channels/{CH}/messages"))
+            .count()
+    };
+    let before = creates();
     hub.start();
-    fake.wait(WAIT, |f| posts_with(f, CH, "GAP_ANSWER").pop());
+    fake.wait(WAIT, |_| (creates() > before).then_some(()));
     desk_idle(&hub);
     assert_eq!(posts_with(&fake, CH, "GAP_ANSWER").len(), 1);
-    // A restart after the post posts nothing again.
     assert!(hub.stop().success());
     hub.start();
     desk_idle(&hub);

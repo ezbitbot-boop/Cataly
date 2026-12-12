@@ -54,14 +54,14 @@ async fn idle_after_readback<S: Control>(session: &S) -> bool {
     matches!(fresh, Ok(Ok(s)) if s.status == Status::Idle)
 }
 
-/// A turn that ended, followed or with words, and no report decided yet: its reports are those
-/// recorded after `after` and no later than `until`, both on the hub's clock.
+/// A turn that ended with words and no report decided yet: its reports are those recorded after
+/// `after` and no later than `until`, both on the hub's clock.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Turn {
     pub(super) after: i64,
     pub(super) until: i64,
-    /// Its last words; `None` for a silent turn.
-    pub(super) words: Option<String>,
+    pub(super) words: String,
+    pub(super) assistant: Option<crate::host::AssistantMessage>,
 }
 
 /// A lane's turns as its watch follows them. A turn runs from the previous turn end the session
@@ -75,7 +75,7 @@ struct Spoken {
     /// Whether the watch saw the running turn start; a turn it did not see is not followed.
     following: bool,
     /// The followed turn's last words so far.
-    words: Option<String>,
+    words: Option<(String, Option<crate::host::AssistantMessage>)>,
 }
 
 impl Spoken {
@@ -88,8 +88,7 @@ impl Spoken {
         }
     }
 
-    /// Follows a session event; at the end of a turn it followed or that said something, once,
-    /// that turn.
+    /// Follows a session event; at the end of a turn that said something, once, that turn.
     fn follow(&mut self, event: &SessionEvent) -> Option<Turn> {
         let until = match event {
             SessionEvent::TurnStarted => {
@@ -97,10 +96,13 @@ impl Spoken {
                 return None;
             }
             // A message with no text (only tool calls) leaves the last words as they were.
-            SessionEvent::Message { role, text, .. }
-                if self.following && role == "assistant" && !text.trim().is_empty() =>
-            {
-                self.words = Some(text.clone());
+            SessionEvent::Message {
+                role,
+                text,
+                assistant,
+                ..
+            } if self.following && role == "assistant" && !text.trim().is_empty() => {
+                self.words = Some((text.clone(), assistant.clone()));
                 return None;
             }
             SessionEvent::TurnEnded { at_ms, .. } => {
@@ -117,15 +119,13 @@ impl Spoken {
         }
         let after = self.since;
         self.since = until.max(after);
-        let followed = std::mem::take(&mut self.following);
-        let words = self.words.take();
-        if !followed && words.is_none() {
-            return None;
-        }
+        self.following = false;
+        let (words, assistant) = self.words.take()?;
         Some(Turn {
             after,
             until,
             words,
+            assistant,
         })
     }
 }
@@ -729,6 +729,14 @@ impl<R: Runtime> Lanes<R> {
         }
     }
 
+    /// After a turn end's readback, so the relay finds the session idle: a work session that
+    /// answers a category's messages wakes the relay to read its answers.
+    fn turn_over(&self, key: &str) {
+        if self.cfg().answers_by_work(Some(key)) {
+            self.answered.notify_one();
+        }
+    }
+
     /// Follows one lane session: lost on an exit not asked for (LANE req. 67), the held-lane turn
     /// notice once per active stretch (LANE req. 47), inbox flushes at turn end, shortly after a user
     /// message and on a beat while a written batch is unconfirmed, oversight wakes, and the lane's
@@ -743,9 +751,6 @@ impl<R: Runtime> Lanes<R> {
         let mut armed = true;
         let mut rechecks = crate::host::inbox::Rechecks::default();
         let mut spoken = Spoken::new(now_ms());
-        // Answers an earlier process of a session that answers a category gave before a restart,
-        // and the asks its turns can no longer answer, before this process gives any.
-        self.answer_asks(&key, super::desk::Moment::Start).await;
         loop {
             let got = tokio::select! {
                 got = events.recv() => got,
@@ -808,6 +813,7 @@ impl<R: Runtime> Lanes<R> {
                     }
                     self.flush_inbox(&key, &session, false).await;
                     self.nudge.notify_one();
+                    self.turn_over(&key);
                 }
                 SessionEvent::DialogOpened { .. } | SessionEvent::DialogClosed { .. } => {
                     self.dialogs_changed();
@@ -894,6 +900,7 @@ mod tests {
             role: role.into(),
             text: text.into(),
             truncated: false,
+            assistant: None,
         }
     }
 
@@ -906,8 +913,7 @@ mod tests {
     }
 
     /// A turn's last assistant words come out once, at its end; a turn that goes on, a user's
-    /// message, a tool-call-only message and words outside a turn give nothing; a silent turn
-    /// gives no words.
+    /// message, a tool-call-only message, a silent turn and words outside a turn give nothing.
     #[test]
     fn a_turn_gives_its_last_words_once_at_its_end() {
         let mut spoken = Spoken::new(10);
@@ -930,11 +936,10 @@ mod tests {
         assert_eq!(spoken.follow(&going_on), None);
         let turn = spoken.follow(&SessionEvent::Quiet).unwrap();
         assert_eq!((turn.after, turn.until), (20, 30));
-        assert_eq!(turn.words.as_deref(), Some("last"));
+        assert_eq!(turn.words, "last");
         assert_eq!(spoken.follow(&ended(40)), None, "once");
         spoken.follow(&SessionEvent::TurnStarted);
-        let silent = spoken.follow(&ended(50)).unwrap();
-        assert_eq!(silent.words, None, "a silent turn");
+        assert_eq!(spoken.follow(&ended(50)), None, "a silent turn");
         spoken.follow(&SessionEvent::TurnStarted);
         spoken.follow(&said("assistant", "waiting on a job"));
         let awaiting = SessionEvent::TurnEnded {
@@ -944,7 +949,7 @@ mod tests {
         };
         let turn = spoken.follow(&awaiting).unwrap();
         assert_eq!((turn.after, turn.until), (50, 60));
-        assert_eq!(turn.words.as_deref(), Some("waiting on a job"));
+        assert_eq!(turn.words, "waiting on a job");
     }
 
     /// A turn's window runs from the previous end the session read to its own, so a report made

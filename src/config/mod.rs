@@ -336,12 +336,17 @@ impl Config {
 
     /// Some category hands its messages to a work session (`answer_work`), or names this `key`.
     pub(crate) fn answers_by_work(&self, key: Option<&str>) -> bool {
-        self.lead.as_ref().is_some_and(|l| {
-            l.categories
-                .values()
-                .filter_map(|c| c.answer_work.as_deref())
-                .any(|k| key.is_none_or(|key| key == k))
-        })
+        self.answer_works().any(|k| key.is_none_or(|key| key == k))
+    }
+
+    /// The work sessions categories hand their messages to (`answer_work`), each once.
+    pub(crate) fn answer_works(&self) -> impl Iterator<Item = &str> {
+        let mut seen = std::collections::BTreeSet::new();
+        self.lead
+            .iter()
+            .flat_map(|l| l.categories.values())
+            .filter_map(|c| c.answer_work.as_deref())
+            .filter(move |k| seen.insert(*k))
     }
 
     /// A destination by name; [`HOME_DESTINATION`] is the owner's home room when a relay has one.

@@ -1492,31 +1492,57 @@ impl Reads {
     /// answers in its own thread, so its hand-offs never get a lead answer. One in doubt counts
     /// only while an answer the lead gave to it is being posted.
     pub(crate) fn answers_open(&self, relay: &str) -> rusqlite::Result<Vec<HandoffRow>> {
+        self.answers_open_for(relay, inbox::LEAD, None)
+    }
+
+    /// [`Self::answers_open`] for the answerer `target` (the lead, or a work session a category
+    /// hands its messages to), leaving out the requests in room `except` (a work session's own
+    /// thread, whose messages its turn's words answer).
+    pub(crate) fn answers_open_for(
+        &self,
+        relay: &str,
+        target: &str,
+        except: Option<&str>,
+    ) -> rusqlite::Result<Vec<HandoffRow>> {
         let mut stmt = self.0.prepare(&format!(
             "SELECT {HANDOFF_COLUMNS} FROM handoffs WHERE relay = ?1 AND target = ?2 \
-             AND answer IN ('waiting', 'posting') \
+             AND (?3 IS NULL OR room <> ?3) AND answer IN ('waiting', 'posting') \
              AND (state IN ('handed', 'delivered') OR (state = 'in_doubt' AND answer = 'posting')) \
              ORDER BY created_ms, seq"
         ))?;
-        stmt.query_map(params![relay, inbox::LEAD], handoff_from_row)?
+        stmt.query_map(params![relay, target, except], handoff_from_row)?
             .collect()
     }
 
-    /// The newest hand-off to `target` with an answer stored: only the last request's turns can
-    /// still go on, as the next input ends them.
+    /// The answers being posted, of every answerer, oldest request first.
+    pub(crate) fn answers_posting(&self, relay: &str) -> rusqlite::Result<Vec<HandoffRow>> {
+        let mut stmt = self.0.prepare(&format!(
+            "SELECT {HANDOFF_COLUMNS} FROM handoffs WHERE relay = ?1 AND target <> ?2 \
+             AND answer = 'posting' AND state IN ('handed', 'delivered', 'in_doubt') \
+             ORDER BY created_ms, seq"
+        ))?;
+        stmt.query_map(params![relay, SUPERKIT_TARGET], handoff_from_row)?
+            .collect()
+    }
+
+    /// The newest hand-off to `target` with an answer stored, leaving out the requests in room
+    /// `except` ([`Self::answers_open_for`]): only the last request's turns can still go on, as
+    /// the next input ends them.
     pub(crate) fn answer_newest(
         &self,
         relay: &str,
         target: &str,
+        except: Option<&str>,
     ) -> rusqlite::Result<Option<HandoffRow>> {
         self.0
             .query_row(
                 &format!(
                     "SELECT {HANDOFF_COLUMNS} FROM handoffs WHERE relay = ?1 AND target = ?2 \
+                     AND (?3 IS NULL OR room <> ?3) \
                      AND answer IN ('posting', 'posted', 'abandoned') AND state IN ('handed', 'delivered') \
                      ORDER BY created_ms DESC, seq DESC LIMIT 1"
                 ),
-                params![relay, target],
+                params![relay, target, except],
                 handoff_from_row,
             )
             .optional()

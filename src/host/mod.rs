@@ -53,6 +53,39 @@ pub(crate) enum Role {
     Lane,
 }
 
+/// Before OMP resumes a local file, keep the ID immediately before the new process's entries.
+pub(crate) async fn note_process_start(store: &crate::store::Store, target: &Target) {
+    let Target::Resume(file) = target else {
+        return;
+    };
+    if crate::worker::split_remote(file).is_some() {
+        return;
+    }
+    let path = file.clone();
+    let tail = tokio::task::spawn_blocking(move || crate::omp::transcript::last_message_id(&path))
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r.map_err(|e| e.to_string()));
+    let noted = match tail {
+        Ok(Some(entry)) => store
+            .lead(crate::store::lead::LeadWrite::ProcessStart {
+                file: file.display().to_string(),
+                entry,
+            })
+            .await
+            .map(drop)
+            .map_err(|e| e.to_string()),
+        Ok(None) => return,
+        Err(e) => Err(e),
+    };
+    if let Err(why) = noted {
+        crate::log::warn(
+            "process start not noted",
+            &[("file", &file.display()), ("error", &why)],
+        );
+    }
+}
+
 /// One session start (HOST req. 6, 9).
 #[derive(Clone, Debug)]
 pub(crate) struct StartSpec {
@@ -269,6 +302,30 @@ pub(crate) struct StopRecord {
     pub(crate) at_ms: i64,
 }
 
+/// Fields OMP preserves in both the RPC assistant message and the session journal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AssistantMessage {
+    pub(crate) timestamp: i64,
+    pub(crate) response: Option<String>,
+    pub(crate) stop: String,
+}
+
+impl AssistantMessage {
+    pub(crate) fn of(message: &Value) -> Option<Self> {
+        if message.get("role")?.as_str()? != "assistant" {
+            return None;
+        }
+        Some(Self {
+            timestamp: message.get("timestamp")?.as_i64()?,
+            response: message
+                .get("responseId")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            stop: message.get("stopReason")?.as_str()?.into(),
+        })
+    }
+}
+
 /// Session events (HOST req. 77), numbered by a sequence that only increases.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -287,6 +344,8 @@ pub(crate) enum SessionEvent {
         role: String,
         text: String,
         truncated: bool,
+        #[serde(skip)]
+        assistant: Option<AssistantMessage>,
     },
     DialogOpened {
         dialog: Dialog,

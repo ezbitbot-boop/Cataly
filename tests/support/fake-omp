@@ -175,7 +175,7 @@ take() {
         [ -f "$next" ] || return 1
         msg=$(sed -nE 's/.*"message":("([^"\\]|\\.)*").*/\1/p' "$next")
         rm -f "$next"
-        printf '{"type":"message","message":{"role":"user","content":[{"type":"text","text":%s}]}}\n' "$msg" >> "$file"
+        printf '{"type":"message","id":"%s-steer-%s","message":{"role":"user","content":[{"type":"text","text":%s}]}}\n' "$$" "${next##*.}" "$msg" >> "$file"
         printf '{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":%s}]}}\n' "$msg"
         return 0
     done
@@ -225,7 +225,7 @@ turn() {
         # Before agent_start, so no readback during the held turn shows the session idle.
         [ -f "$dir/hold-busy" ] && touch "$dir/busy"
     fi
-    printf '{"type":"message","message":{"role":"user","content":[{"type":"text","text":%s}]}}\n' "$msg" >> "$file"
+    printf '{"type":"message","id":"%s-user-%s","message":{"role":"user","content":[{"type":"text","text":%s}]}}\n' "$$" "$2" "$msg" >> "$file"
     if [ -f "$dir/close-output" ] && printf '%s' "$msg" | grep -q CLOSE_OUTPUT &&
         mv "$dir/close-output" "$dir/close-output.used" 2>/dev/null; then
         exec 1>&-
@@ -269,10 +269,23 @@ turn() {
         return
     fi
     if [ -f "$dir/limit" ] && printf '%s' "$msg" | grep -qF "$(cat "$dir/limit")"; then
-        echo '{"type":"agent_end"}'
+        if [ -f "$dir/limit-commentary" ]; then
+            partial=$(printf '{"role":"assistant","content":[{"type":"text","phase":"commentary","text":"COMMENTARY_ONLY"}],"stopReason":"toolUse","timestamp":%s,"responseId":"%s-commentary-%s"}' "$$" "$$" "$2")
+            printf '{"type":"message","id":"%s-commentary-%s","message":%s}\n' "$$" "$2" "$partial" >> "$file"
+            printf '{"type":"message_end","message":%s}\n' "$partial"
+        fi
+        err=$(printf '{"role":"assistant","content":[],"stopReason":"error","timestamp":%s,"responseId":"%s-limit-%s"}' "$$" "$$" "$2")
+        printf '{"type":"message","id":"%s-limit-%s","message":%s}\n' "$$" "$2" "$err" >> "$file"
+        printf '{"type":"agent_end","messages":[%s]}\n' "$err"
         printf '{"type":"prompt_result","id":"%s","agentInvoked":true,"status":"error","error":{"message":"You have hit your usage limit","retryable":false},"sessionSettled":true}\n' "$2"
         echo '{"type":"session_settled"}'
         return
+    fi
+    if [ -f "$dir/retry-turn" ] && printf '%s' "$msg" | grep -qF "$(cat "$dir/retry-turn")"; then
+        retry=$(printf '{"role":"assistant","content":[],"stopReason":"error","timestamp":%s,"responseId":"%s-retry-%s"}' "$$" "$$" "$2")
+        printf '{"type":"message","id":"%s-retry-%s","message":%s}\n' "$$" "$2" "$retry" >> "$file"
+        printf '{"type":"agent_end","messages":[%s],"isTerminal":false,"yielded":false}\n' "$retry"
+        echo '{"type":"agent_start"}'
     fi
     if [ -f "$dir/cost-cap" ] && printf '%s' "$msg" | grep -qF "$(cat "$dir/cost-cap")"; then
         echo '{"type":"notice","level":"error","source":"cost-gate","message":"Cost cap reached: this session spent $0.10 of its $0.10 cap (--max-cost / session.maxCost), so the next model request was not sent."}'
@@ -373,20 +386,21 @@ finish() {
         echo '{"type":"agent_end","awaitingAsyncWork":true}'
         printf '{"type":"custom_message","customType":"async-result","content":"Background job done.","display":true}\n' >> "$file"
         echo '{"type":"agent_start"}'
-        finish_quiet "$(cat "$dir/followup")"
+        finish_quiet "$(cat "$dir/followup")" "followup-$2"
     else
-        finish_quiet "$1"
+        finish_quiet "$1" "$2"
     fi
     printf '{"type":"prompt_result","id":"%s","agentInvoked":true,"status":"completed","sessionSettled":true}\n' "$2"
     echo '{"type":"session_settled"}'
 }
 
-# The answer $1 (a JSON string) written to the session file, then the turn's end events.
+# The answer $1 (a JSON string), with identity suffix $2, then the turn's end events.
 finish_quiet() {
-    printf '{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":%s}],"provider":"%s","model":"%s","stopReason":"stop"}}\n' \
-        "$1" "${model%%/*}" "${model#*/}" >> "$file"
-    printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":%s}],"stopReason":"stop"}}\n' "$1"
-    echo '{"type":"agent_end"}'
+    answer_message=$(printf '{"role":"assistant","content":[{"type":"text","text":%s}],"provider":"%s","model":"%s","stopReason":"stop","timestamp":%s,"responseId":"%s-answer-%s"}' \
+        "$1" "${model%%/*}" "${model#*/}" "$$" "$$" "$2")
+    printf '{"type":"message","id":"%s-answer-%s","message":%s}\n' "$$" "$2" "$answer_message" >> "$file"
+    printf '{"type":"message_end","message":%s}\n' "$answer_message"
+    printf '{"type":"agent_end","messages":[%s]}\n' "$answer_message"
 }
 
 rpc() {
@@ -475,6 +489,7 @@ rpc() {
     # process holding stdout open.
     if [ -n "$file" ] && [ ! -f "$dir/close-output" ]; then
         (
+            background=0
             while s=$(ps -o stat= -p $$ 2>/dev/null) && case "$s" in *Z*) false ;; *) true ;; esac; do
                 if [ -f "$dir/background-$id" ]; then
                     said=$(cat "$dir/background-$id")
@@ -483,7 +498,8 @@ rpc() {
                     printf '{"type":"custom_message","customType":"async-result","content":"Background job done.","display":true}\n' >> "$file"
                     echo '{"type":"agent_start"}'
                     sleep 0.3
-                    finish_quiet "$said"
+                    background=$((background + 1))
+                    finish_quiet "$said" "background-$background"
                     echo '{"type":"session_settled"}'
                 fi
                 sleep 0.2
@@ -552,6 +568,11 @@ rpc() {
             if [ -f "$dir/awaiting" ]; then
                 touch "$dir/unsettled"
                 echo '{"type":"agent_end","isTerminal":false,"yielded":true,"awaitingAsyncWork":true}'
+            elif [ -f "$dir/abort-entry" ]; then
+                aborted=$(printf '{"role":"assistant","content":[],"stopReason":"aborted","timestamp":%s,"responseId":"%s-abort-%s"}' "$$" "$$" "$cid")
+                printf '{"type":"message","id":"%s-abort-%s","message":%s}\n' "$$" "$cid" "$aborted" >> "$file"
+                printf '{"type":"agent_end","messages":[%s],"isTerminal":true}\n' "$aborted"
+                echo '{"type":"session_settled"}'
             else
                 echo '{"type":"agent_end"}'
                 echo '{"type":"session_settled"}'

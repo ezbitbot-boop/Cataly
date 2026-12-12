@@ -556,7 +556,8 @@ mod tests {
         let turn = super::super::life::Turn {
             after: 0,
             until: crate::sys::now_ms(),
-            words: Some("Waiting on the deploy window.".into()),
+            words: "Waiting on the deploy window.".into(),
+            assistant: None,
         };
         rig.lanes.turn_words("a-1", turn).await;
         assert_eq!(rig.posts(), NO_POSTS);

@@ -221,6 +221,7 @@ impl<R: Runtime> Lanes<R> {
         launch: &Launch<'_>,
         cancel: watch::Receiver<bool>,
     ) -> Result<(Arc<R::Session>, Started), StartError> {
+        crate::host::note_process_start(&self.env.store, &launch.spec.target).await;
         // One allocation per process attempt keeps its large I/O future out of every lane RPC frame.
         let started = Box::pin(runtime.start_supervised(launch.spec.clone(), cancel));
         // The notice posts while the start goes on: it never ends, so the start's result wins. Boxed

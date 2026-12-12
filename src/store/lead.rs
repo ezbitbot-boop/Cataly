@@ -1,11 +1,36 @@
 //! The lead's stream jobs, once-only owner messages, owed-reply reminders and small `meta` values.
 //! Each write is one savepoint in the writer's transaction.
 
+use std::collections::BTreeMap;
+
 use rusqlite::{OptionalExtension, Transaction, params};
 
 use super::relay::RESTART_RESULT_SUFFIX;
 use super::{Reads, host};
 use crate::host::inbox;
+
+/// The `meta` key prefix of a session file's process starts, followed by the file's path.
+const PROCESS_STARTS: &str = "process_starts:";
+const TURN_ENDS: &str = "turn_ends:";
+
+/// Direct boundaries in a session journal. IDs, unlike byte offsets, survive an OMP
+/// rewrite (for instance when a retry annotates an earlier error).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AnswerBounds {
+    pub(crate) starts: Vec<String>,
+    pub(crate) ends: BTreeMap<String, TurnBoundary>,
+    /// Tern doesn't report the assistant message in its end event. Its answers retain the
+    /// existing interpretation of a live transcript.
+    pub(crate) untracked_ends: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TurnBoundary {
+    Continued,
+    EndedWithoutAnswer,
+    Answered,
+}
 
 /// Reminders per owed reply the stop gate gives (DESIGN 12.2 C8).
 pub(crate) const REMINDERS_MAX: i64 = 3;
@@ -79,6 +104,18 @@ pub(crate) enum LeadWrite {
     Meta {
         key: String,
         value: String,
+    },
+    /// The hub starts an OMP process on `file` immediately after `entry`.
+    ProcessStart {
+        file: String,
+        entry: String,
+    },
+    /// OMP's report at this persisted assistant entry, distinguishing a failed loop that will
+    /// continue from a run that is over.
+    TurnEnd {
+        file: String,
+        entry: String,
+        outcome: TurnBoundary,
     },
     /// Spends one owner message on one owner-bound op (plan §7): `Done` the first time, refused
     /// after that or when the message is older than once-only identities are remembered.
@@ -154,6 +191,45 @@ pub(crate) enum LeadDone {
     Count(usize),
 }
 
+/// Idempotent update of a session journal's boundary records.
+fn boundary(
+    tx: &Transaction<'_>,
+    key: &str,
+    entry: &str,
+    end: Option<TurnBoundary>,
+) -> rusqlite::Result<LeadDone> {
+    let kept: Option<String> = tx
+        .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+        .optional()?;
+    let value = if let Some(end) = end {
+        let mut ends: BTreeMap<String, TurnBoundary> = boundaries_of(kept.as_deref());
+        if ends.insert(entry.into(), end) == Some(end) {
+            return Ok(LeadDone::Count(0));
+        }
+        serde_json::to_string(&ends)
+    } else {
+        let mut starts: Vec<String> = boundaries_of(kept.as_deref());
+        if starts.iter().any(|id| id == entry) {
+            return Ok(LeadDone::Count(0));
+        }
+        starts.push(entry.into());
+        serde_json::to_string(&starts)
+    }
+    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    Ok(LeadDone::Count(tx.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2) \
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?))
+}
+
+/// A missing or unreadable boundary record counts as none.
+fn boundaries_of<T: serde::de::DeserializeOwned + Default>(value: Option<&str>) -> T {
+    value
+        .and_then(|v| serde_json::from_str(v).ok())
+        .unwrap_or_default()
+}
+
 pub(crate) fn write(tx: &Transaction<'_>, w: &LeadWrite, now: i64) -> rusqlite::Result<LeadDone> {
     Ok(match w {
         LeadWrite::StreamSave { name, spec } => LeadDone::Count(tx.execute(
@@ -174,6 +250,14 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &LeadWrite, now: i64) -> rusqlite::
              ON CONFLICT (key) DO UPDATE SET value = excluded.value",
             params![key, value],
         )?),
+        LeadWrite::ProcessStart { file, entry } => {
+            boundary(tx, &format!("{PROCESS_STARTS}{file}"), entry, None)?
+        }
+        LeadWrite::TurnEnd {
+            file,
+            entry,
+            outcome,
+        } => boundary(tx, &format!("{TURN_ENDS}{file}"), entry, Some(*outcome))?,
         LeadWrite::OwnerOnce(owner) => spend_once(tx, owner, now)?,
         LeadWrite::Superkit {
             source,
@@ -414,6 +498,14 @@ impl Reads {
         self.0
             .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
             .optional()
+    }
+
+    pub(crate) fn answer_bounds(&self, file: &str) -> rusqlite::Result<AnswerBounds> {
+        Ok(AnswerBounds {
+            starts: boundaries_of(self.meta(&format!("{PROCESS_STARTS}{file}"))?.as_deref()),
+            ends: boundaries_of(self.meta(&format!("{TURN_ENDS}{file}"))?.as_deref()),
+            untracked_ends: false,
+        })
     }
 
     /// Requests a 0.2.10 lead left open in the request log, oldest first. Nothing writes the log

@@ -1055,6 +1055,7 @@ impl<R: Runtime> Lead<R> {
         let result = if self.shutting_down.load(Ordering::Acquire) {
             Err(StartError::Refused("the hub is stopping".into()))
         } else {
+            super::note_process_start(&self.env.store, &spec.target).await;
             let existing = spec.expected_id.clone();
             let attempt = spec.handle.clone();
             super::startup::with_notice(

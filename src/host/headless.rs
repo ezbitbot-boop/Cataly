@@ -226,6 +226,7 @@ impl Headless {
             deadline: Some(deadline),
             cancel: Some(cancel),
             ownership,
+            answer_store: Some(self.store.clone()),
             workflow_store: workflow_package.as_ref().map(|_| self.store.clone()),
             workflow_package,
             workflow_flags: Workflow::ALL
@@ -716,6 +717,7 @@ pub(crate) struct Settings {
     deadline: Option<tokio::time::Instant>,
     cancel: Option<watch::Receiver<bool>>,
     ownership: Option<super::lead::ownership::Ownership>,
+    answer_store: Option<Store>,
     workflow_store: Option<Store>,
     workflow_package: Option<PathBuf>,
     workflow_flags: Vec<Workflow>,
@@ -1937,6 +1939,71 @@ impl Inner {
             })
     }
 
+    /// Commit OMP's journal boundary before announcing the end to subscribers.
+    /// OMP sends no persisted entry ID in its RPC events, so identify the assistant using
+    /// the message identity in both the event and the file, not the file's tail at read time.
+    async fn note_turn_end(&self, frame: &Value, continuing: bool) {
+        use crate::store::lead::TurnBoundary;
+        let Some(store) = &self.settings.answer_store else {
+            return;
+        };
+        let file = self.lock().bound.as_ref().map(|(_, path)| path.clone());
+        let Some(file) = file.filter(|file| crate::worker::split_remote(Path::new(file)).is_none())
+        else {
+            return;
+        };
+        let Some(last) = frame
+            .get("messages")
+            .and_then(Value::as_array)
+            .and_then(|messages| {
+                messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
+            })
+        else {
+            return;
+        };
+        let Some(message) = super::AssistantMessage::of(last) else {
+            return;
+        };
+        if continuing && !matches!(message.stop.as_str(), "error" | "aborted") {
+            return;
+        }
+        let path = PathBuf::from(&file);
+        let boundary = tokio::task::spawn_blocking(move || {
+            crate::omp::transcript::ended_message(&path, &message)
+        })
+        .await;
+        match boundary {
+            Ok(Ok(Some((entry, unanswered)))) => {
+                let outcome = if continuing {
+                    TurnBoundary::Continued
+                } else if unanswered {
+                    TurnBoundary::EndedWithoutAnswer
+                } else {
+                    TurnBoundary::Answered
+                };
+                if let Err(why) = store
+                    .lead(crate::store::lead::LeadWrite::TurnEnd {
+                        file,
+                        entry,
+                        outcome,
+                    })
+                    .await
+                {
+                    log::warn("turn end not recorded", &[("error", &why)]);
+                }
+            }
+            Ok(Ok(None)) => log::warn("no journal entry for the OMP turn end", &[("file", &file)]),
+            Ok(Err(why)) => log::warn("turn end not read", &[("file", &file), ("error", &why)]),
+            Err(why) => log::warn(
+                "turn end read task failed",
+                &[("file", &file), ("error", &why)],
+            ),
+        }
+    }
+
     async fn on_frame(self: &Arc<Self>, frame: &Value) {
         let kind = frame
             .get("type")
@@ -1965,6 +2032,7 @@ impl Inner {
                 let awaiting = frame.get("awaitingAsyncWork") == Some(&Value::Bool(true));
                 let will_continue =
                     frame.get("isTerminal") == Some(&Value::Bool(false)) || awaiting;
+                self.note_turn_end(frame, will_continue && !awaiting).await;
                 let mut st = self.lock();
                 st.fresh = false;
                 st.awaiting = awaiting;
@@ -2078,6 +2146,7 @@ impl Inner {
                 role: role.to_string(),
                 text,
                 truncated,
+                assistant: super::AssistantMessage::of(message),
             },
         );
         self.publish(&mut st);

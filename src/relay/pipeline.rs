@@ -26,7 +26,7 @@ use super::{Inbound, PartOutcome, Relay};
 use crate::config::{Config, Language};
 use crate::host::inbox::{self, Message, Receipt, ReceiptState};
 use crate::host::lead::{Events, Lead};
-use crate::host::{Runtime, SessionEvent, Snapshot, Status};
+use crate::host::{Runtime, SessionEvent, Status};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::lanes::MadeThread;
 use crate::log;
@@ -285,6 +285,24 @@ struct LaterTurns {
     refused: Option<(String, usize)>,
 }
 
+/// Who answers handed-off requests with the final messages of its turns: Cataly, or a work session
+/// a category hands its messages to (`answer_work`). Its answers are read from its session file
+/// and posted as Cataly's are.
+struct Answerer {
+    /// Its inbox target: [`inbox::LEAD`] or the work session's key.
+    target: String,
+    /// The room whose requests it does not answer this way: a work session's own thread, whose
+    /// messages its turn's words answer.
+    except: Option<String>,
+    file: Option<PathBuf>,
+    /// Idle: a final message at the end of its file ended its turn.
+    settled: bool,
+    /// A turn runs or waits on a dialog.
+    in_turn: bool,
+    /// This runtime's end events identify the assistant message in the journal.
+    tracked_ends: bool,
+}
+
 /// The pipeline of one relay: the posting of an answer's parts, which calls the relay itself, and
 /// everything else in [`Core`].
 pub(crate) struct Pipeline<R: Relay, T: Runtime> {
@@ -317,10 +335,11 @@ pub(crate) struct Core<T: Runtime> {
     targets: Mutex<HashMap<String, Target>>,
     /// The answer room looked up per open request, by source.
     lookups: Mutex<HashMap<String, Lookup>>,
-    /// The newest answered request's later turns.
-    later: Mutex<LaterTurns>,
-    /// Request positions retained only while their answer or later turns are being read.
-    reply_offsets: Arc<Mutex<transcript::ReplyOffsets>>,
+    /// The newest answered request's later turns, by answerer ([`Answerer`]).
+    later: Mutex<HashMap<String, LaterTurns>>,
+    /// Request positions retained only while their answer or later turns are being read, by
+    /// answerer.
+    reply_offsets: Mutex<HashMap<String, Arc<Mutex<transcript::ReplyOffsets>>>>,
     /// A failed seen mark is logged once per run (MSG-04).
     seen_failed: AtomicBool,
     /// A failed done mark is logged once per run (MSG-04).
@@ -376,7 +395,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             targets: Mutex::default(),
             lookups: Mutex::default(),
             later: Mutex::default(),
-            reply_offsets: Arc::default(),
+            reply_offsets: Mutex::default(),
             seen_failed: AtomicBool::new(false),
             done_failed: AtomicBool::new(false),
             marking: Mutex::default(),
@@ -433,16 +452,14 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             // These receipts are already written, not requests to look up in the lead transcript.
             self.post_parts(control, &control.message, false).await?;
         }
-        match self.core.store_answers(turn_over).await? {
-            Some(restart_results) => self.post_answers(&restart_results).await,
-            None => Ok(()),
-        }
+        let restart_results = self.core.store_answers(turn_over).await?;
+        self.post_answers(&restart_results).await
     }
 
     /// Posts the answers being posted, one delivery at a time in request order (DISC-OUT req. 28).
     async fn post_answers(self: &Arc<Self>, restart_results: &[HandoffRow]) -> Result<(), String> {
         let (posting, restart_sources) = self.core.posting(restart_results).await?;
-        for h in posting.iter().filter(|h| h.answer == "posting") {
+        for h in &posting {
             if !self.post_parts(h, &h.message, true).await? {
                 break;
             }
@@ -1421,18 +1438,6 @@ impl<T: Runtime> Core<T> {
             owed: lane.is_none().then(owed),
         };
         if let Some(key) = lane {
-            // Noted before the hand-off is stored: a restart between them keeps the room.
-            if self.discord_room(&row.room).is_some()
-                && let Err(why) = self
-                    .lanes
-                    .asked(&key, &row.room, &row.message, &request_id)
-                    .await
-            {
-                log::warn(
-                    "the room to answer in was not kept",
-                    &[("message", &row.message), ("error", &why)],
-                );
-            }
             self.store.relay(handed).await.map_err(|e| e.to_string())?;
             self.mark_seen(&row.room, &row.message);
             let message = Message {
@@ -2147,16 +2152,15 @@ impl<T: Runtime> Core<T> {
             .map(|h| (h.room, h.message))
     }
 
-    /// Reads finished answers from the lead's session file and stores them for posting, and after
-    /// each answer the final text of every later turn OMP started by itself: the restart results
-    /// owed to be posted after them, or `None` when no answer is open, followed or owed, so nothing
-    /// is posted. `turn_over` is true when the lead's last turn ended and nothing started since,
-    /// which the idle readback may not show yet. The first call of a run adds the done marks that
-    /// a stop left owed on answers posted within the owed window.
-    async fn store_answers(
-        self: &Arc<Self>,
-        turn_over: bool,
-    ) -> Result<Option<Vec<HandoffRow>>, String> {
+    /// Reads finished answers from the session files of those who answer this relay's requests
+    /// (Cataly, and on Discord each work session a category hands its messages to,
+    /// [`Answerer`]) and stores them for posting, and after each answer the final text of every
+    /// later turn OMP started by itself: the restart results owed to be posted after them.
+    /// `turn_over` is true
+    /// when the lead's last turn ended and nothing started since, which the idle readback may not
+    /// show yet. The first call of a run adds the done marks that a stop left owed on answers
+    /// posted within the owed window.
+    async fn store_answers(self: &Arc<Self>, turn_over: bool) -> Result<Vec<HandoffRow>, String> {
         let name = self.name;
         if !self.swept.load(Ordering::Acquire) {
             let since = now_ms() - OWED_WINDOW_MS;
@@ -2170,28 +2174,95 @@ impl<T: Runtime> Core<T> {
             }
             self.swept.store(true, Ordering::Release);
         }
-        let (open, restart_results) = self
+        let restart_results = self
             .store
-            .read(move |r| Ok((r.answers_open(name)?, r.restart_results_pending(name)?)))
+            .read(move |r| r.restart_results_pending(name))
             .await
             .map_err(|e| e.to_string())?;
+        let mut open = HashSet::new();
+        for answerer in self.answerers(turn_over).await {
+            self.store_answers_of(&answerer, &mut open).await?;
+        }
         // Lookups are kept while their request's answer is open.
         self.lookups
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .retain(|m, _| open.iter().any(|h| h.message == *m));
-        let newest = self
+            .retain(|m, _| open.contains(m));
+        Ok(restart_results)
+    }
+
+    /// Cataly, and on Discord each work session a category hands its messages to now
+    /// (`answer_work`), with where its session file is and whether it is idle.
+    async fn answerers(&self, turn_over: bool) -> Vec<Answerer> {
+        let lead = self.lead.snapshot();
+        let mut out = vec![Answerer {
+            target: inbox::LEAD.into(),
+            except: None,
+            file: lead
+                .as_ref()
+                .and_then(|s| s.session_file.clone())
+                .map(PathBuf::from),
+            settled: lead
+                .as_ref()
+                .is_some_and(|s| turn_over || s.status == Status::Idle),
+            in_turn: lead.as_ref().is_some_and(|s| s.in_turn()),
+            tracked_ends: lead.as_ref().is_some_and(|s| s.runtime == "headless"),
+        }];
+        if self.name != crate::relay::discord::intake::NAME {
+            return out;
+        }
+        for rec in self.lanes.answering().await {
+            let snap = self.lanes.snapshot(&rec.key);
+            out.push(Answerer {
+                except: rec.discord_thread().map(str::to_string),
+                file: snap
+                    .as_ref()
+                    .and_then(|s| s.session_file.clone())
+                    .or_else(|| rec.session_file.clone())
+                    .map(PathBuf::from),
+                // A work session with no live OMP runs no turn.
+                settled: snap.as_ref().is_none_or(|s| s.status == Status::Idle),
+                in_turn: snap.as_ref().is_some_and(|s| s.in_turn()),
+                tracked_ends: true,
+                target: rec.key,
+            });
+        }
+        out
+    }
+
+    /// [`Self::store_answers`] for one answerer. The messages of its open answers are added to
+    /// `open`.
+    async fn store_answers_of(
+        self: &Arc<Self>,
+        answerer: &Answerer,
+        open_messages: &mut HashSet<String>,
+    ) -> Result<(), String> {
+        let name = self.name;
+        let (target, except) = (answerer.target.clone(), answerer.except.clone());
+        let (open, newest) = self
             .store
-            .read(move |r| r.answer_newest(name, inbox::LEAD))
+            .read(move |r| {
+                Ok((
+                    r.answers_open_for(name, &target, except.as_deref())?,
+                    if target == inbox::LEAD {
+                        r.answer_newest(name, &target, except.as_deref())?
+                    } else {
+                        None
+                    },
+                ))
+            })
             .await
-            .map_err(|e| e.to_string())?
-            .filter(|h| self.later().ended.as_deref() != Some(h.message.as_str()));
-        if open.is_empty() && newest.is_none() && restart_results.is_empty() {
+            .map_err(|e| e.to_string())?;
+        open_messages.extend(open.iter().map(|h| h.message.clone()));
+        let newest = newest.filter(|h| {
+            self.with_later(&answerer.target, |l| l.ended.as_deref() != Some(&h.message))
+        });
+        if open.is_empty() && newest.is_none() {
             *self
-                .reply_offsets
+                .offsets_of(&answerer.target)
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = transcript::ReplyOffsets::default();
-            return Ok(None);
+            return Ok(());
         }
         let waiting: Vec<&HandoffRow> = open
             .iter()
@@ -2199,57 +2270,85 @@ impl<T: Runtime> Core<T> {
             // the session file: that entry is the confirmation itself.
             .filter(|h| h.answer == "waiting" && matches!(h.state.as_str(), "delivered" | "handed"))
             .collect();
-        if let Some(snap) = self.lead.snapshot()
-            && let Some(file) = snap.session_file.clone()
-        {
-            let settled = turn_over || snap.status == Status::Idle;
-            let file = PathBuf::from(file);
-            let metadata = std::fs::metadata(&file).ok();
-            let worked = last_work(&snap, settled, metadata.as_ref());
-            // The newest answered request's later turns: read again only when something changed.
-            let length = metadata.map(|m| m.len());
-            let later = newest.filter(|h| {
-                let seen = &self.later().read;
-                !matches!((seen, length), (Some((m, f, l, s)), Some(length))
+        let Some(file) = answerer.file.clone() else {
+            return Ok(());
+        };
+        let metadata = std::fs::metadata(&file).ok();
+        let worked = last_work(answerer.in_turn, answerer.settled, metadata.as_ref());
+        // The newest answered request's later turns: read again only when something changed.
+        let length = metadata.map(|m| m.len());
+        let settled = answerer.settled;
+        let later = newest.filter(|h| {
+            self.with_later(&answerer.target, |turns| {
+                !matches!((&turns.read, length), (Some((m, f, l, s)), Some(length))
                     if *m == h.message && *f == file && *l == length && *s == settled)
-            });
-            if !waiting.is_empty() || later.is_some() {
-                let tags = waiting
-                    .iter()
-                    .copied()
-                    .chain(later.as_ref())
-                    .map(|h| tag(self.name, &h.room, &h.message))
-                    .collect();
-                let reading = Instant::now();
-                let mut replies = transcript::read_replies(
-                    file.clone(),
-                    tags,
-                    self.prefix(),
-                    settled,
-                    Arc::clone(&self.reply_offsets),
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-                self.answer_latency.read.record(reading.elapsed());
-                self.archived_replies(
-                    &file,
-                    waiting.iter().copied().chain(later.as_ref()),
-                    &mut replies,
-                )
-                .await?;
-                let later_reply = later.as_ref().and_then(|_| replies.pop());
-                for (h, reply) in waiting.iter().zip(replies) {
-                    self.settle_reply(h, reply, worked).await?;
-                }
-                if let (Some(h), Some(reply)) = (later, later_reply) {
-                    self.later_turns(&h, reply).await?;
-                    if let Some(length) = length {
-                        self.later().read = Some((h.message, file, length, settled));
-                    }
-                }
+            })
+        });
+        if waiting.is_empty() && later.is_none() {
+            return Ok(());
+        }
+        let tags = waiting
+            .iter()
+            .copied()
+            .chain(later.as_ref())
+            .map(|h| tag(self.name, &h.room, &h.message))
+            .collect();
+        let bounds = self.answer_bounds(&file, answerer.tracked_ends).await?;
+        let reading = Instant::now();
+        let mut replies = transcript::read_replies(
+            file.clone(),
+            tags,
+            self.prefix(),
+            settled,
+            self.offsets_of(&answerer.target),
+            bounds.clone(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        self.answer_latency.read.record(reading.elapsed());
+        // A boundary may have been committed while reading entries from the next turn. Let
+        // the next round read them together before it stores an answer.
+        if self.answer_bounds(&file, answerer.tracked_ends).await? != bounds {
+            return Ok(());
+        }
+        if answerer.target == inbox::LEAD {
+            self.archived_replies(
+                &file,
+                waiting.iter().copied().chain(later.as_ref()),
+                &mut replies,
+            )
+            .await?;
+        }
+        let later_reply = later.as_ref().and_then(|_| replies.pop());
+        for (h, reply) in waiting.iter().zip(replies) {
+            self.settle_reply(h, reply, worked).await?;
+        }
+        if let (Some(h), Some(reply)) = (later, later_reply) {
+            self.later_turns(&h, reply).await?;
+            if let Some(length) = length {
+                self.with_later(&answerer.target, |l| {
+                    l.read = Some((h.message, file, length, settled));
+                });
             }
         }
-        Ok(Some(restart_results))
+        Ok(())
+    }
+
+    /// The persisted process and turn boundaries in `file` ([`transcript::replies`]).
+    async fn answer_bounds(
+        &self,
+        file: &std::path::Path,
+        tracked_ends: bool,
+    ) -> Result<crate::store::lead::AnswerBounds, String> {
+        let file = file.display().to_string();
+        self.store
+            .read(move |r| {
+                let mut bounds = r.answer_bounds(&file)?;
+                bounds.untracked_ends = !tracked_ends;
+                Ok(bounds)
+            })
+            .await
+            .map_err(|e| e.to_string())
     }
 
     /// A rollover can bind the successor before a relay reads the previous turn's final answer.
@@ -2289,9 +2388,22 @@ impl<T: Runtime> Core<T> {
                 .iter()
                 .map(|(row, _)| tag(self.name, &row.room, &row.message))
                 .collect();
-            let archived =
-                transcript::read_replies(file.into(), tags, self.prefix(), true, Arc::default())
-                    .await;
+            let tracked_ends = self
+                .lead
+                .snapshot()
+                .is_some_and(|s| s.runtime == "headless");
+            let bounds = self
+                .answer_bounds(std::path::Path::new(file), tracked_ends)
+                .await?;
+            let archived = transcript::read_replies(
+                file.into(),
+                tags,
+                self.prefix(),
+                true,
+                Arc::default(),
+                bounds,
+            )
+            .await;
             match archived {
                 Ok(archived) => {
                     for ((_, reply), mut found) in group.into_iter().zip(archived) {
@@ -2321,7 +2433,7 @@ impl<T: Runtime> Core<T> {
         let name = self.name;
         let posting = self
             .store
-            .read(move |r| r.answers_open(name))
+            .read(move |r| r.answers_posting(name))
             .await
             .map_err(|e| e.to_string())?;
         let restart_sources: Vec<String> = restart_results
@@ -2330,7 +2442,6 @@ impl<T: Runtime> Core<T> {
             .collect();
         let still: HashSet<&str> = posting
             .iter()
-            .filter(|h| h.answer == "posting")
             .map(|h| h.message.as_str())
             .chain(restart_sources.iter().map(String::as_str))
             .collect();
@@ -2601,8 +2712,13 @@ impl<T: Runtime> Core<T> {
         match reply {
             Reply::Answer { text, more, .. } => match self.relay.parts(&secrets::mask(&text)) {
                 Ok(parts) => {
-                    self.remember(&h.room, &format!("{}:answer", h.message), "lead", &text)
-                        .await;
+                    self.remember(
+                        &h.room,
+                        &format!("{}:answer", h.message),
+                        answerer(h),
+                        &text,
+                    )
+                    .await;
                     let parts = parts
                         .into_iter()
                         .enumerate()
@@ -2620,7 +2736,9 @@ impl<T: Runtime> Core<T> {
                         })
                         .await
                         .map_err(|e| e.to_string())?;
-                    self.store_later(h, &more).await?;
+                    if h.target == inbox::LEAD {
+                        self.store_later(h, &more).await?;
+                    }
                 }
                 Err(why) => {
                     log::warn(
@@ -2640,6 +2758,14 @@ impl<T: Runtime> Core<T> {
                     .map_err(|e| e.to_string())?;
                 self.mark_done(&h.room, &h.message);
             }
+            // The process that took it in ended before answering, and it did not come again:
+            // nothing will answer it.
+            Reply::Cut => {
+                self.store
+                    .relay(answer("abandoned"))
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
             // With the lead idle that long, `Pending` is a turn that ended without an answer and
             // `NotFound` a request that never reached this transcript (another session file, or
             // outside the part read): neither waits on work still running. A request handed for an
@@ -2657,8 +2783,19 @@ impl<T: Runtime> Core<T> {
         Ok(())
     }
 
-    fn later(&self) -> MutexGuard<'_, LaterTurns> {
-        self.later.lock().unwrap_or_else(PoisonError::into_inner)
+    /// `f` on the later turns followed for the answerer `target`.
+    fn with_later<V>(&self, target: &str, f: impl FnOnce(&mut LaterTurns) -> V) -> V {
+        let mut later = self.later.lock().unwrap_or_else(PoisonError::into_inner);
+        f(later.entry(target.to_string()).or_default())
+    }
+
+    /// The request positions kept for the answerer `target`.
+    fn offsets_of(&self, target: &str) -> Arc<Mutex<transcript::ReplyOffsets>> {
+        let mut offsets = self
+            .reply_offsets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(offsets.entry(target.to_string()).or_default())
     }
 
     /// Follows the newest answered request: its later turns not stored yet are stored, until an
@@ -2672,10 +2809,10 @@ impl<T: Runtime> Core<T> {
             }
             Reply::Pending => false,
             // A request handed for an `answer` call (21a) has no later turns to post.
-            Reply::NotFound | Reply::Joined | Reply::Tool => true,
+            Reply::NotFound | Reply::Joined | Reply::Tool | Reply::Cut => true,
         };
         if ended {
-            self.later().ended = Some(h.message.clone());
+            self.with_later(&h.target, |l| l.ended = Some(h.message.clone()));
         }
         Ok(())
     }
@@ -2697,21 +2834,23 @@ impl<T: Runtime> Core<T> {
             let split = match self.relay.parts(&secrets::mask(text)) {
                 Ok(split) => split,
                 Err(why) => {
-                    let mut later = self.later();
-                    if !matches!(&later.refused, Some((m, t)) if *m == h.message && *t == turn) {
-                        log::warn(
-                            "later turn not posted",
-                            &[("message", &h.message), ("turn", &turn), ("reason", &why)],
-                        );
-                        later.refused = Some((h.message.clone(), turn));
-                    }
+                    self.with_later(&h.target, |later| {
+                        if !matches!(&later.refused, Some((m, t)) if *m == h.message && *t == turn)
+                        {
+                            log::warn(
+                                "later turn not posted",
+                                &[("message", &h.message), ("turn", &turn), ("reason", &why)],
+                            );
+                            later.refused = Some((h.message.clone(), turn));
+                        }
+                    });
                     continue;
                 }
             };
             self.remember(
                 &h.room,
                 &format!("{}:answer:{turn}", h.message),
-                "lead",
+                answerer(h),
                 text,
             )
             .await;
@@ -2750,7 +2889,7 @@ impl<T: Runtime> Core<T> {
     ) -> Result<Target, String> {
         // Local receipts reply in their admitted room even if a lead answer elsewhere has the
         // same source ID (Telegram message IDs are chat-local).
-        if h.target == SUPERKIT_TARGET {
+        if h.target != inbox::LEAD {
             return Ok(Target::default());
         }
         let known = self
@@ -3101,11 +3240,20 @@ fn unsure(tag: &str) -> String {
     )
 }
 
-/// When the lead last worked (ms): now while its turn runs or waits on a dialog, else the last
-/// write to its session file, which ended its last turn. Nothing is kept, so a restart neither
-/// loses the time nor gives an untouched transcript a fresh window.
-fn last_work(snap: &Snapshot, settled: bool, file: Option<&std::fs::Metadata>) -> Option<i64> {
-    if !settled && snap.in_turn() {
+/// Who answered `h`, as context recall names them: Cataly (`lead`), or the work session's key.
+fn answerer(h: &HandoffRow) -> &str {
+    if h.target == inbox::LEAD {
+        "lead"
+    } else {
+        &h.target
+    }
+}
+
+/// When an answerer last worked (ms): now while its turn runs or waits on a dialog (`in_turn`),
+/// else the last write to its session file, which ended its last turn. Nothing is kept, so a
+/// restart neither loses the time nor gives an untouched transcript a fresh window.
+fn last_work(in_turn: bool, settled: bool, file: Option<&std::fs::Metadata>) -> Option<i64> {
+    if !settled && in_turn {
         return Some(now_ms());
     }
     file.and_then(|m| m.modified().ok())
@@ -3144,7 +3292,7 @@ fn answered(parts: &[PartRow], idx: i64) -> bool {
 
 /// The line added to an owner message a category hands to a work session (`answer_work`).
 const ANSWER_WORK_LINE: &str = "\n[answer] This message is from a room your category hands you: \
-     the last words of the turn that takes it are posted there as the answer.";
+     your final message of the turn that takes it is posted there as the reply.";
 
 /// With `[lead] lane_threads = "lead"`, the line added to the lead's request in a lane's thread:
 /// the lane that owns it, or why none does (the claimants).

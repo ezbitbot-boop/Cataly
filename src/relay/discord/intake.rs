@@ -835,6 +835,7 @@ impl<T: Runtime> Intake<T> {
                 () = self.wake.notified() => {}
                 () = self.shared.answer_wake.notified() => {}
                 () = self.lanes.approvals.notified() => {}
+                () = self.lanes.answered.notified() => {}
                 event = events.recv() => match event {
                     Ok(event) => self.on_event(&event).await,
                     // Events were missed, a turn's end among them perhaps: the session says
@@ -878,6 +879,7 @@ impl<T: Runtime> Intake<T> {
                 .read(|r| {
                     Ok(r.queue_waiting(NAME)?
                         || !r.answers_open(NAME)?.is_empty()
+                        || !r.answers_posting(NAME)?.is_empty()
                         || !r.controls_posting(NAME)?.is_empty()
                         || r.flag(NAME, "catch_up")?)
                 })
