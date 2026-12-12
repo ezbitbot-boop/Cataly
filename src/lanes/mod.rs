@@ -12,6 +12,7 @@ pub(crate) mod attach;
 pub(crate) mod board;
 pub(crate) mod checks;
 mod cleanup;
+mod desk;
 pub(crate) mod docs;
 pub(crate) mod evidence;
 mod git;
@@ -51,6 +52,7 @@ use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::log;
 use crate::omp::Omp;
 use crate::params as p;
+use crate::relay::discord::Snowflake;
 use crate::store::lanes::{JournalRow, LaneDone, LaneRow, LaneWrite, Revision};
 use crate::store::lead::OwnerAdmission;
 use crate::store::{Store, StoreError};
@@ -158,6 +160,9 @@ pub(crate) trait Threads: Send + Sync {
         title: &'a str,
         alone: bool,
     ) -> BoxFut<'a, Result<NewThread, (bool, String)>>;
+    /// The Discord category of the channel a thread sits in (of the channel itself when `room` is
+    /// no thread), for `[cataly.categories]`. `None` when it is in none, or it was never read.
+    fn category<'a>(&'a self, room: &'a str) -> BoxFut<'a, Option<Snowflake>>;
 }
 
 pub(crate) struct NewThread {
@@ -244,6 +249,9 @@ pub(crate) struct Lanes<R: Runtime> {
     proof_queue: AsyncMutex<Option<std::collections::BTreeSet<String>>>,
     /// Closes on threads are serialised so two last lanes cannot both skip the hook (LANE req. 42).
     closing: AsyncMutex<()>,
+    /// Serialises the changes to the owner's messages a work session answers in their rooms
+    /// ([`desk`]).
+    asks: AsyncMutex<()>,
     /// Path reservations (open, reopen, registration) share this lock; a worktree removal takes
     /// it alone, so no path is reserved while a removal checks and removes it, and reservations
     /// never wait on each other. When both locks are needed, acquire the lane's turn first.
@@ -291,6 +299,7 @@ impl<R: Runtime> Lanes<R> {
             model_found: Mutex::default(),
             proof_queue: AsyncMutex::default(),
             closing: AsyncMutex::new(()),
+            asks: AsyncMutex::new(()),
             worktree_use: RwLock::new(()),
             overlay: OnceLock::new(),
             spend: Mutex::new(HashMap::new()),
@@ -2349,6 +2358,33 @@ impl<R: Runtime> Lanes<R> {
         Ok(Value::Array(out))
     }
 
+    /// Whether Cataly takes the owner's messages in a work thread in the Discord room `room`
+    /// (`[cataly] work_threads = "cataly"`): as `[cataly.categories.<id>]` sets it for the
+    /// category of the room's channel (a forum post's: the forum's), else as `[cataly]` does.
+    /// The category is read only while a category sets `work_threads`; `None` (no Discord room)
+    /// follows `[cataly]`.
+    pub(crate) async fn cataly_takes(&self, room: Option<&str>) -> bool {
+        let cfg = self.cfg();
+        let category = match room {
+            Some(room) if cfg.lane_threads_by_category() => self.env.threads.category(room).await,
+            _ => None,
+        };
+        cfg.lead_takes_lane_threads(category)
+    }
+
+    /// [`Self::cataly_takes`] for the thread of the work session `key`. A session without a
+    /// Discord thread, or one that cannot be read, follows `[cataly]`.
+    pub(crate) async fn cataly_takes_lane(&self, key: &str) -> bool {
+        let rec = self
+            .row(key)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|row| serde_json::from_str::<Record>(&row.record).ok());
+        let thread = rec.as_ref().and_then(Record::discord_thread);
+        self.cataly_takes(thread).await
+    }
+
     /// Owner messages in a thread go to the one open lane that names it (DISC-IN req. 41-42).
     /// `None`: no lane owns it; `Some(Err)`: held (two lanes claim it).
     pub(crate) async fn route(&self, relay: &str, room: &str) -> Option<Result<String, String>> {
@@ -3316,6 +3352,10 @@ mod tests {
                 add_owner: None,
             });
             Box::pin(std::future::ready(answer))
+        }
+
+        fn category<'a>(&'a self, _: &'a str) -> BoxFut<'a, Option<Snowflake>> {
+            panic!("thread creation reads no category")
         }
     }
 

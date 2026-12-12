@@ -52,8 +52,8 @@ const DELIVER_RETRIES: [std::time::Duration; 3] = [
 const PAGE: u32 = 256;
 
 /// The lead's kinds, and a lane alert the owner was not told (`[lanes] owner_alerts = false`).
-/// When work threads are Cataly's (`[cataly] work_threads = "cataly"`) every lane alert reaches
-/// it, as it runs those threads.
+/// When the lane's thread is Cataly's (`[cataly] work_threads = "cataly"`, or its category's)
+/// every alert of that lane reaches it, as it runs that thread.
 fn routed(e: &EventRecord, cataly_threads: bool) -> bool {
     TO_LEAD.iter().any(|k| k.name() == e.kind)
         || (e.kind == EventKind::LaneAlert.name()
@@ -291,8 +291,15 @@ pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Res
             .await
             .map_err(|e| e.to_string())?;
         let moved = page.last().map(|e| e.id);
-        let cataly_threads = hub.config().lead_takes_lane_threads();
-        for e in page.iter().filter(|e| routed(e, cataly_threads) && !e.dry) {
+        let some_threads = hub.config().lead_takes_some_lane_threads();
+        for e in page.iter().filter(|e| !e.dry) {
+            // An alert's subject is its work session: Cataly's thread or not, by its category.
+            let cataly_threads = some_threads
+                && e.kind == EventKind::LaneAlert.name()
+                && hub.lanes.cataly_takes_lane(&e.subject).await;
+            if !routed(e, cataly_threads) {
+                continue;
+            }
             // A store read or inbox write that failed may pass: retry under the same identity
             // before advancing the cursor. A persistent file lookup failure must not hide the
             // report text or pretend its attachments were delivered.

@@ -321,6 +321,13 @@ mod tests {
         ) -> BoxFut<'a, Result<crate::lanes::NewThread, (bool, String)>> {
             Box::pin(std::future::ready(Err((false, "not here".into()))))
         }
+
+        fn category<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> BoxFut<'a, Option<crate::relay::discord::Snowflake>> {
+            Box::pin(std::future::ready(None))
+        }
     }
 
     struct Rig {

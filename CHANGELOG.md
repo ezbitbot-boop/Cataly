@@ -19,6 +19,18 @@
 
 ### Added
 
+- Who takes the owner's messages in work threads can differ by Discord category:
+  `[cataly.categories.<id>] work_threads = "work"` or `"cataly"` applies to the work-session
+  threads whose channel is in that category (a forum post: the forum's category), so one
+  category's work sessions answer in their own threads while Cataly takes the rest, or the
+  reverse. Reports, last words, alerts and Cataly's answer to the starting message follow the
+  same choice. Any other thread follows `[cataly] work_threads`; a config without the table
+  works as before. `answer_work = "<key>"` in the same table hands the category's other messages
+  (channels, and threads no work session owns) to the open work session `<key>` instead of
+  Cataly; the last words of the turn that takes one are posted in the room it came from, kept
+  across a hub restart. While that session is not open or is closing, Cataly takes them.
+  0.2.16 and earlier refuse a config with `[cataly.categories]` (an unknown setting): remove it
+  before rolling back.
 - A decisions board, `[decisions] destination`: a Discord room where Cataly keeps one message per
   decision the owner still has to make (title, short summary, a link to the message it was asked
   about, how long it has waited) and deletes it once he has decided. Cataly's tool gains

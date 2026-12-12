@@ -501,7 +501,7 @@ fn config_check(file: Option<&Path>, default_file: &Path, as_json: bool) -> Resu
             // Only reported: `config check` never writes the file.
             soon.extend(c.obsolete_hold().iter().map(|p| config::obsolete_notice(p)));
             soon.extend(c.retired.iter().map(|p| config::retired_notice(p)));
-            let cataly_threads = c.lead_takes_lane_threads();
+            let cataly_threads = c.lead_takes_some_lane_threads();
             soon.extend(c.lanes.quiet_posts.iter().map(|p| {
                 if cataly_threads {
                     format!(

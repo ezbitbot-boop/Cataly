@@ -1405,20 +1405,11 @@ impl<T: Runtime> Core<T> {
                     .map(|(control, _)| bounded(control)),
             }
         };
-        // A thread one open lane names goes to that lane; two claimants hold the room (DISC-IN
-        // req. 41-42). Lanes never answer the owner, so no reply is owed for it (OPC-57).
-        let mut route = self.lanes.route(self.name, &row.room).await;
-        // With `[lead] lane_threads = "lead"` the lead takes a lane's thread too, told whose it is
-        // (or which lanes claim it), and passes the lane its part with `lane.send`.
-        if self.config.borrow().lead_takes_lane_threads()
-            && let Some(owner) = route.take()
-        {
-            text.push_str(&lane_line(owner));
-        }
-        if let Some(Err(why)) = &route {
-            return self.hold(&row.room, &row.message, why).await;
-        }
-        let lane = route.and_then(Result::ok);
+        // Lanes never answer the owner, so no reply is owed for a message handed to one (OPC-57).
+        let lane = match self.lane_route(&row.room, &mut text).await {
+            Err(why) => return self.hold(&row.room, &row.message, &why).await,
+            Ok(lane) => lane,
+        };
         let handed = RelayWrite::Handed {
             relay: self.name.into(),
             room: row.room.clone(),
@@ -1432,6 +1423,14 @@ impl<T: Runtime> Core<T> {
         if let Some(key) = lane {
             self.store.relay(handed).await.map_err(|e| e.to_string())?;
             self.mark_seen(&row.room, &row.message);
+            if self.discord_room(&row.room).is_some()
+                && let Err(why) = self.lanes.asked(&key, &row.room, &row.message).await
+            {
+                log::warn(
+                    "the room to answer in was not kept",
+                    &[("message", &row.message), ("error", &why)],
+                );
+            }
             let message = Message {
                 sender: "owner".into(),
                 text,
@@ -1448,6 +1447,41 @@ impl<T: Runtime> Core<T> {
         let text = self.answer_notice(row, text);
         self.lead_hand_off(row, handed, text, request_id, read_at)
             .await
+    }
+
+    /// The work session that takes the owner's message in `room`, adding to `text` what the taker
+    /// must know; `None`: Cataly takes it; `Err`: the room is held. A thread one open lane names
+    /// goes to that lane; two claimants hold the room (DISC-IN req. 41-42).
+    async fn lane_route(&self, room: &str, text: &mut String) -> Result<Option<String>, String> {
+        let mut route = self.lanes.route(self.name, room).await;
+        let in_work_thread = route.is_some();
+        // With `[lead] lane_threads = "lead"` the lead takes a lane's thread too, told whose it is
+        // (or which lanes claim it), and passes the lane its part with `lane.send`; a
+        // `[cataly.categories.<id>]` decides it for the Discord threads of its category.
+        if in_work_thread
+            && self.lanes.cataly_takes(self.discord_room(room)).await
+            && let Some(owner) = route.take()
+        {
+            text.push_str(&lane_line(owner));
+        }
+        if let Some(Err(why)) = route {
+            return Err(why);
+        }
+        // A Discord message no work session's thread takes goes to the work session its category
+        // names (`answer_work`), if open; it answers in this room with its turn's last words.
+        if !in_work_thread
+            && let Some(room) = self.discord_room(room)
+            && let Some(key) = self.lanes.answer_work_for(room).await
+        {
+            text.push_str(ANSWER_WORK_LINE);
+            return Ok(Some(key));
+        }
+        Ok(route.and_then(Result::ok))
+    }
+
+    /// `room` as a Discord room, for its category; `None` on another relay.
+    fn discord_room<'a>(&self, room: &'a str) -> Option<&'a str> {
+        (self.name == crate::relay::discord::intake::NAME).then_some(room)
     }
 
     /// Whether the message is only one of `[cataly] stop_words`, with no file and not an edit of an
@@ -2778,7 +2812,7 @@ impl<T: Runtime> Core<T> {
         let lookup = self.lookup(source);
         let mut state = lookup.lock().await;
         state.waiting = false;
-        let cataly_threads = self.config.borrow().lead_takes_lane_threads();
+        let cataly_threads = self.lanes.cataly_takes(self.discord_room(room)).await;
         if cataly_threads && let Some(thread) = self.made_room(&mut state, room, source).await? {
             return Ok(Some(thread));
         }
@@ -3087,6 +3121,10 @@ fn answered(parts: &[PartRow], idx: i64) -> bool {
         .iter()
         .any(|p| p.idx > idx && p.state == "pending" && p.turn == 0)
 }
+
+/// The line added to an owner message a category hands to a work session (`answer_work`).
+const ANSWER_WORK_LINE: &str = "\n[answer] This message is from a room your category hands you: \
+     the last words of the turn that takes it are posted there as the answer.";
 
 /// With `[lead] lane_threads = "lead"`, the line added to the lead's request in a lane's thread:
 /// the lane that owns it, or why none does (the claimants).

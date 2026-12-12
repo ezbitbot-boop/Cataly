@@ -2137,6 +2137,55 @@ fn in_catalys_thread_lane_text_goes_to_cataly_not_the_thread() {
     hub.stop();
 }
 
+/// A `[cataly.categories.<id>] work_threads` decides whose the thread is by the category of its
+/// channel: a report there posts to the thread when the category says `work` (Cataly takes the
+/// rest), and is held for Cataly when it says `cataly` (the rest stay the work session's).
+#[test]
+fn a_category_decides_whether_lane_text_posts_in_its_thread() {
+    const CATEGORY: &str = "600000000000000900";
+    for (everywhere, in_category, posted) in [("cataly", "work", true), ("work", "cataly", false)] {
+        let fake = FakeDiscord::start();
+        let (mut hub, work) = lane_hub(&format!(
+            "[cataly]\nmodel = 'fake/chat'\nautostart = false\nwork_threads = '{everywhere}'\n\
+             [cataly.categories.{CATEGORY}]\nwork_threads = '{in_category}'\n"
+        ));
+        let token = hub.private_file("token", "fake-token");
+        fake.channel(CH, 0, Some(CATEGORY));
+        fake.thread(THREAD, CH);
+        let config = std::fs::read_to_string(hub.config_path()).unwrap();
+        hub.write_config(&format!("{config}{}", fake.config(&token, OWNER, &[CH])));
+        start(&mut hub);
+        open(
+            &hub,
+            "c-1",
+            &json!({ "thread": format!("discord:{THREAD}"), "cwd": work }),
+        );
+        let rec = record(&hub, "c-1");
+        let (mut b, _) = hello(&hub, &rec);
+        let reply = b.lane_tool(
+            "c1",
+            &rec["session_id"],
+            json!({ "op": "report", "text": "halfway" }),
+        );
+        assert_eq!(reply["error"], false, "{reply}");
+        let relay = hub.until(WAIT, || {
+            let reports = lane(&hub, "reports", &json!({ "key": "c-1" })).unwrap();
+            let relay = reports[0]["relay"].as_str()?.to_string();
+            (relay != "not posted").then_some(relay)
+        });
+        let case = format!("{everywhere}, {in_category} in the category");
+        let in_thread = || thread_posts(&fake).iter().any(|p| p.contains("halfway"));
+        if posted {
+            assert_eq!(relay, "posted", "{case}");
+            assert!(in_thread(), "{case}");
+        } else {
+            assert_eq!(relay, "held: Cataly's thread", "{case}");
+            assert!(!in_thread(), "{case}");
+        }
+        hub.stop();
+    }
+}
+
 /// The attachment values read from the lead's actual OMP transcript, without touching the path.
 fn offered_to_lead(hub: &TestHub, marker: &str) -> Vec<String> {
     let snapshot = hub.json(&["chat", "status", "--json"]);

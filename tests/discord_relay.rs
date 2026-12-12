@@ -1553,7 +1553,8 @@ fn a_lane_thread_goes_on_after_a_hand_off_in_doubt() {
 fn with_lane_threads_to_the_lead_the_lead_takes_a_lane_thread() {
     let fake = FakeDiscord::start();
     let source = "800000000000000195";
-    let (mut hub, file, asked) = lane_thread_to_lead(&fake, source);
+    let (mut hub, file, asked) =
+        lane_thread_to_lead(&fake, source, "lane_threads = \"lead\"\n", "", None);
     let in_lane = |text: &str| {
         std::fs::read_to_string(&file)
             .unwrap_or_default()
@@ -1626,17 +1627,25 @@ fn with_lane_threads_to_the_lead_the_lead_takes_a_lane_thread() {
     assert!(hub.stop().success());
 }
 
-/// A started hub with `[lead] lane_threads = "lead"` and lane `w-3` open on the thread started
-/// from `source` in `CH`: the hub, the lane's session file, and an ID for the thread's first owner
-/// message (a thread that appears while the hub runs is read from the hub's start on, so its
-/// messages are made now).
-fn lane_thread_to_lead(fake: &FakeDiscord, source: &str) -> (TestHub, String, u64) {
+/// A started hub with `lead` added to `[lead]` (such as `lane_threads = "lead"`), `more` at the
+/// end of its config, `CH` in the Discord category `category`, and lane `w-3` open on the thread
+/// started from `source` in `CH`: the hub, the lane's session file, and an ID for the thread's
+/// first owner message (a thread that appears while the hub runs is read from the hub's start on,
+/// so its messages are made now).
+fn lane_thread_to_lead(
+    fake: &FakeDiscord,
+    source: &str,
+    lead: &str,
+    more: &str,
+    category: Option<&str>,
+) -> (TestHub, String, u64) {
     let mut hub = relay_hub(fake, &["ask"], "");
+    fake.channel(CH, 0, category);
     let work = hub.root.join("work");
     let config = std::fs::read_to_string(hub.config_path()).unwrap();
     hub.write_config(&format!(
-        "{}[lanes]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n",
-        config.replace("[lead]\n", "[lead]\nlane_threads = \"lead\"\n"),
+        "{}[lanes]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n{more}",
+        config.replace("[lead]\n", &format!("[lead]\n{lead}")),
         work.display()
     ));
     hub.fixture(
@@ -1673,6 +1682,119 @@ fn lane_thread_to_lead(fake: &FakeDiscord, source: &str) -> (TestHub, String, u6
             .then_some(())
     });
     (hub, file, now_id())
+}
+
+/// A `[lead.categories.<id>] work_threads` decides who takes the owner's messages in the work
+/// threads whose channel is in that Discord category; a channel in another category follows
+/// `[lead] lane_threads`.
+#[test]
+fn a_category_decides_who_takes_its_work_threads() {
+    const CATEGORY: &str = "600000000000000900";
+    for (everywhere, in_category, there, cataly_takes) in [
+        ("cataly", "work", true, false),
+        ("work", "cataly", true, true),
+        ("cataly", "work", false, true),
+        ("work", "cataly", false, false),
+    ] {
+        let fake = FakeDiscord::start();
+        let source = "800000000000000196";
+        let category = if there {
+            CATEGORY
+        } else {
+            "600000000000000901"
+        };
+        let (mut hub, file, asked) = lane_thread_to_lead(
+            &fake,
+            source,
+            &format!("lane_threads = \"{everywhere}\"\n"),
+            &format!("[lead.categories.{CATEGORY}]\nwork_threads = \"{in_category}\"\n"),
+            Some(category),
+        );
+        let case = format!("{everywhere}, {in_category} in the category, in it: {there}");
+        let text = "how far is the work?";
+        fake.say(FakeDiscord::message(source, asked, OWNER, text));
+        let in_lane = || {
+            std::fs::read_to_string(&file)
+                .unwrap_or_default()
+                .contains(text)
+        };
+        if cataly_takes {
+            let request = hub.until(WAIT, || {
+                requests(&hub).into_iter().find(|r| r.contains(text))
+            });
+            assert!(
+                request.contains("[work session] This room is the thread of work session w-3"),
+                "{case}: {request}"
+            );
+            assert!(!in_lane(), "{case}: the lane does not get it");
+        } else {
+            hub.until(WAIT, || in_lane().then_some(()));
+            assert!(
+                !requests(&hub).iter().any(|r| r.contains(text)),
+                "{case}: Cataly does not get it"
+            );
+        }
+        assert!(hub.stop().success(), "{case}");
+    }
+}
+
+/// A `[lead.categories.<id>] answer_work` hands the owner's messages in that category's channels
+/// to the open work session it names, whose turn's last words answer in the channel; Cataly does
+/// not get them. Naming a work session that is not open leaves them with Cataly.
+#[test]
+fn a_category_hands_its_messages_to_its_open_work_session() {
+    const CATEGORY: &str = "600000000000000900";
+    for (desk, open) in [("w-3", true), ("nobody", false)] {
+        let fake = FakeDiscord::start();
+        let source = "800000000000000197";
+        let (mut hub, file, asked) = lane_thread_to_lead(
+            &fake,
+            source,
+            "",
+            &format!("[lead.categories.{CATEGORY}]\nanswer_work = \"{desk}\"\n"),
+            Some(CATEGORY),
+        );
+        let text = "what did the run show?";
+        fake.say(FakeDiscord::message(CH, asked, OWNER, text));
+        let in_lane = || {
+            std::fs::read_to_string(&file)
+                .unwrap_or_default()
+                .contains(text)
+        };
+        let lane_words = |f: &FakeDiscord| {
+            f.bot_messages(CH)
+                .into_iter()
+                .find(|m| m["content"] == "lane words")
+        };
+        if open {
+            let answer = fake.wait(WAIT, lane_words);
+            assert!(answer["message_reference"].is_null(), "{answer}");
+            assert!(in_lane());
+            assert!(
+                std::fs::read_to_string(&file)
+                    .unwrap()
+                    .contains("[answer] This message is from a room your category hands you")
+            );
+            assert!(!requests(&hub).iter().any(|r| r.contains(text)));
+            let s = status(&hub);
+            assert_eq!(s["counts"]["owed_open"], 0, "no reply is owed: {s}");
+        } else {
+            hub.until(WAIT, || {
+                requests(&hub)
+                    .iter()
+                    .any(|r| r.contains(text))
+                    .then_some(())
+            });
+            fake.wait(WAIT, |f| {
+                f.bot_messages(CH)
+                    .into_iter()
+                    .find(|m| m["content"] == "lead answer")
+            });
+            assert!(!in_lane());
+            assert!(lane_words(&fake).is_none());
+        }
+        assert!(hub.stop().success(), "{desk}");
+    }
 }
 
 /// With `follow_threads = false` the hub reads no threads, so the answer stays in the channel and

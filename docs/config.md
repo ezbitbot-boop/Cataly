@@ -429,6 +429,46 @@ has no chat session to answer messages.
 | `eval` | string | `"on"` | `on`, `ask`, `deny` | Cataly's OMP `eval` tool (browser and computer use). `on`: offered, and it asks only when your OMP approval settings ask. `ask`: offered, and every cell waits for your approval. `deny`: hidden and refused. Applies after a hub restart. See [`[sessions]`](#sessions) for what each sets and the risk. |
 | `stop_words` | list of strings | `[]` (off) | at most 16, each 1–32 characters on one line; matched whole, ignoring case and surrounding blanks | A message of yours that is exactly one of these, with no file, stops the turn under way instead of reaching anyone: in a work session's thread that work session's, elsewhere Cataly's. It is not handed on, it is taken once however often the messenger delivers it, and a reply says what was stopped or that nothing was running. It stops only a turn that was already running when you sent it (one waiting on a question or approval included), and only when it reaches Cataly less than a minute after you sent it, also when it comes late over a lost connection; a turn that started after you sent it (after a restart, for one), or a stop that comes over a minute late, stops nothing, and the reply asks you to send it again. A session in a terminal (`runtime = "tern"`) is not stopped this way; stop it at its terminal. Nothing else is stripped: on Telegram `/stop@your_bot` is not `/stop`. Stopping keeps the conversation; it ends only the turn under way. |
 
+**Per Discord category.** A `[cataly.categories.<id>]` table, keyed by a Discord category's ID,
+sets `work_threads` for the work-session threads whose channel is in that category; a forum post
+counts in the forum's category. Threads in any other category, outside a category, in a DM, or on
+Telegram or Slack follow `[cataly] work_threads`. With one research category taken by its work
+sessions and Cataly taking every other work thread:
+
+```toml
+[cataly]
+model = "anthropic/claude-sonnet-4-5"
+work_threads = "cataly"
+
+[cataly.categories.100000000000000050]
+work_threads = "work"
+```
+
+Everything `work_threads` decides (who takes your messages, whether reports and last words post
+in the thread or wake Cataly, which alerts Cataly hears, where Cataly's answer to the starting
+message goes) follows the thread's category. The hub reads a room's category from Discord only
+while some category sets `work_threads`, and keeps it for 10 minutes: a channel moved to another
+category counts there within that time. When Discord cannot be read, the category read before is
+kept; a room never read follows `[cataly]`. 0.2.16 and earlier refuse a config with
+`[cataly.categories]` (an unknown setting): remove it before rolling back.
+
+`answer_work = "<key>"` in the same table hands that category's messages to a work session
+instead of Cataly: each message of yours in a channel of the category, or in a thread there that
+no work session owns, goes to the open work session `<key>` (open it yourself, with the model you
+want answering there). The last words of the turn that takes it are posted in the room the message
+came from, also when the turn made a report. When one turn takes messages from several rooms
+(its own thread included), its last words go to the room of the newest one handed to it by the
+turn's end; the rooms are kept in the store, so a turn that ends after a hub restart still
+answers there. These messages owe no reply from Cataly: no reminder comes when the work session
+stays silent. While `<key>` is not open, or is closing, Cataly takes the messages as before.
+Messages in a work session's thread follow `work_threads`, never `answer_work`.
+
+```toml
+[cataly.categories.100000000000000050]
+work_threads = "work"
+answer_work = "research-desk"
+```
+
 Memory uses your OMP `memory.backend` setting; Cataly does not enable a backend for you. Fixed
 facts belong in `instructions`. At the first updated hub start, an existing `profile.md` is
 copied there once, preserving its original bytes and archives. If no file was configured,

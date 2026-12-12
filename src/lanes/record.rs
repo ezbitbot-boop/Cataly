@@ -257,16 +257,20 @@ impl Record {
     /// The lane's Discord room, where the owner follows it: its thread, else the room of the
     /// message it started from. `None` for a lane with neither, or one from Telegram or Slack.
     pub(crate) fn room(&self) -> Option<&str> {
+        self.discord_thread().or_else(|| {
+            self.origin
+                .as_deref()
+                .and_then(|o| o.strip_prefix("discord:"))
+                .and_then(|o| o.split_once('/'))
+                .map(|(room, _)| room)
+        })
+    }
+
+    /// The lane's Discord thread's ID; `None` without one, or with a Telegram topic.
+    pub(crate) fn discord_thread(&self) -> Option<&str> {
         self.thread
             .as_deref()
             .and_then(|t| t.strip_prefix("discord:"))
-            .or_else(|| {
-                self.origin
-                    .as_deref()
-                    .and_then(|o| o.strip_prefix("discord:"))
-                    .and_then(|o| o.split_once('/'))
-                    .map(|(room, _)| room)
-            })
     }
 
     /// The text of the state for listings.

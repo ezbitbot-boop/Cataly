@@ -293,11 +293,55 @@ impl Config {
             .is_some_and(|l| l.answers == session::Answers::Tool)
     }
 
-    /// Cataly takes the owner's messages in work threads too (`[cataly] work_threads = "cataly"`).
-    pub(crate) fn lead_takes_lane_threads(&self) -> bool {
+    /// Cataly takes the owner's messages in work threads too (`[cataly] work_threads = "cataly"`):
+    /// in a thread whose channel sits in Discord `category`, as `[cataly.categories.<id>]` sets it
+    /// there, else as `[cataly]` does.
+    pub(crate) fn lead_takes_lane_threads(&self, category: Option<Snowflake>) -> bool {
+        self.lead.as_ref().is_some_and(|l| {
+            category
+                .and_then(|c| l.categories.get(&c))
+                .and_then(|c| c.lane_threads)
+                .unwrap_or(l.lane_threads)
+                == session::LaneThreads::Lead
+        })
+    }
+
+    /// Who takes a work thread depends on its Discord category: a `[cataly.categories.<id>]` sets
+    /// `work_threads`.
+    pub(crate) fn lane_threads_by_category(&self) -> bool {
         self.lead
             .as_ref()
-            .is_some_and(|l| l.lane_threads == session::LaneThreads::Lead)
+            .is_some_and(|l| l.categories.values().any(|c| c.lane_threads.is_some()))
+    }
+
+    /// Cataly takes some work threads: everywhere, or in a category.
+    pub(crate) fn lead_takes_some_lane_threads(&self) -> bool {
+        self.lead.as_ref().is_some_and(|l| {
+            l.lane_threads == session::LaneThreads::Lead
+                || l.categories
+                    .values()
+                    .any(|c| c.lane_threads == Some(session::LaneThreads::Lead))
+        })
+    }
+
+    /// The work session `[cataly.categories.<id>] answer_work` names for Discord `category`.
+    pub(crate) fn answer_work(&self, category: Snowflake) -> Option<&str> {
+        self.lead
+            .as_ref()?
+            .categories
+            .get(&category)?
+            .answer_work
+            .as_deref()
+    }
+
+    /// Some category hands its messages to a work session (`answer_work`), or names this `key`.
+    pub(crate) fn answers_by_work(&self, key: Option<&str>) -> bool {
+        self.lead.as_ref().is_some_and(|l| {
+            l.categories
+                .values()
+                .filter_map(|c| c.answer_work.as_deref())
+                .any(|k| key.is_none_or(|key| key == k))
+        })
     }
 
     /// A destination by name; [`HOME_DESTINATION`] is the owner's home room when a relay has one.
@@ -1427,11 +1471,91 @@ dry_run = true
             assert_eq!(canonical.lead, legacy.lead);
             assert_eq!(canonical.lanes, legacy.lanes);
             assert_eq!(canonical.workers, legacy.workers);
-            assert_eq!(canonical.lead_takes_lane_threads(), cataly_takes_threads);
+            assert_eq!(
+                canonical.lead_takes_lane_threads(None),
+                cataly_takes_threads
+            );
+            assert!(!canonical.lane_threads_by_category());
             assert_eq!(canonical.lanes.model.as_deref(), Some("fake/work"));
             assert_eq!(canonical.workers["box"].lanes, 3);
             assert_eq!(canonical.alias_warnings, Vec::<String>::new());
             assert_eq!(legacy.retired, Vec::<String>::new());
+        }
+    }
+
+    /// `[cataly.categories.<id>] work_threads` decides for the threads of that Discord category;
+    /// any other category, or none, follows `[cataly] work_threads`.
+    #[test]
+    fn a_category_sets_who_takes_its_work_threads() {
+        let (research, dev, other) = (
+            Snowflake::parse("700000000000000001"),
+            Snowflake::parse("700000000000000002"),
+            Snowflake::parse("700000000000000003"),
+        );
+        for (global, legacy) in [("cataly", false), ("work", false), ("cataly", true)] {
+            let section = if legacy { "lead" } else { "cataly" };
+            let c = parse(&format!(
+                "[{section}]\nmodel = 'a/b'\nwork_threads = '{global}'\n\
+                 [{section}.categories.700000000000000001]\nwork_threads = 'work'\n\
+                 [{section}.categories.700000000000000002]\nwork_threads = 'cataly'\n\
+                 [{section}.categories.700000000000000003]\n",
+            ))
+            .unwrap();
+            let everywhere = global == "cataly";
+            assert!(c.lane_threads_by_category());
+            assert!(c.lead_takes_some_lane_threads());
+            assert!(!c.lead_takes_lane_threads(research));
+            assert!(c.lead_takes_lane_threads(dev));
+            assert_eq!(c.lead_takes_lane_threads(other), everywhere);
+            assert_eq!(c.lead_takes_lane_threads(None), everywhere);
+            assert_eq!(
+                c.lead_takes_lane_threads(Snowflake::parse("700000000000000009")),
+                everywhere
+            );
+        }
+        let only_empty =
+            parse("[cataly]\nmodel = 'a/b'\n[cataly.categories.700000000000000001]\n").unwrap();
+        assert!(!only_empty.lane_threads_by_category());
+        assert!(!only_empty.lead_takes_some_lane_threads());
+        assert!(!only_empty.answers_by_work(None));
+        let desk = parse(
+            "[cataly]\nmodel = 'a/b'\n[cataly.categories.700000000000000001]\nanswer_work = 'desk-1'\n",
+        )
+        .unwrap();
+        assert_eq!(desk.answer_work(research.unwrap()), Some("desk-1"));
+        assert_eq!(desk.answer_work(dev.unwrap()), None);
+        assert!(desk.answers_by_work(None) && desk.answers_by_work(Some("desk-1")));
+        assert!(!desk.answers_by_work(Some("other")));
+        assert!(!desk.lane_threads_by_category());
+        for (text, path) in [
+            (
+                "[cataly]\nmodel = 'a/b'\n[cataly.categories.research]\nwork_threads = 'work'\n",
+                "cataly.categories.research",
+            ),
+            (
+                "[cataly]\nmodel = 'a/b'\n[cataly.categories.700000000000000001]\nwork_threads = 'lead'\n",
+                "cataly.categories.700000000000000001.work_threads",
+            ),
+            (
+                "[cataly]\nmodel = 'a/b'\n[cataly.categories.700000000000000001]\nmodel = 'c/d'\n",
+                "cataly.categories.700000000000000001.model",
+            ),
+            (
+                "[cataly]\nmodel = 'a/b'\ncategories = { 700000000000000001 = 'work' }\n",
+                "cataly.categories.700000000000000001",
+            ),
+            (
+                "[cataly]\nmodel = 'a/b'\ncategories = []\n",
+                "cataly.categories",
+            ),
+            (
+                "[cataly]\nmodel = 'a/b'\n[cataly.categories.700000000000000001]\nanswer_work = 'Desk'\n",
+                "cataly.categories.700000000000000001.answer_work",
+            ),
+        ] {
+            let errors = parse(text).unwrap_err();
+            assert_eq!(errors.len(), 1, "{text}: {errors:?}");
+            assert_eq!(errors[0].path, path, "{errors:?}");
         }
     }
 

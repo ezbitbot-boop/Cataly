@@ -10,6 +10,7 @@ use std::time::Duration;
 use super::{CATALY_SECTION, ConfigError, Section, WORK_THREADS};
 use crate::omp::tools::Eval;
 use crate::omp::transcript::model_selector;
+use crate::relay::discord::Snowflake;
 
 pub(crate) mod profile_migration;
 
@@ -182,6 +183,8 @@ pub(crate) struct LeadSettings {
     pub(crate) answers: Answers,
     /// Who takes the owner's messages in a lane's thread.
     pub(crate) lane_threads: LaneThreads,
+    /// `[cataly.categories.<id>]`: what differs in one Discord category, by its ID.
+    pub(crate) categories: BTreeMap<Snowflake, CategorySettings>,
     /// The lead's eval setting: `on` (default) offers it under the owner's OMP approvals, `ask`
     /// holds every cell for the owner, `deny` hides eval.
     pub(crate) eval: Eval,
@@ -278,8 +281,8 @@ fn lane_threads(
         return LaneThreads::default();
     };
     match l.string(errors, key) {
-        None | Some("work") => LaneThreads::Lane,
-        Some("cataly") => LaneThreads::Lead,
+        None => LaneThreads::default(),
+        Some(value @ ("work" | "cataly")) => routing(value),
         Some(legacy @ ("lane" | "lead")) => {
             let (canonical, routing) = if legacy == "lane" {
                 ("work", LaneThreads::Lane)
@@ -297,6 +300,80 @@ fn lane_threads(
             LaneThreads::default()
         }
     }
+}
+
+/// A `work_threads` value already checked to be `work` or `cataly`.
+fn routing(value: &str) -> LaneThreads {
+    if value == "cataly" {
+        LaneThreads::Lead
+    } else {
+        LaneThreads::Lane
+    }
+}
+
+/// `[cataly.categories.<id>]`: settings for the work threads whose channel sits in one Discord
+/// category. A setting left out follows `[cataly]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CategorySettings {
+    /// `work_threads` there; `None` follows `[cataly] work_threads`.
+    pub(crate) lane_threads: Option<LaneThreads>,
+    /// `answer_work`: the work session that takes the owner's messages there that no work
+    /// session's thread takes, instead of Cataly; its turn's last words answer them.
+    pub(crate) answer_work: Option<String>,
+}
+
+/// `[cataly.categories]`: one table per Discord category ID.
+fn categories(
+    errors: &mut Vec<ConfigError>,
+    l: &mut Section<'_>,
+) -> BTreeMap<Snowflake, CategorySettings> {
+    let mut out = BTreeMap::new();
+    let Some(mut table) = l.table(errors, "categories") else {
+        return out;
+    };
+    for (name, value) in table.entries() {
+        let path = table.child(name);
+        let Some(id) = Snowflake::parse(name) else {
+            errors.push(ConfigError {
+                path,
+                message: "expected a Discord category ID".into(),
+            });
+            continue;
+        };
+        let Some(t) = value.as_table() else {
+            errors.push(ConfigError {
+                path,
+                message: "expected a table".into(),
+            });
+            continue;
+        };
+        let mut c = Section::new(path, t);
+        let key = WORK_THREADS.canonical;
+        let lane_threads = match c.string(errors, key) {
+            None => None,
+            Some(value @ ("work" | "cataly")) => Some(routing(value)),
+            Some(_) => {
+                errors.push(c.error(key, "expected work or cataly"));
+                None
+            }
+        };
+        let answer_work = c.string(errors, "answer_work").map(str::to_string);
+        if let Some(why) = answer_work
+            .as_deref()
+            .and_then(crate::lanes::record::key_error)
+        {
+            errors.push(c.error("answer_work", &why));
+        }
+        c.finish(errors);
+        out.insert(
+            id,
+            CategorySettings {
+                lane_threads,
+                answer_work,
+            },
+        );
+    }
+    out
 }
 
 /// `[cataly] eval` and `[work] eval`: `on` (the default), `ask` or `deny`. An invalid value refuses
@@ -471,6 +548,7 @@ fn lead_section(
     let idle_sleep = idle_sleep(errors, &mut l);
     let answers = answers(errors, &mut l);
     let lane_threads = lane_threads(errors, &mut l, warnings);
+    let categories = categories(errors, &mut l);
     let eval = eval(errors, &mut l);
     let stop_words = stop_words(errors, &mut l);
     l.finish(errors);
@@ -485,6 +563,7 @@ fn lead_section(
         idle_sleep,
         answers,
         lane_threads,
+        categories,
         eval,
         stop_words,
     })

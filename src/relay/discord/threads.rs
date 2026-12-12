@@ -4,7 +4,9 @@
 //! creation from an owner message after its source is proven: a post in that forum, else a thread
 //! on the message. Thread discovery for intake stays in `intake` (DISC-IN req. 8-10).
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use hyper::Method;
 use serde_json::{Value, json};
@@ -20,6 +22,12 @@ use crate::relay::http::Kind;
 /// takes them off.
 const OLD_WORDS: [&str; 3] = ["[working] ", "[waiting] ", "[done] "];
 
+/// How long a room's category, once read, is used without reading it again: a channel moved to
+/// another category counts there after this long at most.
+const CATEGORY_FRESH: Duration = Duration::from_mins(10);
+/// Rooms whose category is kept; a full cache starts over.
+const CATEGORIES_MAX: usize = 512;
+
 /// Builds the Discord client from the config in force.
 pub(crate) type MakeRest = Arc<dyn Fn(&Config) -> Result<Arc<Rest>, String> + Send + Sync>;
 
@@ -27,6 +35,8 @@ pub(crate) struct DiscordThreads {
     config: watch::Receiver<Arc<Config>>,
     rest: MakeRest,
     found: Mutex<Option<Found>>,
+    /// Room -> when its category was read, and the category.
+    categories: Mutex<HashMap<Snowflake, (Instant, Option<Snowflake>)>>,
 }
 
 /// The work-session forum found for one server and list of watched channels.
@@ -232,7 +242,56 @@ impl DiscordThreads {
             config,
             rest,
             found: Mutex::new(None),
+            categories: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// [`Threads::category`]: read from Discord at most every [`CATEGORY_FRESH`]. A failed read
+    /// keeps the category read before, else gives `None`.
+    async fn category_now(&self, room: &str) -> Option<Snowflake> {
+        let room = Snowflake::parse(room)?;
+        let kept = self
+            .categories
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&room)
+            .copied();
+        if let Some((at, category)) = kept
+            && at.elapsed() < CATEGORY_FRESH
+        {
+            return category;
+        }
+        let Ok(found) = self.read_category(room).await else {
+            return kept.and_then(|(_, category)| category);
+        };
+        let mut categories = self
+            .categories
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if categories.len() >= CATEGORIES_MAX && !categories.contains_key(&room) {
+            categories.clear();
+        }
+        categories.insert(room, (Instant::now(), found));
+        found
+    }
+
+    /// The category of `room`'s channel: a thread's parent's parent, else the channel's parent.
+    async fn read_category(&self, room: Snowflake) -> Result<Option<Snowflake>, String> {
+        let (rest, _) = self.client()?;
+        let parent = |v: &Value| {
+            v.get("parent_id")
+                .and_then(Value::as_str)
+                .and_then(Snowflake::parse)
+        };
+        let channel = rest.channel(room).await.map_err(|e| e.why)?;
+        if !matches!(channel.get("type").and_then(Value::as_u64), Some(10..=12)) {
+            return Ok(parent(&channel));
+        }
+        let Some(container) = parent(&channel) else {
+            return Ok(None);
+        };
+        let container = rest.channel(container).await.map_err(|e| e.why)?;
+        Ok(parent(&container))
     }
 
     fn client(&self) -> Result<(Arc<Rest>, Arc<Config>), String> {
@@ -574,6 +633,10 @@ impl Threads for DiscordThreads {
     ) -> BoxFut<'a, Result<NewThread, (bool, String)>> {
         Box::pin(self.create_now(room, message, title, alone))
     }
+
+    fn category<'a>(&'a self, room: &'a str) -> BoxFut<'a, Option<Snowflake>> {
+        Box::pin(self.category_now(room))
+    }
 }
 
 #[cfg(test)]
@@ -640,6 +703,39 @@ mod tests {
             .await
             .map(|t| t.id);
         (made, requests(&seen))
+    }
+
+    /// A thread's category is its channel's parent (a forum post's: the forum's), a channel's is
+    /// its own parent, and one read is kept: the second ask of a room reads nothing.
+    #[tokio::test]
+    async fn a_rooms_category_is_its_channels_parent_read_once() {
+        let (threads, seen) = rig(
+            &["10"],
+            Some("9"),
+            &[
+                json!({ "id": "50", "type": 11, "parent_id": "10" }),
+                json!({ "id": "10", "type": 0, "parent_id": "7" }),
+                json!({ "id": "11", "type": 0, "parent_id": "8" }),
+                json!({ "id": "12", "type": 0 }),
+                json!({ "id": "51", "type": 11, "parent_id": "15" }),
+                json!({ "id": "15", "type": 15, "parent_id": "6" }),
+            ],
+        )
+        .await;
+        assert_eq!(threads.category("50").await, Snowflake::parse("7"));
+        assert_eq!(threads.category("50").await, Snowflake::parse("7"));
+        assert_eq!(threads.category("11").await, Snowflake::parse("8"));
+        assert_eq!(threads.category("12").await, None);
+        assert_eq!(threads.category("51").await, Snowflake::parse("6"));
+        let read: Vec<String> = requests(&seen)
+            .into_iter()
+            .map(|(line, _)| line.split(' ').nth(1).unwrap_or("").to_string())
+            .collect();
+        let ends: Vec<&str> = read
+            .iter()
+            .map(|path| path.rsplit('/').next().unwrap_or(""))
+            .collect();
+        assert_eq!(ends, ["50", "10", "11", "12", "51", "15"], "{read:?}");
     }
 
     /// The status `status` set on the thread 50; returns the outcome and the requests.
