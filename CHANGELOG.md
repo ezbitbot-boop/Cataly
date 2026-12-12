@@ -23,6 +23,12 @@
 
 ### Added
 
+- Windows can run local OMP sessions in Tern and open isolated empty SSH worker workspaces
+  without a repository. Existing sessions keep their runtime.
+- Windows Setup offers native model and optional voice provider lists, masked key input and
+  daily call limits. Codex subscription voice uses the local Codex CLI on Windows, Linux and
+  macOS without an API key. The sign-in service monitors the hub for crashes. Host and worker
+  status show Windows CPU use. Global npm and Bun installations support package updates.
 - Hosted sessions follow the existing OMP memory settings by default. Set `[sessions] memory_backend`
   to select Mnemopi or turn memory off. Idle SSH workers can transfer verified project facts
   to a separate chat memory bank when both sides opt in and their Git origins match an explicit

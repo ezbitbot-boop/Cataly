@@ -319,13 +319,17 @@ async fn install(p: &Parsed, paths: &Paths, say: Say) -> Outcome {
         Ok(l) => l,
         Err(e) => return Outcome::Held(e),
     };
+    // `install --from` always targets the native layout, even when npm or Bun supplied
+    // the command. Never use the invoking package as the destination or the runtime.
     #[cfg(windows)]
-    if l.package.is_some() {
-        return Outcome::Held(
-            "this executable belongs to a package; use install.ps1 for a native installation"
-                .into(),
-        );
-    }
+    let l = if l.package.is_some() {
+        match Layout::from_env(None) {
+            Ok(native) => native,
+            Err(e) => return Outcome::Held(e),
+        }
+    } else {
+        l
+    };
     // A foreign file at a link path refuses before anything, the program folder included, exists.
     #[cfg(windows)]
     if let Err(e) = program_separate(&l, paths) {
@@ -541,15 +545,8 @@ async fn restart_switch(
         }
         Err(why) => {
             let _ = stop_hub(paths, say).await;
-            match layout_ops::store_floor(&paths.db_file()) {
-                Ok(None) => {}
-                Ok(Some(floor)) if floor <= crate::store::latest_schema() => {}
-                Ok(Some(floor)) => {
-                    return Outcome::NeedsAttention(say.store_moved_on(&why, floor, was));
-                }
-                Err(error) => {
-                    return Outcome::NeedsAttention(say.switch_back_refused(&why, was, &error));
-                }
+            if let Err(outcome) = can_switch_back(paths, &why, was, say) {
+                return outcome;
             }
             let back = layout_ops::switch(l, was)
                 .and_then(|()| layout_ops::settle_records(l, Some(version)).map(drop));
@@ -561,6 +558,19 @@ async fn restart_switch(
                 Err(e) => Outcome::NeedsAttention(say.neither_came_up(version, &why, was, &e)),
             }
         }
+    }
+}
+
+/// A failed start can already have migrated the store beyond this binary's reader.
+fn can_switch_back(paths: &Paths, why: &str, was: &str, say: Say) -> Result<(), Outcome> {
+    match layout_ops::store_floor(&paths.db_file()) {
+        Ok(Some(floor)) if floor > crate::store::latest_schema() => {
+            Err(Outcome::NeedsAttention(say.store_moved_on(why, floor, was)))
+        }
+        Err(error) => Err(Outcome::NeedsAttention(
+            say.switch_back_refused(why, was, &error),
+        )),
+        Ok(_) => Ok(()),
     }
 }
 
@@ -862,10 +872,18 @@ fn spawn_onboarding_hub(layout: &Layout) -> Result<(), String> {
     let (binary, arg) = if layout.service_marker().exists() {
         // The facade reads the registered startup environment. Start it without the wizard's
         // handles, so its child cannot inherit them either.
-        (layout.command.clone(), crate::sys::service::STARTUP_ARG)
+        (layout.installed_command(), crate::sys::service::STARTUP_ARG)
     } else {
         (layout.hub_command(), "hub")
     };
+    spawn_onboarding(&binary, arg).map(drop)
+}
+
+#[cfg(windows)]
+fn spawn_onboarding(
+    binary: &Path,
+    arg: &str,
+) -> Result<winsafe::guard::CloseHandlePiGuard, String> {
     let binary = binary
         .to_str()
         .ok_or("The installed path is not Unicode.")?;
@@ -884,7 +902,6 @@ fn spawn_onboarding_hub(layout: &Layout) -> Result<(), String> {
         None,
         &mut startup,
     )
-    .map(drop)
     .map_err(|err| err.to_string())
 }
 
@@ -1057,11 +1074,9 @@ async fn package_update(
         return Outcome::Done(say.up_to_date(current, &release.tag));
     }
     let version = release.version.to_string();
-    if cfg!(windows) {
-        return Outcome::Held(format!(
-            "Windows cannot replace this running package executable; stop Cataly and run `{}`",
-            manager.install_hint(&version)
-        ));
+    #[cfg(windows)]
+    if let Err(e) = package.check_image() {
+        return Outcome::Held(e);
     }
     let answering = hub_version(paths).is_some();
     let running = answering && !p.flag("--no-restart");
@@ -1082,6 +1097,10 @@ async fn package_update(
         current,
         say,
     };
+    #[cfg(windows)]
+    if let Err(e) = package.release_image(manager) {
+        return back.go(running, e).await;
+    }
     let installed = match manager.install(&version).await {
         Ok(()) => installed_report(package, &version, say).await,
         Err(e) => Err(e),
@@ -1090,11 +1109,19 @@ async fn package_update(
         Ok(r) => r,
         Err(why) => return back.go(running, why).await,
     };
+    #[cfg(windows)]
+    if let Err(why) = store_preflight(paths, &report, current) {
+        return back.go(running, why).await;
+    }
     if let Err(Outcome::Held(why)) = omp_gate(&report.omp_minimum, false, say).await {
         return match back.reinstall(running).await {
             Ok(()) => Outcome::Held(say.installed_again(&why, current)),
             Err(e) => Outcome::NeedsAttention(say.install_again_failed(&why, current, &e)),
         };
+    }
+    #[cfg(windows)]
+    if let Err(why) = package.refresh_extension().await {
+        return back.go(running, why).await;
     }
     let Some(closed) = closed else {
         return Outcome::Done(say.switched_files(current, &version, answering));
@@ -1110,7 +1137,16 @@ async fn package_update(
             ))
         }
         Err(why) => {
+            #[cfg(unix)]
             let _ = stop_hub(paths, say).await;
+            #[cfg(windows)]
+            if let Err(e) = stop_hub(paths, say).await {
+                return Outcome::NeedsAttention(say.switch_back_refused(&why, current, &e));
+            }
+            #[cfg(windows)]
+            if let Err(outcome) = can_switch_back(paths, &why, current, say) {
+                return outcome;
+            }
             back.go(true, say.did_not_come_up(&version, &why)).await
         }
     }
@@ -1122,7 +1158,16 @@ async fn installed_report(
     version: &str,
     say: Say,
 ) -> Result<release::Report, String> {
+    #[cfg(windows)]
+    package.check_image()?;
     let report = release::candidate_report(&package.binary()).await?;
+    #[cfg(windows)]
+    if report.target != release::TARGET {
+        return Err(format!(
+            "the package reports the wrong target: {}",
+            report.target
+        ));
+    }
     if report.version == version {
         Ok(report)
     } else {
@@ -1173,6 +1218,8 @@ impl Back<'_> {
     async fn reinstall(&self, start: bool) -> Result<(), String> {
         self.manager.install(self.current).await?;
         installed_report(self.package, self.current, self.say).await?;
+        #[cfg(windows)]
+        self.package.refresh_extension().await?;
         if start {
             start_and_wait(self.l, self.paths, self.current, self.say).await?;
         }
@@ -1410,6 +1457,26 @@ fn program_separate(l: &Layout, paths: &Paths) -> Result<(), String> {
     Ok(())
 }
 
+/// Setup and `service disable` both stop a registered hub before revoking startup.
+pub(super) async fn disable_service(
+    layout: &Layout,
+    paths: &Paths,
+) -> Result<Option<PathBuf>, String> {
+    #[cfg(unix)]
+    {
+        let _ = paths;
+        crate::sys::service::disable(layout).await
+    }
+    #[cfg(windows)]
+    crate::sys::service::disable_after_stop(layout, async {
+        if !hub_gone(paths) {
+            stop_hub(paths, Say(Language::English)).await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// `cataly service enable|disable` (IR req. 40).
 async fn service(enable: bool, paths: &Paths) -> Outcome {
     let l = match Layout::of_running() {
@@ -1417,14 +1484,7 @@ async fn service(enable: bool, paths: &Paths) -> Outcome {
         Err(e) => return Outcome::Held(e),
     };
     if !enable {
-        #[cfg(windows)]
-        if l.service_marker().exists()
-            && !hub_gone(paths)
-            && let Err(e) = stop_hub(paths, Say(Language::English)).await
-        {
-            return Outcome::Held(e);
-        }
-        return match crate::sys::service::disable(&l).await {
+        return match disable_service(&l, paths).await {
             Ok(Some(path)) => {
                 Outcome::Done(format!("service stopped and {} removed", path.display()))
             }
@@ -1520,7 +1580,7 @@ async fn refresh_service(paths: &Paths) -> Outcome {
         crate::sys::service::refresh(
             &l,
             &crate::sys::service::Unit {
-                command: &l.command,
+                command: &l.installed_command(),
                 path: &path_line,
                 env_file: &env_path,
                 credentials: &config.sessions.credentials,
@@ -1572,21 +1632,53 @@ fn service_inputs(
     Ok((path_line, env_path, keys))
 }
 
-/// The wizard already started the hub. Register sign-in separately, without requiring OMP
-/// for users who only connected Discord so far.
+/// The wizard already started the hub. Supervise that process without interrupting setup
+/// or requiring OMP for users who only connected Discord so far.
 #[cfg(windows)]
-pub(super) fn register_onboarding_startup(paths: &Paths, config: &Config) -> Result<(), String> {
+pub(super) fn register_onboarding_startup(
+    paths: &Paths,
+    config: &Config,
+) -> Result<Layout, String> {
     let layout = Layout::of_running()?;
     let (path, env_file, _) = service_inputs(paths, config, false)?;
-    crate::sys::service::register(
+    crate::sys::service::register_onboarding(
         &layout,
         &crate::sys::service::Unit {
-            command: &layout.command,
+            command: &layout.installed_command(),
             path: &path,
             env_file: &env_file,
             credentials: &config.sessions.credentials,
         },
-    )
+    )?;
+    Ok(layout)
+}
+
+#[cfg(windows)]
+pub(super) fn supervise_onboarding_hub(layout: &Layout) -> Result<(), String> {
+    // The monitor must not keep the wizard's pipes open. Cross the handle boundary before
+    // building the monitor's restricted environment.
+    let helper = spawn_onboarding(&layout.hub_command(), crate::sys::service::ADOPT_ARG)?;
+    if helper
+        .hProcess
+        .WaitForSingleObject(Some(10_000))
+        .map_err(|e| e.to_string())?
+        != winsafe::co::WAIT::OBJECT_0
+        || helper
+            .hProcess
+            .GetExitCodeProcess()
+            .map_err(|e| e.to_string())?
+            != 0
+    {
+        return Err("Sign-in was registered but the setup hub could not be supervised.".into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(super) fn adopt_onboarding_hub() -> Result<(), String> {
+    let paths = Paths::from_env().map_err(|e| e.to_string())?;
+    let running = hub_status(&paths).ok_or("the setup hub is no longer answering")?;
+    crate::sys::service::adopt_registered(&Layout::of_running()?, running.pid)
 }
 
 /// Writes and starts the user service that runs the installed hub (the caller checked it is
@@ -1602,7 +1694,7 @@ pub(super) async fn enable_service(
         #[cfg(unix)]
         command: &l.hub_command(),
         #[cfg(windows)]
-        command: &l.command,
+        command: &l.installed_command(),
         path: &path_line,
         env_file: &env_path,
         #[cfg(windows)]
@@ -1612,8 +1704,12 @@ pub(super) async fn enable_service(
     let file = crate::sys::service::enable(l, &unit).await?;
     #[cfg(windows)]
     let file = {
-        let file = crate::sys::service::enable(l, &unit)?;
-        let version = l.current_version().ok_or("there is no active release")?;
+        let file = crate::sys::service::enable(l, &unit, hub_status(paths).map(|hub| hub.pid))?;
+        let version = if l.package.is_some() {
+            release::VERSION.to_owned()
+        } else {
+            l.current_version().ok_or("there is no active release")?
+        };
         let until = Instant::now() + START_WAIT;
         loop {
             if hub_version(paths).as_deref() == Some(version.as_str()) {
