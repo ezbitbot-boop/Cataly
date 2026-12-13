@@ -2209,6 +2209,46 @@ fn a_rejected_resume_stays_held_over_restarts_and_the_owner_is_told_once() {
     w.no_orphans();
 }
 
+/// Both identities arrived, but the process exited while the hub awaited the bridge.
+/// Do not bind a dead session as model-unverified or lose the queued input.
+#[test]
+fn a_resume_that_exits_before_bridge_proof_keeps_the_queue_and_anchor() {
+    let mut w = wrapped("", None);
+    let first = original(&mut w);
+    let file = &first["session"]["session_file"];
+    assert!(w.hub.stop().success());
+    w.hub.fixture("omp", "no-bridge", Some(""));
+    w.hub.start();
+    let replies = w.hub.root.join("bin/omp-data/identity-replies");
+    let pid = w.hub.until(Duration::from_secs(10), || {
+        let lines = std::fs::read_to_string(&replies).ok()?;
+        lines.lines().nth(1)?.parse::<u64>().ok()
+    });
+    assert!(
+        w.hub
+            .cli(&["chat", "send", "BEFORE-PROOF"])
+            .status
+            .success()
+    );
+    kill(&pid.into());
+    let failed = held(&w.hub, 10);
+    assert_eq!(
+        failed["anchor"]["session_id"],
+        first["session"]["session_id"]
+    );
+    assert_eq!(user_entries(file, "BEFORE-PROOF"), 0);
+    assert!(told(&w.hub, "chat.slow").is_empty());
+    w.hub.fixture("omp", "no-bridge", None);
+    assert!(w.hub.cli(&["chat", "start"]).status.success());
+    let back = live(&w.hub, &Value::Null);
+    assert_eq!(back["session"]["session_file"], *file);
+    w.hub.until(Duration::from_secs(10), || {
+        (user_entries(file, "BEFORE-PROOF") == 1).then_some(())
+    });
+    assert!(w.hub.stop().success());
+    w.no_orphans();
+}
+
 /// A resume still starting at 15 s tells the owner once, directly: not a failure yet, the
 /// conversation and queued input kept; `chat status` shows the target, the elapsed time and the
 /// attempt. Ready at 20 s binds A, and no hold is told.

@@ -1083,9 +1083,15 @@ impl Session {
             .cancel
             .clone()
             .unwrap_or(never_cancel);
+        // The bridge can still be pending after both identity replies. An EOF or a lost
+        // frame during that wait ends the attempt; it is not a missing model proof.
+        let mut states = session.states();
         let bound = tokio::select! {
             biased;
             () = super::startup::cancelled(&mut cancel) => Err(BindFailure::Cancelled),
+            Some(reason) = async {
+                states.wait_for(|s| s.reason.is_some()).await.ok()?.reason.clone()
+            } => Err(BindFailure::Invalid(reason)),
             result = tokio::time::timeout_at(deadline, session.handshake(&spec, deadline)) => result
                 .unwrap_or(Err(BindFailure::Rpc(RpcError::Timeout("startup deadline")))),
         };
@@ -1188,9 +1194,8 @@ impl Session {
             }
         }
         // What OMP makes of the selector, from the session's own bridge, within the same deadline
-        // (HOST req. 23, 27), less the moment binding needs after it. A bridge that cannot tell, or
-        // never connects, leaves the model unverified and the session bound and fenced, never
-        // retried.
+        // (HOST req. 23, 27), less the moment binding needs after it. A live headless session
+        // whose bridge cannot tell or never connects binds with an unverified model (O11).
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         let connect_by = deadline - BIND_MARGIN.min(left);
         let proof = inner
@@ -1215,6 +1220,13 @@ impl Session {
         let model_check = proof.hold(first.model_state());
         {
             let mut st = inner.lock();
+            // The proof and a stream failure may have become ready on the same poll.
+            if let Some(reason) = &st.fault {
+                return Err(BindFailure::Invalid(reason.clone()));
+            }
+            if inner.rpc.closed() {
+                return Err(BindFailure::Rpc(RpcError::Closed));
+            }
             st.bound = Some((first.session_id.clone(), reported_file.clone()));
             st.transcript_seen = inner.worker.is_none() && Path::new(&first.session_file).is_file();
             st.model_check.clone_from(&model_check);
@@ -1562,7 +1574,10 @@ impl Inner {
 
     /// Faults the session: its status becomes error and nothing more is delivered (HOST req. 33).
     fn fault(&self, reason: &str) {
-        let mut st = self.lock();
+        self.fault_locked(&mut self.lock(), reason);
+    }
+
+    fn fault_locked(&self, st: &mut State, reason: &str) {
         if st.fault.is_some() {
             return;
         }
@@ -1572,12 +1587,12 @@ impl Inner {
         );
         st.fault = Some(reason.to_string());
         self.emit(
-            &mut st,
+            st,
             SessionEvent::Fault {
                 reason: reason.to_string(),
             },
         );
-        self.publish(&mut st);
+        self.publish(st);
     }
 
     async fn call(&self, kind: &str, fields: &[(&str, Value)]) -> Result<rpc::Reply, RpcError> {
@@ -2283,9 +2298,17 @@ async fn event_loop(inner: Arc<Inner>, mut events: mpsc::Receiver<Value>) {
     while let Some(frame) = events.recv().await {
         inner.on_frame(&frame).await;
     }
-    let asked = inner.lock().stopping;
-    if asked {
-        return;
+    {
+        let mut st = inner.lock();
+        if st.stopping {
+            return;
+        }
+        // Until the handshake commits, bind owns cleanup and must return its evidence.
+        // Decide under the same lock as the binding so neither side misses the exit.
+        if st.bound.is_none() {
+            inner.fault_locked(&mut st, "OMP output closed during startup");
+            return;
+        }
     }
     let proc = inner.proc.lock().await.take();
     let (detail, cleanup) = match proc {

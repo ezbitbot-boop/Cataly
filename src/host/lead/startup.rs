@@ -253,13 +253,14 @@ pub(crate) async fn cancelled(cancel: &mut tokio::sync::watch::Receiver<bool>) {
     }
 }
 
-/// Reports prolonged startup once without dropping the owned startup/cleanup future.
-pub(crate) async fn with_notice<F: Future>(start: F, notice: impl FnOnce()) -> F::Output {
+/// Reports prolonged startup once. Keep the notice valid only while the owned future is pending.
+pub(crate) async fn with_notice<F: Future, T>(start: F, notice: impl FnOnce() -> T) -> F::Output {
     tokio::pin!(start);
     tokio::select! {
+        biased;
         result = &mut start => result,
         () = tokio::time::sleep(STARTUP_NOTICE) => {
-            notice();
+            let _pending = notice();
             start.await
         }
     }
@@ -285,6 +286,13 @@ mod tests {
         assert_eq!(noticed.get(), Some(Duration::from_secs(15)));
         assert_eq!(result, "bound A");
         assert_eq!(began.elapsed(), Duration::from_secs(59));
+
+        noticed.set(None);
+        with_notice(tokio::time::sleep(STARTUP_NOTICE), || {
+            noticed.set(Some(began.elapsed()));
+        })
+        .await;
+        assert_eq!(noticed.get(), None, "ready on the notice boundary");
     }
 
     /// An automatic start continues only a live episode: 250 s into its window, with less left

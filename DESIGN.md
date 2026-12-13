@@ -280,7 +280,9 @@ time with immediate "busy" refusal; delivery receipts keyed by request ID (HOST-
   nothing secret in argv (HOST-06, req. 21).
 - Start sequence: record first, then spawn. Cataly and work sessions have 60 s per attempt to confirm
   readiness and identity, a notice at 15 s, and a 5-minute window for exact-session retry after a
-  timeout with proven exit. See the startup rules in [configuration](docs/config.md#cataly).
+  timeout with proven exit. A headless process that closes its output before binding fails
+  that attempt even if it already reported its identity twice. See the startup rules in
+  [configuration](docs/config.md#cataly).
 - Close: end stdin, wait 15 s, SIGTERM, 5 s, SIGKILL; signals only to the hub's own unreaped child.
 - At binding time the transcript is whatever `get_state` reports, not the path the hub asked for: OMP gives a
   process a fresh sibling file (new session ID, `parentSession` set) when another live process already holds the

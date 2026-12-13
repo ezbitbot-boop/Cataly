@@ -587,6 +587,9 @@ rpc() {
             esac
         fi
         printf '{"type":"response","id":"%s","command":"%s","success":%s,"data":%s}\n' "$cid" "$kind" "$ok" "$data"
+        if [ "$kind" = get_state ] && [ -n "$resume" ] && [ -f "$dir/no-bridge" ]; then
+            echo "$$" >> "$dir/identity-replies"
+        fi
         case "$kind" in
         prompt | follow_up)
             [ "$ok" = true ] && [ -f "$dir/turns" ] && turn "$line" "$cid" ;;

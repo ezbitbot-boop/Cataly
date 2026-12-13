@@ -185,7 +185,17 @@ impl View {
         if let Some(f) = &self.attempt.failed {
             // What happened, in plain words; its stage, outcome, cleanup and raw detail are in
             // `cataly chat status --json`.
-            let (what, _) = f.cause.text(language);
+            // A single timed-out attempt is not evidence that the recovery window ran out.
+            let what = if f.outcome == Some(super::startup::StartupOutcome::Timeout)
+                && f.cause == notice::Cause::Exhausted
+            {
+                match language {
+                    crate::config::Language::Korean => "이번 시작 시도의 제한 시간이 지났어요.",
+                    crate::config::Language::English => "This startup attempt timed out.",
+                }
+            } else {
+                f.cause.text(language).0
+            };
             let ago = ago(f.at_ms);
             lines.push(match language {
                 crate::config::Language::Korean => format!("마지막 시도 ({ago}초 전): {what}"),
@@ -1072,10 +1082,13 @@ impl<R: Runtime> Lead<R> {
                         Emit::new(EventKind::LeadNotStarted, Severity::Warning, true, "lead")
                             .with("reason", reason),
                     );
+                    let pending = Arc::new(());
                     self.notices.send(notice::Notice::Slow {
                         handle: attempt,
                         session: existing,
+                        pending: Arc::downgrade(&pending),
                     });
+                    pending
                 },
             )
             .await
@@ -1246,6 +1259,18 @@ impl<R: Runtime> Lead<R> {
         how: LeadStart,
         note: Option<String>,
     ) -> Result<(), String> {
+        // Subscribe before inspecting the snapshot or waiting for the store. An exit before
+        // subscription is in the snapshot; one during the commit is queued for the watcher.
+        let events = session.subscribe();
+        if let Some(stop) = &session.snapshot().stop {
+            let error = StartError::Startup {
+                stage: super::startup::StartupStage::Binding,
+                outcome: super::startup::StartupOutcome::Rejected,
+                cleanup: stop.cleanup,
+                detail: format!("OMP exited before the lead binding: {}", stop.how),
+            };
+            return Err(self.not_started(handle, &error, None).await);
+        }
         let committed = async {
             let canonical = binding_file(Path::new(&started.file), how)?;
             let update = SessionUpdate {
@@ -1299,12 +1324,7 @@ impl<R: Runtime> Lead<R> {
         self.set_phase(Phase::Live, started.held.clone());
         self.touch();
         let identity = (started.session_id.clone(), PathBuf::from(&started.file));
-        tokio::spawn(Arc::clone(self).watch(
-            handle,
-            identity,
-            session.subscribe(),
-            session.states(),
-        ));
+        tokio::spawn(Arc::clone(self).watch(handle, identity, events, session.states()));
         self.emit(
             Emit::new(EventKind::LeadStarted, Severity::Info, false, "lead")
                 .with("session", &started.session_id)

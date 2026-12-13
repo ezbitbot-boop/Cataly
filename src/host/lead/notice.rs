@@ -29,6 +29,8 @@ pub(super) enum Notice {
     Slow {
         handle: String,
         session: Option<String>,
+        /// The attempt may finish while the notice waits in the queue or on the store.
+        pending: std::sync::Weak<()>,
     },
     /// The lead is held, with the reason the hub gave.
     Held(String),
@@ -401,18 +403,18 @@ pub(crate) fn held_text(language: Language, reason: &str, anchor: Option<&Anchor
 pub(crate) fn slow_text(language: Language, session: Option<&str>, attempt: u32) -> String {
     match (language, session) {
         (Language::Korean, Some(id)) => format!(
-            "Cataly가 기존 대화를 15초째 여는 중입니다(세션 {id}, {attempt}번째 시도). 아직 실패가 아닙니다. 대화와 작업, 대기 중인 메시지는 보존되며 준비되면 그 대화로 전달됩니다.\n\
-             한 번의 시도는 최대 60초, 재시도는 최대 5분까지 이어집니다. 진행 상황은 `cataly chat status`로 볼 수 있고, 결국 보류되면 한 번 더 알려드립니다."
+            "Cataly가 기존 대화를 열기 시작한 지 15초가 지났습니다(세션 {id}, {attempt}번째 시도). 아직 실패가 아닙니다. 대화와 작업은 보존되며 대기 중인 메시지는 준비되면 그 대화로 전달됩니다.\n\
+             OMP 시작 제한은 시도당 60초입니다. 시간 초과 후 안전하게 종료된 경우에만 재시도하며, 첫 시도부터 전체 복구 시간은 최대 5분입니다. `cataly chat status`로 진행 상황을 확인하세요. 보류되면 다시 알려드립니다."
         ),
-        (Language::Korean, None) => "Cataly: 요청하신 새 대화를 15초째 시작하는 중입니다. 아직 실패가 아닙니다. 대기 중인 메시지는 보존되며 준비되면 전달되고, 이전 대화 기록도 그대로 남아 있습니다.\n\
-             한 번의 시도는 최대 60초입니다. 진행 상황은 `cataly chat status`로 볼 수 있고, 결국 보류되면 한 번 더 알려드립니다."
+        (Language::Korean, None) => "Cataly가 새 대화를 시작한 지 15초가 지났습니다. 아직 실패가 아닙니다. 대기 중인 메시지는 보존되며 준비되면 전달되고, 이전 대화 기록도 그대로 남아 있습니다.\n\
+             OMP 시작 제한은 60초입니다. `cataly chat status`로 진행 상황을 확인하세요. 보류되면 다시 알려드립니다."
             .into(),
         (Language::English, Some(id)) => format!(
             "Cataly has been starting its existing conversation for 15 s (session {id}, attempt {attempt}). This is not a failure yet: the conversation, its work and your queued messages are kept, and the messages go to it once it is ready.\n\
-             Each attempt may take up to 60 s; retries continue for up to 5 minutes. `cataly chat status` shows progress; you hear once more only if it ends held."
+             OMP has 60 s to start per attempt. Cataly retries only after a timeout and a confirmed exit. Recovery takes up to 5 minutes total, including the first attempt. `cataly chat status` shows progress; you hear once more only if it ends held."
         ),
-        (Language::English, None) => "Cataly has been starting the new conversation you asked for for 15 s. This is not a failure yet: your queued messages are kept and go to it once it is ready, and the earlier conversation stays recorded.\n\
-             An attempt may take up to 60 s. `cataly chat status` shows progress; you hear once more only if it ends held."
+        (Language::English, None) => "Cataly has been starting a new conversation for 15 s. This is not a failure yet: your queued messages are kept and go to it once it is ready, and the earlier conversation stays recorded.\n\
+             OMP has 60 s to start. `cataly chat status` shows progress; you hear once more only if it ends held."
             .into(),
     }
 }
@@ -470,7 +472,14 @@ async fn one(env: &Env, notice: Notice) -> Result<(), String> {
                 remember(env, HELD, None).await?;
             }
         }
-        Notice::Slow { handle, session } => {
+        Notice::Slow {
+            handle,
+            session,
+            pending,
+        } => {
+            if pending.strong_count() == 0 {
+                return Ok(());
+            }
             let active = episode
                 .as_ref()
                 .filter(|e| e.state == "active" && session.as_deref() == Some(&e.session_id));
@@ -482,6 +491,10 @@ async fn one(env: &Env, notice: Notice) -> Result<(), String> {
                 return Ok(());
             }
             remember(env, SLOW, Some(key)).await?;
+            if pending.strong_count() == 0 {
+                // A later retry in this episode still deserves its own first notice.
+                return remember(env, SLOW, None).await;
+            }
             let attempt = active.map_or(1, |e| e.retries.saturating_add(1));
             let text = slow_text(language, session.as_deref(), attempt);
             (env.events)(
