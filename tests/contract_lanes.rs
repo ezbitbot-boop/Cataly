@@ -1162,13 +1162,15 @@ fn a_lanes_eval_cell_waits_for_the_owner_in_stock_omp() {
     let mut l = Lanes::with("eval = \"ask\"\n", "");
     l.start();
     l.open("ev-1");
-    l.hub.until(WAIT, || {
-        let r = l.record("ev-1");
-        (r["live"] == true && r["state"] == "running").then_some(())
-    });
     let cell = json!({ "language": "js", "code": "console.log('EVAL' + '-RAN')" });
     let answers = [("Deny", false), ("Approve", true), ("Deny", false)];
     for (seen, (answer, runs)) in answers.into_iter().enumerate() {
+        // The model records the tool result before streaming the end of the turn.
+        // Send each cell as a new turn, not a steer into the previous one.
+        l.hub.until(WAIT, || {
+            let r = work_status(&l, "ev-1");
+            (r["live"] == true && r["state"] == "running" && r["agent"] == "idle").then_some(())
+        });
         let text = format!("Run this.\nCALL eval {cell}");
         l.lane("send", &json!({ "key": "ev-1", "text": text }))
             .unwrap();
