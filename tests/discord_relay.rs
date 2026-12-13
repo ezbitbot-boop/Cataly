@@ -2093,7 +2093,10 @@ fn a_desk_answer_cut_off_before_its_post_is_posted_once_after_the_restart() {
     desk_idle(&hub);
     assert_eq!(posts_with(&fake, CH, "GAP_ANSWER").len(), 1);
     assert!(hub.stop().success());
-    assert!(posts_with(&fake, source, "GAP_ANSWER").is_empty());
+    assert_eq!(
+        posts_with(&fake, source, "GAP_ANSWER"),
+        Vec::<String>::new()
+    );
 }
 
 /// With `follow_threads = false` the hub reads no threads, so the answer stays in the channel and

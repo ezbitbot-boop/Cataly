@@ -159,11 +159,14 @@ fn a_reload_changes_only_the_next_category_handoff() {
         local_turn(&hub, &fake, &[thread], "BACK_IN_THREAD");
         assert!(hub.stop().success());
         for room in [thread, other] {
-            assert!(posts_with(&fake, room, "FIRST_REPLY").is_empty());
-            assert!(posts_with(&fake, room, reply).is_empty());
+            assert_eq!(posts_with(&fake, room, "FIRST_REPLY"), Vec::<String>::new());
+            assert_eq!(posts_with(&fake, room, reply), Vec::<String>::new());
         }
         assert_eq!(replies_to(&fake, CH, "FIRST_REPLY"), [first.to_string()]);
-        assert!(posts_with(&fake, CH, "BACK_IN_THREAD").is_empty());
+        assert_eq!(
+            posts_with(&fake, CH, "BACK_IN_THREAD"),
+            Vec::<String>::new()
+        );
     }
 }
 
@@ -228,7 +231,10 @@ fn a_restart_before_the_inbox_receipt_keeps_the_original_desk() {
     fake.wait(WAIT, |f| posts_with(f, CH, "RESUMED_REPLY").pop());
     assert!(hub.stop().success());
     assert_eq!(replies_to(&fake, CH, "RESUMED_REPLY"), [id.to_string()]);
-    assert!(posts_with(&fake, thread, "RESUMED_REPLY").is_empty());
+    assert_eq!(
+        posts_with(&fake, thread, "RESUMED_REPLY"),
+        Vec::<String>::new()
+    );
 }
 
 /// Only the answer to the category request goes back to its room. Once that turn ends, OMP's

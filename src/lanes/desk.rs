@@ -108,8 +108,7 @@ impl<R: Runtime> Lanes<R> {
             .store
             .read(move |r| r.handoff(NAME, &room, &message))
             .await
-            .map(|h| h.is_some_and(|h| h.target == rec.key))
-            .unwrap_or(true)
+            .map_or(true, |h| h.is_some_and(|h| h.target == rec.key))
     }
 }
 
