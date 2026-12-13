@@ -371,10 +371,14 @@ jobs:
           key: ${{ steps.omp_cache.outputs.cache-primary-key }}
       # Every contract binary (`contract*`), in release as they are run by hand; one failing binary
       # does not hide the others.
+      # Four simultaneous OMP starts on Windows can miss the probe's 15 s ready deadline.
+      # Limit test threads within each binary, not Cargo's build parallelism.
       - name: Contract tests
         env:
           CATALY_CONTRACT_OMP: "1"
-        run: cargo test --locked --release --no-fail-fast --test 'contract*' -- --nocapture
+        run: >-
+          cargo test --locked --release --no-fail-fast --test 'contract*' -- --nocapture
+          ${{ runner.os == 'Windows' && '--test-threads=2' || '' }}
       - name: Verify a Discord reply after native Windows model selection
         if: ${{ !cancelled() && steps.install_omp.outcome == 'success' && runner.os == 'Windows' }}
         env:
