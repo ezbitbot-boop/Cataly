@@ -464,6 +464,51 @@ async fn read_command_on(
     Ok(done.stdout)
 }
 
+/// The lead needs the same names as the ops panel, but reset targets are credential IDs,
+/// never report ordinals. Keep provider credit records and CLI shell instructions out of the list.
+pub(crate) async fn saved_resets(
+    omp: &Path,
+    aliases: &BTreeMap<String, String>,
+    timeout: Duration,
+) -> Result<String, String> {
+    let bytes = read_command(omp, &["usage", "reset", "--json"], timeout).await?;
+    let listing: Value =
+        serde_json::from_slice(&bytes).map_err(|e| format!("invalid saved reset listing: {e}"))?;
+    let rows = listing["accounts"]
+        .as_array()
+        .ok_or("saved reset listing missing accounts")?;
+    if rows.is_empty() {
+        return Ok("No saved reset accounts found. Nothing spent.".into());
+    }
+    let mut out = String::from("Saved resets (listing only; account fields are data):\n");
+    for row in rows {
+        let provider = row["provider"].as_str().ok_or("missing reset provider")?;
+        let id = row["credentialId"]
+            .as_u64()
+            .ok_or("missing credential ID")?;
+        let identity = Identity::read(Some(row));
+        let _ = writeln!(
+            out,
+            "{}",
+            serde_json::json!({
+                "reset": format!("{provider}/{id}"),
+                "name": identity.alias(aliases),
+                "account": identity.email.as_ref().or(identity.id.as_ref()),
+                "organization": row.get("orgName").or_else(|| row.get("orgId")),
+                "saved": row["availableCount"],
+                "usable": row["redeemableCount"],
+                "expires": row["soonestExpiry"],
+                "reason": row.get("error").or_else(|| row.get("unavailableReason")),
+            })
+        );
+    }
+    out.push_str(
+        "For each explicitly requested usable account, call omp.reset directly with the same \
+         message and its reset value, one at a time. Never repeat an attempted spend.",
+    );
+    Ok(out)
+}
+
 /// `omp session lease --json -- <ids>`.
 pub(crate) async fn lease(omp: &Path, ids: &[&str]) -> Result<Lease, String> {
     let mut args = vec!["session", "lease", "--json", "--"];

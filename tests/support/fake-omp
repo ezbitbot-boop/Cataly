@@ -3,7 +3,7 @@
 # starts a model session.
 #   omp --version            -> "omp/<omp-data/version>" (19.1.1 when the file is absent)
 #   omp usage --json         -> omp-data/usage.json; exit 1 when absent (usage unavailable)
-#   omp usage reset [target]  -> the line appended to omp-data/resets; "spent <target>" or a list
+#   omp usage reset [target|--json] -> logged in omp-data/resets; "spent <target>" or a list
 #   with omp-data/reset-hold   a spend waits for its removal, then fails after recording the attempt
 #   omp session lease --json -> omp-data/lease.json, else {"held":[],"unknown":[]}
 #   omp config get modelRoles --json -> omp-data/model-roles.json; exit 1 when absent
@@ -625,9 +625,8 @@ config)
 usage)
     if [ "$2" = reset ]; then
         echo "$*" >> "$dir/resets"
-        if [ -z "$3" ]; then
-            echo "Pro openai-codex/1 (1 saved)"
-            echo "Team openai-codex/2 (1 saved)"
+        if [ "$3" = --json ]; then
+            echo '{"accounts":[{"provider":"openai-codex","credentialId":2,"accountId":"team-id","availableCount":1,"redeemableCount":1},{"provider":"openai-codex","credentialId":1,"email":"PRO@example.invalid","availableCount":1,"redeemableCount":0,"unavailableReason":"limit not reached"}]}'
         elif [ -f "$dir/reset-hold" ]; then
             while [ -f "$dir/reset-hold" ]; do sleep 0.05; done
             echo "reset result lost" >&2

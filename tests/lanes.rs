@@ -3059,7 +3059,9 @@ fn the_lead_updates_only_on_the_owners_word() {
 /// again; a stranger's message, a forward, a quoted message or no message runs none of them.
 #[test]
 fn owner_bound_ops_run_on_the_owners_word_only() {
-    let (fake, mut hub, _work) = discord_lane_hub();
+    let (fake, mut hub, _work) = discord_lane_hub_with(|_| {
+        "[ops.accounts]\n\"pro@example.invalid\" = \"Pro\"\nteam-id = \"Team\"\n".into()
+    });
     let (mut b, meta) = lead_bridge(&hub);
     let s = meta["session"].clone();
     let base = 800_000_000_000_000_501;
@@ -3132,10 +3134,20 @@ fn owner_bound_ops_run_on_the_owners_word_only() {
     let (why, err) = lead_tool(&mut b, &s, "reset2", with(&ops[1]));
     assert!(err && why.contains("once per owner message"), "{why}");
     let (listed, err) = lead_tool(&mut b, &s, "list", with(&json!({ "op": "omp.reset" })));
-    assert!(
-        !err && listed.contains("saved"),
-        "listing spends nothing: {listed}"
-    );
+    assert!(!err && !listed.contains("omp usage reset"), "{listed}");
+    let row = |name: &str| {
+        listed
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|row| row["name"] == name)
+            .unwrap_or_else(|| panic!("missing {name} in {listed}"))
+    };
+    let pro = row("Pro");
+    assert_eq!(pro["reset"], "openai-codex/1");
+    assert_eq!(pro["saved"], 1);
+    assert_eq!(pro["usable"], 0);
+    assert_eq!(pro["reason"], "limit not reached");
+    assert_eq!(row("Team")["reset"], "openai-codex/2");
     let team = with(&json!({ "op": "omp.reset", "reset": " CODEX / 002 " }));
     let (spent, err) = lead_tool(&mut b, &s, "team", team);
     assert!(!err && spent.contains("spent openai-codex/2"), "{spent}");
@@ -3144,7 +3156,7 @@ fn owner_bound_ops_run_on_the_owners_word_only() {
     assert!(err && why.contains("once per owner message"), "{why}");
     assert_eq!(
         std::fs::read_to_string(&resets).unwrap(),
-        "usage reset openai-codex/1\nusage reset\nusage reset openai-codex/2\n"
+        "usage reset openai-codex/1\nusage reset --json\nusage reset openai-codex/2\n"
     );
     let (accepted, err) = lead_tool(&mut b, &s, "restart1", with(&ops[2]));
     assert!(
@@ -3184,6 +3196,13 @@ fn resets_do_not_overlap_or_retry_after_a_lost_result() {
     let lost = b.reply(first);
     assert_eq!(lost["error"], true);
     assert_eq!(lost["text"], "reset result lost");
+    let (receipt, err) = lead_tool(
+        &mut b,
+        s,
+        "lookup",
+        json!({"op":"call.result","call":"pro"}),
+    );
+    assert!(err && receipt == "reset result lost", "{receipt}");
     let (why, err) = lead_tool(&mut b, s, "retry", reset(1));
     assert!(err && why.contains("once per owner message"), "{why}");
     let (spent, err) = lead_tool(&mut b, s, "team", reset(2));
@@ -4526,12 +4545,14 @@ fn the_leads_shell_veto_refuses_spend_and_requires_direct_tool_calls() {
             json!({ "tool": "bash", "command": command, "session": s }),
         )
     };
-    // Rule 0 refuses only a spend, and says why and what to tell the owner (DESIGN 9.2).
+    // The veto points the lead back to the owner-bound op, even for a listing.
     let refused = shell(&mut b, "omp usage reset");
     assert_eq!(refused["allow"], false);
     let why = refused["reason"].as_str().unwrap();
     assert!(
-        why.contains("spend") && why.contains("tell the owner"),
+        why.contains("omp.reset")
+            && why.contains("message")
+            && why.contains("without asking again"),
         "{refused}"
     );
     // A `cataly` line passes the veto: the socket's roles refuse a session's owner verbs (DESIGN 8;

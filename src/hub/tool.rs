@@ -75,9 +75,10 @@ const DESCRIPTION: &str = "Cataly's records and watches. op is one of: answer (m
     title?: the subject; the voice request is the owner's word), model.set (model, \
     message), persona.set (name?: a name his message says, text?: whole sentences or whole lines of personality copied word for word from his message, not a fragment; at least one; message), \
     avatar.set (message: his message with one JPEG, PNG or GIF image attached; you name no address), \
-    worker.add (host, name?, host_key?, repo?, work?, tailscale?, message), omp.reset (reset?: without it \
-    lists saved resets; use a listed provider/numeric ID only for an account the owner explicitly included. \
-    Respect exclusions, ask about ambiguous names and spend sequentially, once per account per message). \
+    worker.add (host, name?, host_key?, repo?, work?, tailscale?, message), omp.reset (message, reset?: \
+    omit reset to list saved resets; for a spend explicitly requested by the owner use the same message \
+    and a listed provider/numeric ID. Respect exclusions, ask only about ambiguous names and spend \
+    sequentially, once per account per message. Use call.result for a missing reply, never repeat a spend). \
     superkit.set (enabled: true or false, message: the owner's own standalone request for that setting, \
     e.g. \"Please turn off Superkit for Cataly\" or \"카탈리 슈퍼킷 켜 줘\"; no target argument): sets managed \
     Superkit for future Cataly-hosted OMP starts, once per owner message; leaves running sessions alone. \
@@ -132,9 +133,9 @@ pub(crate) fn definition(name: &str) -> Value {
         "label": "Cataly",
         "timeout_ms": TIMEOUT_MS,
         // Answers wait for the messenger to post (at most `relay::intake::ANSWER_WAIT`);
-        // `avatar.set` for the hub's own deadline (`avatar::WAIT`).
+        // `avatar.set` and `omp.reset` wait past the hub's own deadlines.
         "op_timeout_ms": { "answer": ANSWER_TIMEOUT_MS, "hub.restart.result": ANSWER_TIMEOUT_MS,
-            "avatar.set": super::avatar::BRIDGE_WAIT_MS },
+            "avatar.set": super::avatar::BRIDGE_WAIT_MS, "omp.reset": super::owner::RESET_BRIDGE_WAIT_MS },
         // The op the bridge names when it stops waiting for a call.
         "result_op": CALL_RESULT,
         "description": DESCRIPTION,
@@ -273,7 +274,7 @@ async fn call_result(hub: &Hub, input: &Value) -> Result<String, String> {
         return Err(format!(
             "no call {call} reached Cataly since it started at {}: it never arrived, or it came \
              before that start. Check what it would have changed (work.status for a work \
-             session) before repeating it",
+             session). Never repeat a reset spend; list balances and report uncertainty",
             crate::jobs::instant_text(hub.started_ms)
         ));
     };
@@ -293,6 +294,12 @@ async fn call_result(hub: &Hub, input: &Value) -> Result<String, String> {
 /// What a call whose run ended without an answer gives: its task failed inside the hub, which went
 /// on (a hub that stopped forgets its calls, so those read back as unknown).
 pub(crate) fn lost(call: &str, op: &str) -> String {
+    if op == "omp.reset" {
+        return format!(
+            "call {call} ({op}) ended without an answer. The result is unknown. \
+             List balances without a reset target; do not repeat a spend."
+        );
+    }
     format!(
         "call {call} ({op}) ended without an answer: it failed inside Cataly. Check what it \
          would have changed (work.status for a work session) before repeating it"

@@ -680,8 +680,11 @@ not establish a hard no-spend guarantee:
   `codexResets.autoRedeemWeekly`, `claudeResets.autoRedeem5h`, `claudeResets.autoRedeemWeekly` and
   `claudeResets.autoRedeemFable`. This stops only OMP's automatic redemption in the configured session.
   An explicit CLI/API request with usable credentials need not consult those settings. The hub runs
-  `omp usage reset` only for Cataly's `omp.reset`. The lead matches the owner's explicit choices to
-  listed accounts, honors exclusions and asks about ambiguous names. The hub admits one attempt per
+  `omp usage reset` only for Cataly's `omp.reset`. The read-only `--json` listing pairs each
+  credential ID with its configured `[ops.accounts]` name, saved balance and usable balance.
+  The lead matches explicit choices, honors exclusions and asks only about ambiguous names.
+  A lost response is not proof that nothing was spent: read the original result and check balances
+  without repeating the spend. The hub admits one attempt per
   canonical provider and numeric credential ID per message, one account at a time. Listing spends
   nothing. Before starting OMP it records the target and the old message key together in `once_ids`.
   A companion marker distinguishes these writes from older spends with no known target. Those block

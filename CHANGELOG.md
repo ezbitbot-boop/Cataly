@@ -4,6 +4,9 @@
 
 ### Fixes
 
+- Saved reset requests use the account names from `[ops.accounts]` and distinguish saved
+  resets from usable ones. Cataly waits for OMP's result instead of timing out after one
+  minute and does not treat a missing reply as proof that nothing was spent.
 - Hosted language servers exit with their OMP session instead of staying warm in a shared
   daemon. On Linux, a tool killed by the kernel for lack of memory no longer takes down the
   whole systemd service. The hub itself still restarts on failure.

@@ -44,6 +44,9 @@ pub(super) const CHILD_ENV: [&str; 7] = [
 ];
 /// `worker add` connects and checks over SSH; `omp usage reset` asks the provider.
 const CHILD_WAIT: Duration = Duration::from_mins(3);
+/// Allow both termination waits and pipe drainage before the bridge gives up on a reset.
+pub(super) const RESET_BRIDGE_WAIT_MS: u64 =
+    (CHILD_WAIT.as_secs() + 2 * KILL_GRACE.as_secs() + 10) * 1000;
 /// Output of such a child kept for the result.
 const CHILD_OUTPUT: u64 = 8 * 1024;
 
@@ -715,24 +718,31 @@ async fn reset(hub: &Hub, word: &Word, input: &Value) -> Result<String, String> 
     let config = hub.config();
     let omp = crate::omp::resolve(&config.omp.path)
         .ok_or_else(|| format!("OMP ('{}') is not found", config.omp.path))?;
-    let mut argv = vec![omp.display().to_string(), "usage".into(), "reset".into()];
     if p::RESET.raw(input).is_none() {
-        return child(&argv).await;
+        return crate::omp::usage::saved_resets(&omp, &config.ops.accounts, CHILD_WAIT).await;
     }
     let target = reset_target(p::RESET.some(input)?)?;
-    let _guard = hub
-        .reset_in_progress
-        .try_lock()
-        .map_err(|_| "another reset is still running; wait for its result")?;
+    let _guard = hub.reset_in_progress.try_lock().map_err(|_| {
+        "another reset is still running; this call did not start. Wait for the first result \
+         before proceeding with any other requested account"
+    })?;
     let claim = LeadWrite::ResetOnce {
         owner: word.admission("omp.reset"),
         target: target.clone(),
     };
     if let LeadDone::Refused(why) = hub.store.lead(claim).await.map_err(|e| e.to_string())? {
-        return Err(format!("{why}; each account runs once per owner message"));
+        return Err(format!(
+            "{why}; each account runs once per owner message. No new attempt was made. \
+             This does not establish the previous outcome; check the original result and list balances."
+        ));
     }
-    argv.push(target);
-    child(&argv).await
+    child(&[
+        omp.display().to_string(),
+        "usage".into(),
+        "reset".into(),
+        target,
+    ])
+    .await
 }
 
 /// Runs one bounded child with the owner's environment; its output is the result.
@@ -989,6 +999,13 @@ mod tests {
             claim(&later, "codex/2").await.unwrap(),
             LeadDone::Refused(_)
         ));
+    }
+
+    #[test]
+    fn reset_reply_wait_covers_the_child_and_termination() {
+        let tool = crate::hub::tool::definition(crate::omp::tools::LEAD_BRIDGE.name);
+        let wait = tool["op_timeout_ms"]["omp.reset"].as_u64().unwrap();
+        assert!(Duration::from_millis(wait) > CHILD_WAIT + 2 * KILL_GRACE);
     }
 
     #[test]

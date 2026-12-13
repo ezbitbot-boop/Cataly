@@ -47,10 +47,12 @@ pub(crate) const LEAD_GUIDANCE: &str = concat!(
 );
 /// Obligations listed in one stop notice (DISC-OUT req. 35).
 const STOP_LIST: usize = 5;
-/// What the lead sees when rule 0 refuses its shell command (DESIGN 9.2): what, why, what to say.
-const LEAD_RULE_ZERO: &str = "No command ran: built-in shell rule 0 refuses `omp usage reset` and \
-setting a reset option with `omp config set`, because they spend a saved usage reset and you never \
-spend on your own. If a reset is needed, tell the owner why; it is used only on his word.";
+/// Rule 0 vetoes the shell, not an explicit owner request through the lead tool (DESIGN 9.2).
+const LEAD_RULE_ZERO: &str = "No command ran: built-in shell rule 0 blocks `omp usage reset` and \
+reset settings even for the owner. Only the lead can call the Cataly tool directly: op omp.reset \
+with message alone lists accounts. For an explicitly requested spend, use that same message and \
+the listed reset target without asking again. Otherwise do not spend; tell the owner only what \
+you verified.";
 
 /// What a session sees when its `bash` line runs its own tool by name (DESIGN 12.2 A13).
 fn own_tool_in_shell(tool: &str) -> String {
