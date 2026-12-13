@@ -521,7 +521,8 @@ if [[ $isolate == bwrap ]]; then
     --setenv npm_config_cache /tmp/cache/npm --setenv BUN_INSTALL_CACHE_DIR /tmp/cache/bun)
   # On a host without a Secret Service, agy tries the session bus and then falls back to a file.
   # Without a bus, agy 1.5.30 picks a different file mode and can refresh an old account instead.
-  # Select the host's fallback without exposing its bus address or socket to the sandbox.
+  # An unreachable address selects that fallback inside the sandbox too. This sets only the variable;
+  # whether the host's bus socket is reachable depends on the mounts (the $XDG_RUNTIME_DIR hiding above).
   if [[ -n ${DBUS_SESSION_BUS_ADDRESS:-} || -S /run/user/$UID/bus ]]; then
     box+=(--setenv DBUS_SESSION_BUS_ADDRESS unix:path=/dev/null)
   fi
