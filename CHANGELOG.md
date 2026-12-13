@@ -4,9 +4,6 @@
 
 ### Fixes
 
-- Saved reset requests use the account names from `[ops.accounts]` and distinguish saved
-  resets from usable ones. Cataly waits for OMP's result instead of timing out after one
-  minute and does not treat a missing reply as proof that nothing was spent.
 - Hosted language servers exit with their OMP session instead of staying warm in a shared
   daemon. On Linux, a tool killed by the kernel for lack of memory no longer takes down the
   whole systemd service. The hub itself still restarts on failure.
@@ -17,6 +14,9 @@
   the buttons. The Models panel also waits for confirmation before changing a session.
 - Opening a store from the web branch restores missing delivery retry fields and restart
   follow-ups when the two branches used the same schema numbers for different changes.
+- Saved reset requests use the account names from `[ops.accounts]` and distinguish saved
+  resets from usable ones. Cataly waits for OMP's result instead of timing out after one
+  minute and does not treat a missing reply as proof that nothing was spent.
 - The Models panel and `cataly chat model` now wait up to 15 seconds for an active headless
   chat to become idle instead of immediately refusing a switch as a turn finishes.
 
