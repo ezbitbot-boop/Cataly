@@ -31,6 +31,8 @@ use super::account::{Account, AuthStatus, Login, Object};
 #[path = "broker_windows.rs"]
 mod windows;
 #[cfg(windows)]
+pub(crate) use windows::{codex_installed, codex_sign_in};
+#[cfg(windows)]
 type Child = Box<dyn process_wrap::tokio::ChildWrapper>;
 
 const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(8);
@@ -39,14 +41,20 @@ const FRAME_CAP: usize = 256 * 1024;
 const FRAMES_PER_REPLY: usize = 64;
 const UNEXPECTED: &str = "Unexpected Codex managed-login response";
 
-pub(super) async fn read_login() -> Result<Login, String> {
+/// Check the same unrefreshed `ChatGPT` credentials as a voice call, without making one.
+#[cfg(windows)]
+pub(crate) async fn codex_signed_in() -> Result<bool, String> {
+    Ok(read_login().await?.is_some())
+}
+
+pub(super) async fn read_login() -> Result<Option<Login>, String> {
     #[cfg(unix)]
     let (command, cwd) = (
         broker_command(|key| env::var_os(key))?,
         PrivateCwd::create()?,
     );
     #[cfg(windows)]
-    let (command, cwd, pins) = windows::broker_command(|key| env::var_os(key))?;
+    let (command, cwd, pins) = windows::command(|key| env::var_os(key), app_server)?;
     let mut broker = Broker::spawn(command, &cwd.0)?;
     #[cfg(windows)]
     drop(pins);
@@ -63,8 +71,14 @@ pub(super) async fn read_login() -> Result<Login, String> {
     result.map_err(str::to_owned)
 }
 
-fn app_server(codex: &Path) -> Command {
+fn cli(codex: &Path) -> Command {
     let mut command = Command::new(codex);
+    command.env_clear().env("RUST_LOG", "off");
+    command
+}
+
+fn app_server(codex: &Path) -> Command {
+    let mut command = cli(codex);
     command
         .args([
             "app-server",
@@ -73,8 +87,6 @@ fn app_server(codex: &Path) -> Command {
             "-c",
             "analytics.enabled=false",
         ])
-        .env_clear()
-        .env("RUST_LOG", "off")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -158,10 +170,12 @@ impl Broker {
         let child = command.spawn();
         #[cfg(windows)]
         let child = {
-            use process_wrap::tokio::{CommandWrap, JobObject, KillOnDrop};
+            use process_wrap::tokio::{CommandWrap, CreationFlags, JobObject, KillOnDrop};
 
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             // Assign the suspended child to a kill-on-close job before it can spawn helpers.
             CommandWrap::from(command)
+                .wrap(CreationFlags(CREATE_NO_WINDOW))
                 .wrap(KillOnDrop)
                 .wrap(JobObject)
                 .spawn()
@@ -215,7 +229,7 @@ impl Drop for Broker {
 async fn read_account(
     input: impl AsyncWrite + Unpin,
     output: impl AsyncRead + Unpin,
-) -> Result<Login, &'static str> {
+) -> Result<Option<Login>, &'static str> {
     #[derive(Deserialize)]
     struct Initialized {}
 
@@ -243,7 +257,9 @@ async fn read_account(
             ),
         )
         .await?;
-    active.check()?;
+    if !active.signed_in()? {
+        return Ok(None);
+    }
     let status: AuthStatus = rpc
         .request(
             3,
@@ -269,7 +285,7 @@ async fn read_account(
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| "Invalid Codex managed login")?;
-    active.login(token, now.as_secs())
+    active.login(token, now.as_secs()).map(Some)
 }
 
 #[derive(Deserialize)]

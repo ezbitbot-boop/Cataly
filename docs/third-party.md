@@ -34,7 +34,7 @@ repository. Allowed by `DESIGN.md` 10.2.
 | winapi-util | 0.1.11 | Unlicense OR MIT | https://crates.io/crates/winapi-util | Windows: native volume and file identities |
 | windows-permissions | 0.2.4 | MIT | https://crates.io/crates/windows-permissions | Windows: examine the security descriptor of an opened handle and set protected file ACLs |
 | winsafe | 0.0.29 | MIT | https://crates.io/crates/winsafe | Windows `advapi`, `psapi` and their `kernel`: registry, console, process and host metrics |
-| process-wrap | 11.1.0 | Apache-2.0 OR MIT | https://crates.io/crates/process-wrap | Windows `tokio1`, `job-object`, `kill-on-drop`: start hosted children in a lifetime-owned job before they can spawn descendants |
+| process-wrap | 11.1.0 | Apache-2.0 OR MIT | https://crates.io/crates/process-wrap | Windows `tokio1`, `job-object`, `kill-on-drop`, `creation-flags`: own child process trees and hide background consoles |
 
 Transitive crates come only through these (for example `libsqlite3-sys`, `cc` at build time, `mio`,
 `bytes`, `pin-project-lite`, `winnow`, `serde_spanned`, `itoa`, `memchr`, `http`, `http-body`, `httparse`,
@@ -70,6 +70,14 @@ servers; dev-dependencies never enter a release build.
 | hyper | 1.13 | MIT | https://crates.io/crates/hyper | `server`, `http1`: the fake Discord REST server in `tests/support/discord.rs` (`DESIGN.md` 10.2 dev list) |
 
 The fake `gh` and fake `omp` in `tests/support/` are POSIX shell scripts written here.
+
+## Windows programs installed at run time
+
+Setup downloads missing native x64 programs directly from their upstream releases and verifies
+their pinned SHA-256 before installation. Neither executable is bundled with Cataly:
+[OMP 19.6.0](https://github.com/can1357/oh-my-pi/releases/tag/v19.6.0) (MIT) for chat and
+[Codex CLI 0.177.4](https://github.com/openai/codex/releases/tag/rust-v0.177.4) (Apache-2.0)
+for Codex subscription voice.
 
 ## OMP extensions installed at run time
 

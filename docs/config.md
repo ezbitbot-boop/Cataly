@@ -688,7 +688,9 @@ Three providers can carry the call, chosen with `provider`:
   ChatGPT Codex endpoint. The default voice is `cove`. Sign in to the Codex CLI with your ChatGPT
   account (`codex login`, not API-key login) as the OS user that runs the hub. Cataly uses the
   managed login at call start; do not copy credentials into Cataly, Discord, or a key file.
-  On Windows, use the official standalone installer or a global npm or Bun installation.
+  On Windows, Setup checks for a trusted CLI before installing a missing one in
+  `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin`. It opens browser sign-in when signed out.
+  You can also use the official standalone installer or a global npm or Bun installation.
   Cataly checks the selected standalone release under `CODEX_HOME` (default `%USERPROFILE%\.codex`)
   and the native x64 package, not a `codex.cmd` shim, the current project or arbitrary `PATH` entries.
   Signing in does not grant realtime entitlement. A rejected or unavailable subscription call

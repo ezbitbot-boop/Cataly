@@ -32,6 +32,9 @@ mod codex;
 #[cfg(test)]
 mod result_tests;
 
+#[cfg(windows)]
+pub(crate) use codex::{codex_installed, codex_sign_in, codex_signed_in};
+
 /// Ledger rows, one per day in the configured zone (VOICE req. 81).
 const DAY: &str = "voice_day";
 /// The hold (VOICE req. 83), one record.

@@ -293,9 +293,9 @@ fn release_name(bytes: &[u8]) -> Option<&str> {
     parts.next().is_none().then_some(name)
 }
 
-pub(super) fn installed() -> bool {
+pub(super) fn installed_version() -> Option<String> {
     // The interactive startup only checks the layout; hash on the worker immediately before launch.
-    Runtime::open().is_ok()
+    Runtime::open().ok().map(|runtime| runtime.receipt.version)
 }
 
 fn launch(

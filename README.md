@@ -181,7 +181,10 @@ For scripted installs, use `npm install --global cataly` or the release's `insta
 ```
 
 The Windows installers verify the signed release and install under `%LOCALAPPDATA%\Cataly`.
-Install [OMP for Windows](https://omp.sh/) separately to run sessions. New local sessions run
+The wizard reuses OMP or offers to install it if missing. For ChatGPT chat, sign in through
+your browser and select a model. Start at sign-in is preselected on a fresh install. Open
+the latest Setup and choose **Update** to restart a running hub on the new release and keep
+your settings. New local sessions run
 headless by default. To watch them in Tern, open Tern and set `runtime = "tern"` under
 `[sessions]`. If `tern.exe` is not on the hub's `Path`, set `tern` to its absolute path
 in that section. Windows SSH workers support both checkouts and isolated empty workspaces.
@@ -189,7 +192,10 @@ in that section. Windows SSH workers support both checkouts and isolated empty w
 For optional voice calls, choose a provider during **Connect Discord**, a channel and a
 daily minute limit. The default keeps the current settings. Choose **Off** to disable calls.
 OpenAI and Gemini bill your API key: enter it in the masked field and set a daily USD limit.
-Codex requires `codex login` and a subscription with voice access, not an API key.
+**Codex subscription** needs a ChatGPT account with voice access. Setup reuses the native
+Codex CLI, installs it only if missing and offers **Sign in with ChatGPT** when needed.
+This is separate from OMP chat sign-in. Select **Automatically join me for conversation**
+to opt in. Setup reports connection checks without placing a test call.
 Check the provider and limits before **Apply**. Text chat needs no voice key.
 
 ### First setup from a terminal

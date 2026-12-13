@@ -580,17 +580,7 @@ pub(super) fn run_setup(
     let creating = before.bytes.is_none();
     let original = text;
     let text = managed(p, original.clone(), creating)?;
-    let edited = (text != original).then(|| {
-        if creating {
-            "a new file".to_string()
-        } else {
-            let given: Vec<&str> = MANAGED
-                .iter()
-                .filter_map(|(_, _, f)| p.value(f).map(|_| *f))
-                .collect();
-            format!("{} as given", given.join(", "))
-        }
-    });
+    let edited = (text != original).then(|| edited_settings(p, creating));
     // What the flags asked for, as the hub would read it.
     let planned = config::parse(&text).map_err(|e| {
         Failure::Usage(format!(
@@ -598,6 +588,13 @@ pub(super) fn run_setup(
             config::describe(&e)
         ))
     })?;
+    // Resolve desktop prerequisites before asking the owner for Discord credentials.
+    let mut items = Vec::new();
+    let text = if wizard {
+        lead(&planned, text, &mut items, term)?
+    } else {
+        text
+    };
     let discord = if use_discord {
         match block_on(discord::discover(paths, &planned, term, as_json, &flags)) {
             Ok(d) => Some(d),
@@ -611,7 +608,7 @@ pub(super) fn run_setup(
     } else {
         None
     };
-    let mut decided = decide(p, paths, &planned, text, discord, term)?;
+    let mut decided = decide(p, paths, &planned, text, discord, term, items)?;
     if let Some(what) = edited {
         decided.items.insert(0, Item::new("config", what, true));
     }
@@ -623,6 +620,14 @@ pub(super) fn run_setup(
         print_summary(paths, &decided.items, creating, pending);
     }
     let go = pending && (p.flag("--yes") || term.is_some_and(|t| t.yes("Apply these changes?")));
+    #[cfg(all(windows, feature = "voice"))]
+    if wizard
+        && (go || !pending)
+        && let Some(input) = term
+        && super::setup_voice::uses_codex(&decided.text)
+    {
+        super::windows_onboarding::prepare_codex(input)?;
+    }
     let mut notes = Vec::new();
     let mut written = before.bytes.clone().unwrap_or_default();
     if go {
@@ -642,6 +647,17 @@ pub(super) fn run_setup(
         }
     }
     Ok(!pending || go)
+}
+
+fn edited_settings(p: &Parsed, creating: bool) -> String {
+    if creating {
+        return "a new file".into();
+    }
+    let given: Vec<&str> = MANAGED
+        .iter()
+        .filter_map(|(_, _, f)| p.value(f).map(|_| *f))
+        .collect();
+    format!("{} as given", given.join(", "))
 }
 
 fn tightened_folders(folders: &[PathBuf]) -> Option<Item> {
@@ -719,8 +735,8 @@ fn decide(
     mut text: String,
     discord: Option<Discord>,
     term: Option<&Terminal>,
+    mut items: Vec<Item>,
 ) -> Result<Decided, Failure> {
-    let mut items = Vec::new();
     let mut profile = Vec::new();
     if let Some(d) = &discord {
         let owner_new =
@@ -770,12 +786,14 @@ fn decide(
             true,
         ));
     }
-    let wizard = term.filter(|_| out::wizard_active());
-    let text = lead(planned, text, &mut items, wizard)?;
+    let wizard = out::wizard_active();
+    if !wizard {
+        text = lead(planned, text, &mut items, None)?;
+    }
     let (text, voice) =
         super::setup_voice::decide(p, paths, planned, text, discord.as_ref(), &mut items, term)?;
     items.push(eval_item(planned));
-    let (text, home) = if wizard.is_some() {
+    let (text, home) = if wizard {
         // Opening the desktop wizard never creates a GitHub backup or changes one already set.
         (text, None)
     } else {
@@ -840,19 +858,13 @@ fn lead(
     let setting = &planned.omp.path;
     let omp = crate::omp::resolve(setting).filter(|path| wizard.is_none() || path.is_absolute());
     #[cfg(windows)]
-    let omp = omp.or_else(|| {
-        // Get OMP can install it while Setup is open. Neither Setup nor an already-running
-        // hub inherits the resulting user PATH change.
-        if wizard.is_none() || !setting.eq_ignore_ascii_case("omp") {
-            return None;
-        }
-        let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
-        let exe = local.join("omp").join("omp.exe");
-        (exe.is_absolute() && exe.is_file()).then_some(exe)
-    });
+    let omp = match wizard {
+        Some(input) => super::windows_onboarding::prepare_omp(input, setting, omp)?,
+        None => omp,
+    };
     if wizard.is_some() {
         if let Some(path) = &omp {
-            if !Path::new(setting).is_absolute() {
+            if Path::new(setting) != path {
                 let path = path.display().to_string();
                 text = file::set_omp_path(&text, &path).map_err(Failure::Refused)?;
                 items.push(Item::new("omp", format!("OMP: {path}"), true));
@@ -865,13 +877,26 @@ fn lead(
             ));
         }
     }
-    if let Some(l) = &planned.lead {
-        items.push(Item::new("Cataly", l.model.clone(), false));
-        return Ok(text);
-    }
+    let saved = planned.lead.as_ref().map(|lead| &lead.model);
     let offered = omp
         .as_deref()
+        .filter(|_| saved.is_none())
         .and_then(|path| block_on(crate::omp::usage::default_model(path)));
+    let catalog = match (wizard, omp.as_deref()) {
+        #[cfg(windows)]
+        (Some(input), Some(path)) => super::windows_onboarding::chat_catalog(
+            input,
+            path,
+            saved.or(offered.as_ref()).map(String::as_str),
+        )?,
+        #[cfg(not(windows))]
+        (Some(_), Some(path)) => block_on(crate::omp::usage::chat_models(path)),
+        _ => Vec::new(),
+    };
+    if let Some(model) = saved {
+        items.push(Item::new("Cataly", model.clone(), false));
+        return Ok(text);
+    }
     match (offered, wizard, omp.as_deref()) {
         (Some(model), _, _) => {
             text = file::set_lead_model(&text, &model, file::Thinking::Keep)
@@ -882,9 +907,8 @@ fn lead(
                 true,
             ));
         }
-        (None, Some(input), Some(path)) => {
-            let models = block_on(crate::omp::usage::chat_models(path));
-            let model = input.choose_model(&models)?;
+        (None, Some(input), Some(_)) => {
+            let model = input.choose_model(&catalog)?;
             if model.is_empty() {
                 items.push(Item::new(
                     "Cataly",

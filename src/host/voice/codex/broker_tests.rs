@@ -42,7 +42,7 @@ async fn exchange(
     active: &Value,
     status: &Value,
     confirmed: &Value,
-) -> (Result<Login, &'static str>, Vec<Value>) {
+) -> (Result<Option<Login>, &'static str>, Vec<Value>) {
     let (hub, broker) = duplex(4096);
     let (output, input) = split(hub);
     let (from_hub, mut to_hub) = split(broker);
@@ -76,7 +76,7 @@ async fn confirms_managed_account_without_refreshing_or_starting_a_turn() {
     let active = active_account();
     let status = status(&claims());
     let (result, requests) = exchange(&active, &status, &active).await;
-    let login = result.unwrap();
+    let login = result.unwrap().unwrap();
     assert_eq!(login.account, "fixture-account");
     assert_eq!(Some(login.token.as_str()), status["authToken"].as_str());
     assert_eq!(
@@ -91,6 +91,27 @@ async fn confirms_managed_account_without_refreshing_or_starting_a_turn() {
             json!({"id": 4, "method": "account/read", "params": {"refreshToken": false}}),
         ]
     );
+}
+
+#[tokio::test]
+async fn only_an_explicit_signed_out_account_requests_sign_in() {
+    let signed_out = json!({"account": null, "requiresOpenaiAuth": true});
+    let (result, requests) = exchange(&signed_out, &Value::Null, &Value::Null).await;
+    assert!(result.unwrap().is_none());
+    assert_eq!(requests.last().unwrap()["method"], "account/read");
+    for broken in [
+        json!({"requiresOpenaiAuth": true}),
+        json!({"account": null, "requiresOpenaiAuth": false}),
+        json!({"account": null, "requiresOpenaiAuth": true, "userId": "fixture-secret"}),
+        json!({"account": {"type": "apiKey"}, "requiresOpenaiAuth": true}),
+    ] {
+        let (result, requests) = exchange(&broken, &Value::Null, &Value::Null).await;
+        assert!(matches!(
+            result,
+            Err("Invalid Codex managed login" | UNEXPECTED)
+        ));
+        assert_eq!(requests.last().unwrap()["method"], "account/read");
+    }
 }
 
 #[tokio::test]

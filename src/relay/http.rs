@@ -365,7 +365,7 @@ pub(crate) async fn call(
     let mut maybe_sent: Option<String> = None;
     loop {
         attempt += 1;
-        let result = timeout(policy.attempt, once(base, req, BODY_CAP))
+        let result = timeout(policy.attempt, once(base, req, BODY_CAP, None))
             .await
             .unwrap_or_else(|_| Err(Attempt::Unknown("no complete answer in time".into())));
         let elapsed = started.elapsed();
@@ -449,7 +449,7 @@ pub(crate) async fn status_at(ip: IpAddr, host: &str, path: &str) -> Result<u16,
         json: None,
         kind: Kind::Read,
     };
-    match timeout(CONNECT_TIMEOUT, exchange(tls, &base, &req, 4096)).await {
+    match timeout(CONNECT_TIMEOUT, exchange(tls, &base, &req, 4096, None)).await {
         Ok(Ok(r)) => Ok(r.status),
         Ok(Err(Attempt::NotSent(e) | Attempt::Unknown(e))) => Err(e),
         Err(_) => Err("no answer in time".into()),
@@ -498,6 +498,25 @@ pub(crate) async fn download_from(
     cap: usize,
     allowed: impl Fn(&Base) -> bool,
 ) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    download_into(url, cap, allowed, &mut |chunk| {
+        bytes.extend_from_slice(chunk);
+        Ok(())
+    })
+    .await?;
+    Ok(bytes)
+}
+
+type ChunkSink<'a> = dyn FnMut(&[u8]) -> Result<(), String> + Send + 'a;
+
+/// Like [`download_from`], delivering only successful response data, one bounded frame at a
+/// time. The caller discards any partial output on failure or cancellation.
+pub(crate) async fn download_into(
+    url: &str,
+    cap: usize,
+    allowed: impl Fn(&Base) -> bool,
+    sink: &mut ChunkSink<'_>,
+) -> Result<(), String> {
     let mut url = url.to_string();
     for _ in 0..=REDIRECTS_MAX {
         let (base, path) = split_url(&url)?;
@@ -511,11 +530,13 @@ pub(crate) async fn download_from(
             json: None,
             kind: Kind::Read,
         };
-        let resp = once(&base, &req, cap).await.map_err(|e| match e {
-            Attempt::NotSent(why) | Attempt::Unknown(why) => why,
-        })?;
+        let resp = once(&base, &req, cap, Some(sink))
+            .await
+            .map_err(|e| match e {
+                Attempt::NotSent(why) | Attempt::Unknown(why) => why,
+            })?;
         match resp.status {
-            200..=299 => return Ok(resp.body.to_vec()),
+            200..=299 => return Ok(()),
             301 | 302 | 303 | 307 | 308 => {
                 url = resp
                     .header("location")
@@ -546,7 +567,12 @@ fn split_url(url: &str) -> Result<(Base, String), String> {
     Ok((Base::parse(authority)?, path))
 }
 
-async fn once(base: &Base, req: &Request<'_>, cap: usize) -> Result<Response, Attempt> {
+async fn once(
+    base: &Base,
+    req: &Request<'_>,
+    cap: usize,
+    sink: Option<&mut ChunkSink<'_>>,
+) -> Result<Response, Attempt> {
     let tcp = timeout(
         CONNECT_TIMEOUT,
         TcpStream::connect((base.host.as_str(), base.port)),
@@ -555,7 +581,7 @@ async fn once(base: &Base, req: &Request<'_>, cap: usize) -> Result<Response, At
     .map_err(|_| Attempt::NotSent("connect timed out".into()))?
     .map_err(|e| Attempt::NotSent(format!("connect failed: {}", e.kind())))?;
     if !base.tls {
-        return exchange(tcp, base, req, cap).await;
+        return exchange(tcp, base, req, cap, sink).await;
     }
     let name = ServerName::try_from(base.host.clone())
         .map_err(|_| Attempt::NotSent("invalid server name".into()))?;
@@ -569,17 +595,32 @@ async fn once(base: &Base, req: &Request<'_>, cap: usize) -> Result<Response, At
     .await
     .map_err(|_| Attempt::NotSent("TLS handshake timed out".into()))?
     .map_err(|e| Attempt::NotSent(format!("TLS handshake failed: {e}")))?;
-    exchange(tls, base, req, cap).await
+    exchange(tls, base, req, cap, sink).await
 }
 
-async fn exchange<S>(io: S, base: &Base, req: &Request<'_>, cap: usize) -> Result<Response, Attempt>
+// Dropping the request future must also stop its connection, even while waiting for headers.
+struct Driver(tokio::task::JoinHandle<hyper::Result<()>>);
+
+impl Drop for Driver {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn exchange<S>(
+    io: S,
+    base: &Base,
+    req: &Request<'_>,
+    cap: usize,
+    sink: Option<&mut ChunkSink<'_>>,
+) -> Result<Response, Attempt>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io))
         .await
         .map_err(|e| Attempt::NotSent(format!("HTTP handshake failed: {e}")))?;
-    let driver = tokio::spawn(conn);
+    let _driver = Driver(tokio::spawn(conn));
     let body = req.json.clone().unwrap_or_default();
     let mut builder = hyper::Request::builder()
         .method(req.method.clone())
@@ -596,34 +637,39 @@ where
     let request = builder
         .body(Full::new(body))
         .map_err(|_| Attempt::NotSent("the request could not be built".into()))?;
-    let result = async {
-        let response = sender
-            .send_request(request)
-            .await
-            .map_err(|e| Attempt::Unknown(format!("request failed: {e}")))?;
-        let (parts, body) = response.into_parts();
-        let headers = parts.headers;
-        let declared = headers
-            .get(CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<usize>().ok());
-        if declared.is_some_and(|n| n > cap) {
-            return Err(Attempt::Unknown(format!("declared body over {cap} bytes")));
-        }
-        let body = Limited::new(body, cap)
-            .collect()
-            .await
-            .map_err(|_| Attempt::Unknown(format!("response body unreadable or over {cap} bytes")))?
-            .to_bytes();
-        Ok(Response {
-            status: parts.status.as_u16(),
-            headers,
-            body,
-        })
+    let response = sender
+        .send_request(request)
+        .await
+        .map_err(|e| Attempt::Unknown(format!("request failed: {e}")))?;
+    let (parts, body) = response.into_parts();
+    let headers = parts.headers;
+    let declared = headers
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok());
+    if declared.is_some_and(|n| n > cap) {
+        return Err(Attempt::Unknown(format!("declared body over {cap} bytes")));
     }
-    .await;
-    driver.abort();
-    result
+    let mut body = Limited::new(body, cap);
+    let unreadable = |_| Attempt::Unknown(format!("response body unreadable or over {cap} bytes"));
+    let body = if let Some(sink) = sink {
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(unreadable)?;
+            if parts.status.is_success()
+                && let Some(data) = frame.data_ref()
+            {
+                sink(data).map_err(Attempt::Unknown)?;
+            }
+        }
+        Bytes::new()
+    } else {
+        body.collect().await.map_err(unreadable)?.to_bytes()
+    };
+    Ok(Response {
+        status: parts.status.as_u16(),
+        headers,
+        body,
+    })
 }
 
 #[cfg(test)]
@@ -755,11 +801,11 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn response_cap_applies_to_declared_and_chunked_bodies() {
         let (base, _) = canned(vec![OK]).await;
-        let response = once(&base, &req(Kind::Read), 2).await.unwrap();
+        let response = once(&base, &req(Kind::Read), 2, None).await.unwrap();
         assert_eq!(response.body.as_ref(), b"{}");
         let (base, _) = canned(vec![OK]).await;
         assert!(matches!(
-            once(&base, &req(Kind::Read), 1).await,
+            once(&base, &req(Kind::Read), 1, None).await,
             Err(Attempt::Unknown(why)) if why == "declared body over 1 bytes"
         ));
         let (base, _) = canned(vec![
@@ -767,9 +813,36 @@ pub(crate) mod tests {
         ])
         .await;
         assert!(matches!(
-            once(&base, &req(Kind::Read), 2).await,
+            once(&base, &req(Kind::Read), 2, None).await,
             Err(Attempt::Unknown(why)) if why == "response body unreadable or over 2 bytes"
         ));
+    }
+
+    #[tokio::test]
+    async fn download_stream_excludes_redirect_bodies_and_stops_at_the_cap() {
+        let (asset, _) = canned(vec![OK]).await;
+        let (redirect, _) = canned(vec![format!(
+            "HTTP/1.1 302 Found\r\nlocation: http://{}/file\r\ncontent-length: 2\r\n\r\nno",
+            asset.authority()
+        )])
+        .await;
+        let url = format!("http://{}/start", redirect.authority());
+        let bytes = download_from(&url, 2, Base::is_loopback).await.unwrap();
+        assert_eq!(bytes, b"{}");
+
+        let (asset, _) = canned(vec![
+            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\nab\r\n1\r\nc\r\n0\r\n\r\n",
+        ])
+        .await;
+        let url = format!("http://{}/large", asset.authority());
+        let mut saved = Vec::new();
+        let result = download_into(&url, 2, Base::is_loopback, &mut |chunk| {
+            saved.extend_from_slice(chunk);
+            Ok(())
+        })
+        .await;
+        assert!(result.unwrap_err().contains("over 2 bytes"));
+        assert_eq!(saved, b"ab");
     }
 
     #[test]

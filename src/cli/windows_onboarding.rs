@@ -2,6 +2,7 @@
 //! the GUI is an input/display surface, not a second owner-authorization or Discord implementation.
 
 use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -44,6 +45,142 @@ pub(super) fn entry(mut args: impl Iterator<Item = OsString>) -> ExitCode {
 fn frame(kind: char, text: &str) -> Result<(), Failure> {
     out::wizard_frame(kind, text)
         .map_err(|err| Failure::Refused(format!("The setup window was disconnected: {err}")))
+}
+
+fn local_program(relative: &str) -> Result<PathBuf, Failure> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|base| base.is_absolute())
+        .map(|base| base.join(relative))
+        .ok_or_else(|| Failure::Refused("Cannot locate your Windows application folder.".into()))
+}
+
+fn wait_for<T>(
+    input: &setup::Terminal,
+    work: impl Future<Output = Result<T, String>>,
+) -> Result<T, Failure> {
+    block_on(async {
+        tokio::select! {
+            biased;
+            () = input.wait_for_wizard_close() => Err(Failure::Refused("Setup was stopped.".into())),
+            result = work => result.map_err(Failure::Refused),
+        }
+    })
+}
+
+pub(super) fn prepare_omp(
+    input: &setup::Terminal,
+    setting: &str,
+    resolved: Option<PathBuf>,
+) -> Result<Option<PathBuf>, Failure> {
+    if resolved.is_some() {
+        out::line("Found your existing OMP installation.");
+        return Ok(resolved);
+    }
+    // The running installer and hub do not inherit a recent user PATH change.
+    let exe = local_program(r"omp\omp.exe")?;
+    let installed = exe
+        .try_exists()
+        .map_err(|e| Failure::Refused(e.to_string()))?;
+    if installed && !exe.is_file() {
+        return Err(Failure::Refused(
+            "The OMP installation path is not a file.".into(),
+        ));
+    }
+    if !installed || !(setting.eq_ignore_ascii_case("omp") || Path::new(setting) == exe) {
+        let question = if installed {
+            "Use local OMP? The configured program is missing. Use the existing Windows installation instead?"
+        } else {
+            "Install OMP? Chat requires OMP. Download and verify OMP 19.6.0 for this Windows account (331 MB)?"
+        };
+        match input.ask(question).as_deref() {
+            Some("yes") => {}
+            Some("skip") => return Ok(None),
+            _ => return Err(Failure::Refused("OMP setup cancelled.".into())),
+        }
+    }
+    if !installed {
+        out::line("Downloading and verifying OMP for Windows…");
+        wait_for(
+            input,
+            super::windows_download::install(
+                "https://github.com/can1357/oh-my-pi/releases/download/v19.6.0/omp-windows-x64.exe",
+                "691bdc9e554988fdaa74b6337c2f3d7873742452505c7c18a799e71667b3f4a3",
+                330_727_168,
+                &exe,
+            ),
+        )?;
+    }
+    out::line("Using OMP from your Windows application folder.");
+    Ok(Some(exe))
+}
+
+pub(super) fn chat_catalog(
+    input: &setup::Terminal,
+    omp: &Path,
+    selected: Option<&str>,
+) -> Result<Vec<String>, Failure> {
+    if selected.is_some_and(|id| !id.starts_with("openai-codex/")) {
+        return Ok(Vec::new());
+    }
+    let models = block_on(crate::omp::usage::chat_models(omp));
+    let has_chatgpt = |models: &[String]| models.iter().any(|id| id.starts_with("openai-codex/"));
+    if has_chatgpt(&models) {
+        out::line("ChatGPT models are already available in OMP.");
+        return Ok(models);
+    }
+    let prompt = if models.is_empty() || selected.is_some() {
+        "Chat sign-in: Sign in to ChatGPT for text chat in OMP? Voice uses a separate Codex login."
+    } else {
+        "Other chat models: Use the models already available in OMP or sign in with ChatGPT."
+    };
+    match input.ask(prompt).as_deref() {
+        Some("skip") => return Ok(models),
+        Some("login") => {}
+        _ => return Err(Failure::Refused("Chat sign-in cancelled.".into())),
+    }
+    out::line("Finish signing in to ChatGPT for chat in your browser. Keep Setup open.");
+    wait_for(input, super::windows_chat::sign_in(omp))?;
+    let models = block_on(crate::omp::usage::chat_models(omp));
+    if !has_chatgpt(&models) {
+        return Err(Failure::Refused(
+            "OMP did not list any ChatGPT models after sign-in. Check your account and choose Retry.".into(),
+        ));
+    }
+    out::line("ChatGPT sign-in confirmed by the OMP model list.");
+    Ok(models)
+}
+
+#[cfg(feature = "voice")]
+pub(super) fn prepare_codex(input: &setup::Terminal) -> Result<(), Failure> {
+    use crate::host::voice;
+
+    out::line("Checking Codex CLI and ChatGPT voice sign-in…");
+    if voice::codex_installed().map_err(Failure::Refused)? {
+        out::line("Using your existing Codex CLI. No download needed.");
+    } else {
+        let exe = local_program(r"Programs\OpenAI\Codex\bin\codex.exe")?;
+        out::line("Codex CLI was not found. Downloading and verifying Codex 0.177.4 (389 MB)…");
+        wait_for(
+            input,
+            super::windows_download::install(
+                "https://github.com/openai/codex/releases/download/rust-v0.177.4/codex-x86_64-pc-windows-msvc.exe",
+                "a7e945068d6eee4c2f6ffbaf0e7532fb1f2fbee787f87c967c0303d81a19b03b",
+                389_464_880,
+                &exe,
+            ),
+        )?;
+    }
+    if !wait_for(input, voice::codex_signed_in())? {
+        input.ask("Codex sign-in: Sign in to ChatGPT for voice in your browser. OMP chat uses a separate login.")
+            .ok_or_else(|| Failure::Refused("Voice sign-in cancelled.".into()))?;
+        out::line("Finish signing in to ChatGPT in your browser. Keep Setup open.");
+        wait_for(input, voice::codex_sign_in())?;
+    }
+    frame(
+        'N',
+        "Codex CLI and ChatGPT voice sign-in verified. No test call was placed.",
+    )
 }
 
 fn run(sign_in: bool) -> Result<(), Failure> {
@@ -111,6 +248,8 @@ async fn finish(paths: &Paths, sign_in: bool) -> Result<(), Failure> {
     out::line("Checking that the status panel was posted in Discord…");
     let panel = check_panel(paths, &cfg).await;
     frame('N', chat_notice(paths, &cfg))?;
+    #[cfg(feature = "voice")]
+    check_voice(paths, &cfg)?;
     match panel {
         Ok(url) => frame('D', &url),
         Err(reason) => frame(
@@ -120,13 +259,61 @@ async fn finish(paths: &Paths, sign_in: bool) -> Result<(), Failure> {
     }
 }
 
+#[cfg(feature = "voice")]
+fn check_voice(paths: &Paths, cfg: &Config) -> Result<(), Failure> {
+    use crate::config::voice::VoiceConfig;
+
+    let on = match &cfg.voice {
+        VoiceConfig::Off => return Ok(()),
+        VoiceConfig::Refused(_) => {
+            return frame(
+                'N',
+                "Voice is disabled. Review the channel and provider in Setup.",
+            );
+        }
+        VoiceConfig::On(on) => on,
+    };
+    let status = Client::connect(&paths.socket).and_then(|mut client| {
+        client.call(
+            method::STATUS,
+            json!({"area": "voice"}),
+            Duration::from_secs(3),
+        )
+    });
+    let provider = on.settings.provider.name();
+    let codex = on.settings.provider == cataly_voice::Provider::Codex;
+    let ready = status.is_ok_and(|s| {
+        s.get("provider").is_some_and(|value| value == provider)
+            && s.get("gateway").is_some_and(|value| value == true)
+            && s.get("held").is_some_and(serde_json::Value::is_null)
+            && s.get("ledger_error").is_none()
+            && matches!(
+                s.get("state").and_then(serde_json::Value::as_str),
+                Some("waiting" | "running")
+            )
+            && (!codex
+                || s.get("codex_auto_join")
+                    .is_some_and(|value| value == on.codex_auto_join))
+    });
+    let notice = if !ready {
+        "Voice not confirmed. Check the Discord connection, voice permissions and provider in Setup."
+    } else if !codex {
+        "Discord voice connected. Provider key loaded locally; no billable API test was made."
+    } else if on.codex_auto_join {
+        "Discord voice connected. Auto-join is on when you are alone in the selected channel."
+    } else {
+        "Discord voice connected. Auto-join is off. Use /voice start in Discord."
+    };
+    frame('N', notice)
+}
+
 /// The panel is posted by a job, even if no session can take the owner's messages.
 fn chat_notice(paths: &Paths, cfg: &Config) -> &'static str {
     if crate::omp::resolve(&cfg.omp.path).is_none() {
-        return "Chat unavailable: OMP was not found. Install OMP, sign in and choose a default model, then reopen Cataly Setup and select Connect Discord.";
+        return "Chat unavailable: OMP was not found. Reopen Setup and select Connect Discord to install OMP.";
     }
     let Some(lead) = &cfg.lead else {
-        return "Chat unavailable: no model selected. Sign in to OMP, then reopen Cataly Setup and select Connect Discord to choose a model.";
+        return "Chat unavailable: no model selected. Reopen Setup and select Connect Discord to sign in and choose a model.";
     };
     let status = Client::connect(&paths.socket).and_then(|mut client| {
         client.call(

@@ -911,6 +911,12 @@ pub(super) async fn start_onboarding_hub(
         serde_json::from_value(reply).map_err(|err| err.to_string())
     };
     let mut observed = status(&mut client)?;
+    if observed.version != release::VERSION {
+        return Err(format!(
+            "The running hub is still on {}. Close it and reopen Cataly Setup to finish the update.",
+            observed.version
+        ));
+    }
     if observed.config_error.is_some() || observed.config_digest.as_deref() != Some(digest) {
         client
             .call(method::CONFIG_RELOAD, json!({}), super::CALL_TIMEOUT)

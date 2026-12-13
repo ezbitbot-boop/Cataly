@@ -234,25 +234,79 @@ fn spawn_child(mut cmd: Command, program: &str) -> Result<Spawned, CommandError>
 }
 
 #[cfg(windows)]
-fn spawn_child(cmd: Command, program: &str) -> Result<Spawned, CommandError> {
-    use process_wrap::tokio::{CommandWrap, JobObject, KillOnDrop};
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(windows)]
+fn spawn_job(cmd: Command, program: &str, flags: u32) -> Result<Child, CommandError> {
+    use process_wrap::tokio::{CommandWrap, CreationFlags, JobObject, KillOnDrop};
 
     // The wrapper creates the child suspended, assigns it by handle to a fresh job, then
     // resumes it. A child cannot create descendants before it belongs to the job.
-    let mut child = CommandWrap::from(cmd)
+    CommandWrap::from(cmd)
+        .wrap(CreationFlags(flags))
         .wrap(KillOnDrop)
         .wrap(JobObject)
         .spawn()
         .map_err(|source| CommandError::Spawn {
             program: program.to_string(),
             source,
-        })?;
+        })
+}
+
+#[cfg(windows)]
+fn spawn_child(cmd: Command, program: &str) -> Result<Spawned, CommandError> {
+    let mut child = spawn_job(cmd, program, CREATE_NO_WINDOW)?;
     Ok(Spawned {
         stdin: child.stdin().take(),
         stdout: child.stdout().take(),
         stderr: child.stderr().take(),
         child,
     })
+}
+
+/// Run a native `ChatGPT` login. The CLI opens the browser and receives its own callback.
+#[cfg(windows)]
+pub(crate) async fn browser_login(mut cmd: Command) -> Result<(), String> {
+    use process_wrap::tokio::{CommandWrap, CreationFlags, JobObject};
+
+    // A browser that the CLI launched can outlive sign-in. Wait for the CLI alone and
+    // terminate its job only on cancellation, timeout or a failed wait, not on job close.
+    struct Login {
+        child: Child,
+        finished: bool,
+    }
+
+    impl Drop for Login {
+        fn drop(&mut self) {
+            if !self.finished {
+                let _ = self.child.start_kill();
+            }
+        }
+    }
+
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let child = CommandWrap::from(cmd)
+        .wrap(CreationFlags(CREATE_NO_WINDOW))
+        .wrap(JobObject)
+        .spawn()
+        .map_err(|_| "Could not start ChatGPT sign-in.")?;
+    let mut login = Login {
+        child,
+        finished: false,
+    };
+    // Keep the optional manual callback prompt pending instead of sending EOF on wait.
+    let _input = login.child.stdin().take();
+    let status = timeout(Duration::from_mins(5), login.child.inner_mut().wait())
+        .await
+        .map_err(|_| "ChatGPT sign-in timed out. Try signing in again.")?
+        .map_err(|_| "Could not check whether ChatGPT sign-in finished.")?;
+    login.finished = true;
+    if !status.success() {
+        return Err("ChatGPT sign-in was cancelled or failed. Try signing in again.".into());
+    }
+    Ok(())
 }
 
 /// Windows' equivalent of `env KEY=VALUE ... omp.exe ...` in a Tern block. Inherit the
@@ -285,13 +339,8 @@ pub(crate) fn run_in_terminal(
         .build()
         .map_err(|e| e.to_string())?
         .block_on(async {
-            let mut launched = spawn_child(cmd, program).map_err(|e| e.to_string())?;
-            launched
-                .child
-                .inner_mut()
-                .wait()
-                .await
-                .map_err(|e| e.to_string())
+            let mut child = spawn_job(cmd, program, 0).map_err(|e| e.to_string())?;
+            child.inner_mut().wait().await.map_err(|e| e.to_string())
         })
 }
 

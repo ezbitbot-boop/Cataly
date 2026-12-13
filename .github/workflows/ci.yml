@@ -203,6 +203,8 @@ jobs:
           cargo test --locked -p cataly-windows-setup
       - name: Test (native Windows)
         if: runner.os == 'Windows'
+        env:
+          CATALY_CONTRACT_WINDOWS_TOOLS: ${{ matrix.voice && '1' || '' }}
         run: cargo test --locked --no-fail-fast $FEATURES
       # The later steps run even when an earlier one failed, so one run shows every failure.
       - name: Bridge dependencies (Bun, OMP's types for the type check)

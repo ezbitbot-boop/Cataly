@@ -10,6 +10,10 @@ pub(crate) mod setup;
 pub(crate) mod setup_discord;
 mod setup_voice;
 #[cfg(windows)]
+mod windows_chat;
+#[cfg(windows)]
+mod windows_download;
+#[cfg(windows)]
 mod windows_onboarding;
 mod worker;
 

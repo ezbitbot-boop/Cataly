@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 0.2.19 (2026-12-13)
+
+### Windows Setup
+
+- Setup offers to install missing OMP and opens ChatGPT sign-in for chat. Choosing Codex
+  voice reuses a trusted native CLI, installs it only if missing, and checks the managed
+  login before asking you to sign in. No PowerShell commands are needed.
+- Updating through Setup restarts a running hub on the new release. Review Discord, voice
+  and automatic joining after updating. New installations offer start at Windows sign-in
+  by default. The final screen reports the connection checks without making a test call.
+
 ### Fixes
 
 - Hosted language servers exit with their OMP session instead of staying warm in a shared

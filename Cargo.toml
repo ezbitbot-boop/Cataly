@@ -24,7 +24,7 @@ print_stdout = "deny"
 
 [package]
 name = "cataly"
-version = "0.2.18"
+version = "0.2.19"
 description = "Cataly hub, CLI and job engine"
 edition.workspace = true
 rust-version.workspace = true
@@ -90,7 +90,7 @@ win-security-identifier = { version = "0.2.0", default-features = false, feature
 winapi-util = { version = "0.1.11", default-features = false }
 windows-permissions = { version = "0.2.4", default-features = false }
 winsafe = { version = "=0.0.29", default-features = false, features = ["advapi", "psapi"] }
-process-wrap = { version = "11.1.0", default-features = false, features = ["tokio1", "job-object", "kill-on-drop"] }
+process-wrap = { version = "11.1.0", default-features = false, features = ["tokio1", "job-object", "kill-on-drop", "creation-flags"] }
 
 [dev-dependencies]
 # Dev-only paused time for startup-deadline tests; resolver 3 excludes it from product builds.

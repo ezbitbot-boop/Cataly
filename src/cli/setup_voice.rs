@@ -53,6 +53,11 @@ const CHANNEL: &str = "Cataly";
 /// Names Discord gives a new server's voice channel.
 const GENERAL: [&str; 2] = ["General", "일반"];
 const SECTION: &str = "voice";
+
+#[cfg(all(windows, feature = "voice"))]
+pub(super) fn uses_codex(text: &str) -> bool {
+    enabled(text) && table(text).get("provider").and_then(toml::Value::as_str) == Some("codex")
+}
 #[cfg(unix)]
 const KEY_PROTECTION: &str = "chmod 600";
 #[cfg(windows)]
