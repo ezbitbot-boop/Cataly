@@ -106,10 +106,13 @@ job() {
 	jq -r --arg n "$1" "map(select(.name == \$n))[0].$2 // \"missing\"" "$tmp/jobs.json"
 }
 
-# Writes the log of job $1, without timestamps, to $tmp/job.log.
+# Runner command echoes contain ANSI colour codes. Newer gh rejects them even
+# when redirected. Accept them only into a private file, never the job output.
 job_log() {
-	gh api "repos/$repo/actions/jobs/$1/logs" > "$tmp/raw.log"
-	tr -d '\r' < "$tmp/raw.log" | sed 's/^[^ ]*[0-9]T[0-9:.]*Z //' > "$tmp/job.log"
+	gh api ${log_flag:+"$log_flag"} "repos/$repo/actions/jobs/$1/logs" > "$tmp/raw.log"
+	esc=$(printf '\033')
+	sed "s/$esc\\[[0-9;]*m//g; s/^[^ ]*[0-9]T[0-9:.]*Z //" "$tmp/raw.log" |
+		tr -d '\000-\010\013-\037\177' > "$tmp/job.log"
 }
 
 # The section of failed target $1 in the issue body.
@@ -147,13 +150,13 @@ failed_section() {
 	if [ -s "$tmp/tests.txt" ]; then
 		echo "Failing tests:"
 		echo
-		sed 's/.*/- `&`/' "$tmp/tests.txt"
+		sed "s/.*/- \`&\`/" "$tmp/tests.txt"
 	else
 		echo "The log names no failing test."
 	fi
 	echo
 	echo '````text'
-	head -n 30 "$tmp/excerpt.txt" | cut -c 1-300 | sed 's/````/` ` ` `/g'
+	head -n 30 "$tmp/excerpt.txt" | cut -c 1-300 | sed "s/\`\`\`\`/\` \` \` \`/g"
 	echo '````'
 }
 
@@ -176,6 +179,10 @@ decide() {
 	jq -s '[.[].jobs[]]' "$tmp/pages.json" > "$tmp/jobs.json"
 	id=$(job targets id)
 	[ "$id" != missing ] || none "run $run has no targets job"
+	log_flag=
+	if gh api --help | grep -q -- '--allow-escape-sequences'; then
+		log_flag=--allow-escape-sequences
+	fi
 	job_log "$id"
 	tag=$(sed -n 's/^OMP latest release: \(v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$/\1/p' "$tmp/job.log" | head -n 1)
 	[ -n "$tag" ] || none "run $run names no latest OMP release"
