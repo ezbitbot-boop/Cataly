@@ -52,7 +52,11 @@ async fn exchange(
         let replies = [
             Some("{\"method\":\"account/updated\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n".to_owned()),
             None,
-            Some(format!("{}\n", json!({"id": 2, "result": active}))),
+            Some(format!(
+                "{}\n{}\n",
+                json!({"method":"remoteControl/status/changed","params":{"status":"disabled"},"emittedAtMs":1_797_165_334_857_u64}),
+                json!({"id": 2, "result": active}),
+            )),
             Some(format!("{}\n", json!({"id": 3, "result": status}))),
             Some(format!("{}\n", json!({"id": 4, "result": confirmed}))),
         ];
@@ -95,7 +99,9 @@ async fn confirms_managed_account_without_refreshing_or_starting_a_turn() {
 
 #[tokio::test]
 async fn only_an_explicit_signed_out_account_requests_sign_in() {
-    let signed_out = json!({"account": null, "requiresOpenaiAuth": true});
+    let signed_out = json!({
+        "account": null, "userId": null, "requiresOpenaiAuth": true, "workspaceRouting": null
+    });
     let (result, requests) = exchange(&signed_out, &Value::Null, &Value::Null).await;
     assert!(result.unwrap().is_none());
     assert_eq!(requests.last().unwrap()["method"], "account/read");
@@ -180,6 +186,7 @@ async fn rejects_unbounded_frames_and_uncorrelated_responses() {
         format!("{}\n", " ".repeat(FRAME_CAP + 1)),
         "{\"id\":4,\"result\":{}}\n".into(),
         "{\"id\":1,\"method\":\"account/login/start\",\"params\":{}}\n".into(),
+        "{\"method\":\"configWarning\",\"emittedAtMs\":\"invalid\"}\n".into(),
         "{\"id\":1,\"result\":[]}\n".into(),
     ] {
         assert_eq!(

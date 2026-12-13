@@ -293,6 +293,8 @@ async fn read_account(
 struct Notification {
     method: String,
     params: Option<Value>,
+    #[serde(rename = "emittedAtMs")]
+    _emitted_at_ms: Option<u64>,
     #[serde(rename = "jsonrpc", default, deserialize_with = "jsonrpc_v2")]
     _version: (),
 }
