@@ -4,15 +4,12 @@ use super::*;
 use crate::sys::fs::tests::scratch;
 
 // Use a real executable header for path and sharing checks without copying the whole test binary.
-fn write_image(path: &Path) {
+fn write_image(path: &Path) -> std::io::Result<()> {
     use std::io::Read as _;
 
     let mut header = [0; 4096];
-    fs::File::open(env::current_exe().expect("test image path"))
-        .expect("open test image")
-        .read_exact(&mut header)
-        .expect("read test image header");
-    fs::write(path, header).expect("write fixture header");
+    fs::File::open(env::current_exe()?)?.read_exact(&mut header)?;
+    fs::write(path, header)
 }
 
 fn fixture_env(root: &Path, key: &str) -> Option<OsString> {
@@ -33,7 +30,7 @@ fn finds_native_npm_and_local_installations_but_never_shims_or_path() {
     let install = |path: &str| {
         let path = root.join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        write_image(&path);
+        write_image(&path).unwrap();
         path
     };
     install(r"untrusted\codex.exe");
@@ -76,7 +73,7 @@ fn never_treats_a_broken_or_locked_image_as_missing() {
     assert!(discover().unwrap().is_none());
     fs::write(&image, b"@echo off").unwrap();
     assert!(discover().is_err());
-    write_image(&image);
+    write_image(&image).unwrap();
     let writer = fs::File::options().write(true).open(&image).unwrap();
     assert!(discover().is_err());
     drop(writer);
@@ -104,7 +101,7 @@ fn standalone_uses_the_selected_release_and_rejects_redirects_outside_it() {
             .unwrap();
         assert!(output.status.success(), "{output:?}");
         assert!(windows::discover(env_value).is_err());
-        write_image(&image);
+        write_image(&image).unwrap();
         if dir == "releases" {
             let (command, _cwd, _pins) = windows::command(env_value, app_server).unwrap();
             assert_eq!(command.as_std().get_program(), image.as_os_str());
@@ -117,31 +114,20 @@ fn standalone_uses_the_selected_release_and_rejects_redirects_outside_it() {
 }
 
 fn assert_isolated(command: &Command, cwd: &PrivateCwd, root: &Path) {
-    crate::sys::fs::check_private_dir(&cwd.0).expect("private CLI directory");
-    let vars: std::collections::BTreeMap<_, _> = command
-        .as_std()
-        .get_envs()
-        .map(|(key, value)| {
-            (
-                key.to_str().expect("environment name"),
-                value.expect("set value"),
-            )
-        })
-        .collect();
-    assert_eq!(vars.get("USERPROFILE").copied(), Some(root.as_os_str()));
-    assert_eq!(vars.get("HOME").copied(), Some(root.as_os_str()));
+    assert!(crate::sys::fs::check_private_dir(&cwd.0).is_ok());
+    let vars: std::collections::BTreeMap<_, _> = command.as_std().get_envs().collect();
+    let value = |key: &str| vars.get(std::ffi::OsStr::new(key)).copied().flatten();
+    assert_eq!(value("USERPROFILE"), Some(root.as_os_str()));
+    assert_eq!(value("HOME"), Some(root.as_os_str()));
     assert_eq!(
-        vars.get("CODEX_HOME").copied(),
+        value("CODEX_HOME"),
         Some(root.join("managed login").as_os_str())
     );
-    assert_eq!(vars.get("TEMP").copied(), Some(cwd.0.as_os_str()));
-    assert_eq!(vars.get("TMP").copied(), Some(cwd.0.as_os_str()));
-    assert_eq!(
-        vars.get("RUST_LOG").copied(),
-        Some(std::ffi::OsStr::new("off"))
-    );
+    assert_eq!(value("TEMP"), Some(cwd.0.as_os_str()));
+    assert_eq!(value("TMP"), Some(cwd.0.as_os_str()));
+    assert_eq!(value("RUST_LOG"), Some(std::ffi::OsStr::new("off")));
     for key in ["OPENAI_API_KEY", "CODEX_API_KEY", "PATH"] {
-        assert!(!vars.contains_key(key));
+        assert!(!vars.contains_key(std::ffi::OsStr::new(key)));
     }
 }
 
@@ -150,7 +136,7 @@ fn isolates_profile_environment_and_private_working_directory() {
     let root = scratch("codex-isolation");
     let bin = root.join(r".local\bin");
     fs::create_dir_all(&bin).unwrap();
-    write_image(&bin.join("codex.exe"));
+    write_image(&bin.join("codex.exe")).unwrap();
     let env_value = |key: &str| fixture_env(&root, key);
     let (command, cwd, _pins) = windows::command(env_value, app_server).unwrap();
     assert_isolated(&command, &cwd, &root);
@@ -182,7 +168,7 @@ fn starts_browser_login_with_only_the_pinned_native_cli_and_broker_profile() {
     let root = scratch("codex-login");
     let image = root.join(r"Programs\OpenAI\Codex\bin\codex.exe");
     fs::create_dir_all(image.parent().unwrap()).unwrap();
-    write_image(&image);
+    write_image(&image).unwrap();
     let (command, cwd, _pins) = windows::login_command(|key| fixture_env(&root, key)).unwrap();
     assert_isolated(&command, &cwd, &root);
     let command = command.as_std();
