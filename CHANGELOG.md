@@ -7,6 +7,8 @@
 - Hosted language servers exit with their OMP session instead of staying warm in a shared
   daemon. On Linux, a tool killed by the kernel for lack of memory no longer takes down the
   whole systemd service. The hub itself still restarts on failure.
+- If OMP exits while Cataly is still opening a conversation, Cataly reports the failed
+  start without waiting for the bridge. The conversation and queued messages are kept.
 - The Unix bridge finishes short writes in order and the hub answers heartbeats, so large
   commands and quiet turns no longer lose their connection for those reasons.
 - Discord questions and approvals wait for Discord's response to an acknowledgement sent
@@ -16,8 +18,6 @@
   follow-ups when the two branches used the same schema numbers for different changes.
 - The Models panel and `cataly chat model` now wait up to 15 seconds for an active headless
   chat to become idle instead of immediately refusing a switch as a turn finishes.
-- If OMP exits while Cataly is still opening a conversation, Cataly reports the failed
-  start without waiting for the bridge. The conversation and queued messages are kept.
 
 ## 0.2.18 (2026-12-13)
 
