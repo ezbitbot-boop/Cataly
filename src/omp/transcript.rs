@@ -1888,6 +1888,7 @@ fn handed_for_tool(rest: &str, line: &str) -> bool {
 /// | Entry read backwards before the assistant message | Decision |
 /// | --- | --- |
 /// | Recorded process start or finished run (including failure) | Stop; no older request counts. |
+/// | Earlier final answer (its request is already answered) | Stop; no older request counts. |
 /// | Owner's relay hand-off for a final reply | Use its last eligible request tag. |
 /// | Untagged `work.send` steer, tool answer hand-off, background input, or continued loop | Keep looking. |
 ///
@@ -1904,6 +1905,7 @@ fn latest_reply_request<'a>(
         .take_while(|e| {
             run_end_at(e, bounds).is_none()
                 && e.id.as_ref().is_none_or(|id| !bounds.starts.contains(id))
+                && !final_message(e)
         })
         .filter(|e| e.user)
         .find_map(|e| answered_tags(&e.text, prefix).last())
@@ -2602,6 +2604,97 @@ mod tests {
             ),
             [answer]
         );
+    }
+
+    /// The entries OMP 19.4.11 and 19.5.1 wrote when a lead steer arrived while the answer to a
+    /// category's message streamed: one run holds the answer, the steer and a second answer, and
+    /// only the second answer ends it. The relay replies with the first answer; the second is the
+    /// work session's own words, so its thread is not told to stay silent about them.
+    #[test]
+    fn a_late_steer_after_a_category_answer_keeps_its_answer_in_the_work_thread() {
+        use serde_json::json;
+        let dir = crate::sys::fs::tests::scratch("late-steer");
+        let path = dir.join("s.jsonl");
+        let tag = "[discord 600000000000000001/1581368294709919745]";
+        for (version, ids, at) in [
+            (
+                "19.5.1",
+                ["c22aa9d9", "097e2320", "1d279aad", "ae1e8c0c"],
+                1_797_098_303_710_i64,
+            ),
+            (
+                "19.4.11",
+                ["4849c088", "a13d0682", "ec85796e", "92fcba8e"],
+                1_797_098_617_830,
+            ),
+        ] {
+            let answer = |id: &str, ts: i64, response: &str, text: &str| {
+                json!({"type": "message", "id": id, "message": {"role": "assistant",
+                    "content": [{"type": "text", "text": text}], "stopReason": "stop",
+                    "timestamp": ts, "responseId": response}})
+            };
+            let user = |id: &str, ts: i64, text: String| {
+                json!({"type": "message", "id": id, "message": {"role": "user",
+                    "content": [{"type": "text", "text": text}], "timestamp": ts}})
+            };
+            let lines = [
+                json!({"type": "session", "id": "x"}),
+                user(
+                    ids[0],
+                    at,
+                    format!(
+                        "[cataly:aaaa] from owner\n{tag}{REQUEST_FROM_OWNER} (authenticated), \
+                         room 600000000000000001\nThe owner wrote:\n> question"
+                    ),
+                ),
+                answer(ids[1], at + 50, "fx-1", "CATEGORY_ANSWER_PART"),
+                user(
+                    ids[2],
+                    at + 65,
+                    "[cataly:bbbb] from lead\nPlease also report the disk usage.".into(),
+                ),
+                answer(ids[3], at + 2_178, "fx-2", "STEER_ANSWER_2"),
+            ];
+            let text = lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            fs::write(&path, text + "\n").unwrap();
+            let mut bounds = AnswerBounds::default();
+            bounds.ends.insert(ids[3].into(), TurnBoundary::Answered);
+            let message = |ts: i64, response: &str| AssistantMessage {
+                timestamp: ts,
+                response: Some(response.into()),
+                stop: "stop".into(),
+            };
+            let own = Some("800000000000000301");
+            let takes = |ts, response| {
+                takes_request(&path, &message(ts, response), "[discord ", own, &bounds)
+            };
+            assert!(takes(at + 50, "fx-1").unwrap(), "{version}: the reply");
+            assert!(
+                !takes(at + 2_178, "fx-2").unwrap(),
+                "{version}: the late steer's answer goes to the work thread"
+            );
+            assert_eq!(
+                replies(
+                    &path,
+                    &[tag.to_string()],
+                    "[discord ",
+                    true,
+                    &mut ReplyOffsets::default(),
+                    &bounds
+                )
+                .unwrap(),
+                [Reply::Answer {
+                    text: "CATEGORY_ANSWER_PART".into(),
+                    more: Vec::new(),
+                    open: false,
+                }],
+                "{version}"
+            );
+        }
     }
 
     #[test]

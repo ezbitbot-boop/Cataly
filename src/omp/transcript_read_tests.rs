@@ -6,25 +6,32 @@ use serde_json::json;
 use std::io::Write as _;
 
 #[test]
-fn reply_destination_matches_the_rule_table_for_three_entries() {
+fn reply_destination_matches_the_rule_table_for_four_entries() {
     #[derive(Clone, Copy, Debug)]
     enum Step {
         Owner,
         WorkThread,
         LeadSteer,
         Background,
+        Final,
         RunEnd,
         Restart,
     }
-    use Step::{Background, LeadSteer, Owner, Restart, RunEnd, WorkThread};
-    let kinds = [Owner, WorkThread, LeadSteer, Background, RunEnd, Restart];
+    use Step::{Background, Final, LeadSteer, Owner, Restart, RunEnd, WorkThread};
+    let kinds = [
+        Owner, WorkThread, LeadSteer, Background, Final, RunEnd, Restart,
+    ];
     for sequence in kinds.into_iter().flat_map(|a| {
-        kinds
-            .into_iter()
-            .flat_map(move |b| kinds.into_iter().map(move |c| [a, b, c]))
+        kinds.into_iter().flat_map(move |b| {
+            kinds
+                .into_iter()
+                .flat_map(move |c| kinds.into_iter().map(move |d| [a, b, c, d]))
+        })
     }) {
         // Reference: advance through the run, replacing the active request for a tagged
-        // hand-off, and clearing it only when OMP or the host records that the run is over.
+        // hand-off, and clearing it once a final answer answers it (a late steer after that
+        // answer starts the work session's own words) or OMP or the host records that the run
+        // is over.
         let mut expected = None;
         let mut bounds = AnswerBounds::default();
         let mut entries = Vec::new();
@@ -45,6 +52,11 @@ fn reply_destination_matches_the_rule_table_for_three_entries() {
                     "role":"user","content":"[cataly:9] from cataly\nAdd one detail"}}),
                 Background => json!({"type":"custom_message","id":id,
                     "customType":"async-result","content":"A job finished."}),
+                Final => {
+                    expected = None;
+                    json!({"type":"message","id":id,"message":{"role":"assistant",
+                        "content":[{"type":"text","text":"An answer"}],"stopReason":"stop"}})
+                }
                 RunEnd => {
                     expected = None;
                     bounds
