@@ -632,11 +632,15 @@ test("a verdict waits for a dropped connection to come back, and names the lost 
 	// The reconnect comes 20 ms after the drop instead of the first one-second backoff.
 	const ctx = { ...laneCtx(pi, { provider: "fake", id: "primary" }, aborts),
 		setTimeout: (fn: () => void) => down ? 0 : setTimeout(fn, 20), ui: { notify: (text: string) => notes.push(text), setStatus() {} } };
+	let file = "";
+	ctx.sessionManager.getSessionFile = () => file;
 	await pi.emit("session_start", {}, ctx);
 	const hellos = () => sent.filter(m => m.method === "bridge.hello").length;
 	// The connection drops between two calls: the command and the turn are judged on the new connection.
 	wires.close?.();
-	expect(await pi.emit("tool_call", { toolName: "bash", toolCallId: "c1", input: { command: "ls" } }, ctx)).toBeUndefined();
+	const pending = pi.emit("tool_call", { toolName: "bash", toolCallId: "c1", input: { command: "ls" } }, ctx);
+	file = "/s/s1.jsonl"; // Materializing the first transcript is not a switch.
+	expect(await pending).toBeUndefined();
 	expect(hellos()).toBe(2);
 	wires.close?.();
 	await pi.emit("turn_start", {}, ctx);
@@ -660,10 +664,10 @@ test("a verdict waits for a dropped connection to come back, and names the lost 
 	expect(sent.filter(m => m.method === "bridge.shell").length).toBe(1);
 });
 
-test.each(["lane", "session", "deadline"])("a waiting shell call cannot cross a changed %s", async change => {
+test.each(["lane", "session", "live ID", "copied file", "file during wait", "session round trip", "deadline"])("a waiting shell call cannot cross a changed %s", async change => {
 	const pi = fakePi(), sent: any[] = [], wires: { close?: () => void } = {};
 	const hub = laneHub(sent, wires);
-	let lane = "original", session = "s1";
+	let lane = "original", session = "s1", file = "/s/s1.jsonl";
 	const connect: Deps["connect"] = (path, onLine, onClose) => hub(path, line => {
 		const reply = JSON.parse(line);
 		if (reply.ok?.role) reply.ok.lane = lane;
@@ -672,16 +676,24 @@ test.each(["lane", "session", "deadline"])("a waiting shell call cannot cross a 
 	const b = bridge(pi, { env: { CATALY_LAUNCH: "tok" }, connect, uid: () => 1 });
 	const ctx = { ...ctxOf(pi), setTimeout: () => 0 };
 	ctx.sessionManager.getSessionId = () => session;
+	ctx.sessionManager.getSessionFile = () => file;
 	await pi.emit("session_start", {}, ctx);
 	wires.close?.();
 	const now = spyOn(performance, "now").mockReturnValue(0);
 	try {
+		if (change === "copied file") file = "/s/copy.jsonl";
 		const blocked = pi.emit("tool_call", { toolName: "bash", toolCallId: "old", input: { command: "ls" } }, ctx);
 		if (change === "lane") lane = "other";
 		if (change === "deadline") now.mockReturnValue(2_000);
-		if (change === "session") {
+		if (change === "live ID") session = "other";
+		if (change === "file during wait") file = "/s/copy.jsonl";
+		if (change === "session" || change === "session round trip") {
 			session = "other";
 			await pi.emit("session_switch", { reason: "resume" }, ctx);
+			if (change === "session round trip") {
+				session = "s1";
+				await pi.emit("session_switch", { reason: "resume" }, ctx);
+			}
 		} else await b.connect();
 		expect((await blocked).block).toBe(true);
 		expect(sent.some(frame => frame.method === "bridge.shell")).toBe(false);

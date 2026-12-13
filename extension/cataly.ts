@@ -40,7 +40,7 @@ async function keywordSettings(ctx: Ctx): Promise<((id: string) => boolean) | un
 }
 
 /** One stream connection, as returned by `Deps.connect`. */
-export interface Wire { write(line: string): void; close(): void }
+export interface Wire { write(line: string): void; flush?(): Promise<void>; close(): void }
 
 export interface Deps { env: Record<string, string | undefined>; connect: typeof unixConnect; uid(): number }
 
@@ -59,8 +59,8 @@ function lineReader(onLine: (line: string) => void, close: () => void): (chunk: 
 
 export async function unixConnect(path: string, onLine: (line: string) => void, onClose: () => void): Promise<Wire> {
 	if (!privateDir(dirname(path), process.getuid?.() ?? -1)) throw new Error("the hub socket's directory is not private");
-	let closed = false, queued = 0;
-	const end = () => void (closed || ((closed = true), onClose()));
+	let closed = false, queued = 0, drained: PromiseWithResolvers<void> | undefined;
+	const end = () => void (closed || ((closed = true), drained?.resolve(), onClose()));
 	const close = () => { end(); void pending.then(s => s.end(), () => undefined); };
 	const read = lineReader(line => { if (!closed) onLine(line); }, close);
 	// Bun writes are unbuffered. Keep a short write's UTF-8 suffix (including the newline)
@@ -70,11 +70,11 @@ export async function unixConnect(path: string, onLine: (line: string) => void, 
 		while (!closed && out.length) {
 			const head = out[0], n = socket.write(head);
 			if (n < 0) return close();
-			if (!n) return;
 			queued -= n;
 			if (n < head.length) { out[0] = head.subarray(n); return; }
 			out.shift();
 		}
+		drained?.resolve(); drained = undefined;
 	};
 	const pending = Bun.connect({ unix: path, socket: { data: (_s, chunk) => read(chunk), drain, close: end, error: close } });
 	const sock = await withTimeout(pending, CONNECT_MS);
@@ -88,7 +88,7 @@ export async function unixConnect(path: string, onLine: (line: string) => void, 
 		queued += bytes;
 		if (out.push(Buffer.from(line)) === 1) drain(sock);
 	};
-	return { write, close };
+	return { write, close, flush: () => !closed && out.length ? (drained ??= Promise.withResolvers<void>()).promise : Promise.resolve() };
 }
 
 /** An absolute helper opens the local pipe and authenticates it before the launch token is sent. */
@@ -183,7 +183,7 @@ export class Bridge {
 	delivered = new Map<string, { key: string; out: Json }>();
 	forms = new Map<string, (answer: unknown) => void>();
 	token: string | undefined; parent = "";
-	private sessionFile = ""; private lane: unknown; private reportedCapabilities: string | undefined;
+	private sessionFile = ""; private lane: unknown; private revision = 0; private reportedCapabilities: string | undefined;
 	private helloId: string | undefined; // Private to this bridge, never inherited with the launch token.
 	private registered = new Set<string>(); private activeBridgeTools = new Set<string>();
 	private switchTo: Json | undefined; private thinkingStart: string | undefined;
@@ -200,8 +200,9 @@ export class Bridge {
 		const sub = ctx?.agent?.kind === "sub";
 		if (sub && (this.wired || this.parent)) return;
 		const id = String(ctx.sessionManager?.getSessionId?.() ?? ""), file = String(ctx.sessionManager?.getSessionFile?.() ?? "");
+		const switched = id !== this.session || file !== this.sessionFile;
+		if (switched) this.revision++;
 		if (this.wired && this.role !== "none") {
-			const switched = id !== this.session || file !== this.sessionFile;
 			if (switched || transition?.reason === "resume") await this.anchorThinking(ctx, transition?.reason);
 			this.ctx = ctx; this.changing = 0;
 			if (!switched) return;
@@ -308,8 +309,8 @@ export class Bridge {
 	}
 
 	apply(answer: Json): void {
-		const previousRole = this.role;
-		this.role = String(answer.role ?? this.role);
+		const previousRole = this.role; this.role = String(answer.role ?? previousRole);
+		if (this.wired && (previousRole !== this.role || this.lane !== answer.lane)) this.revision++;
 		this.lane = answer.lane;
 		if (typeof answer.key === "string") this.key = answer.key;
 		if (typeof answer.guidance === "string") this.guidance = answer.guidance;
@@ -406,18 +407,20 @@ export class Bridge {
 
 	/** Only an unsent veto or model check may wait for a welcome, within its original deadline.
 	 * A reconnect rotates the key, not the session or the role that owns the call. Never replay a request. */
-	private async verdict(method: "bridge.shell" | "bridge.model", facts: () => Json | Promise<Json>): Promise<{ answer?: Json; offline?: string }> {
-		const deadline = performance.now() + SHELL_MS, { session, sessionFile, role, lane, parent, wired } = this;
-		const current = () => !this.shutting && !this.switchTo && !this.changing && session === this.session && sessionFile === this.sessionFile
-			&& parent === this.parent && (!wired || (role === this.role && lane === this.lane));
-		const remaining = () => deadline - performance.now();
+	private async verdict(method: "bridge.shell" | "bridge.model", facts: (file: string) => Json | Promise<Json>): Promise<{ answer?: Json; offline?: string }> {
+		const deadline = performance.now() + SHELL_MS, remaining = () => deadline - performance.now(), { session, revision, parent } = this;
+		let file = this.sessionFile;
+		// OMP can mutate its session manager before the switch hook, or switch away and back between polls.
+		// A fresh session may acquire its first file while waiting; only a replacement invalidates the call.
+		const current = () => !this.shutting && !this.switchTo && !this.changing && revision === this.revision && parent === this.parent
+			&& safe(() => { const live = this.file(); return session === this.ctx.sessionManager.getSessionId() && (file ||= live) === live; });
 		for (let left = remaining(); left > 0 && current() && (this.connecting || (!this.wire && this.attempt)); left = remaining())
 			await Bun.sleep(Math.min(RECONNECT_POLL_MS, left));
 		const wire = this.wire, changed = { offline: "the connection or session changed before Cataly answered" };
 		if (!current()) return changed;
 		if (!wire || this.connecting || !this.key || remaining() <= 0)
 			return { offline: !wire ? "the connection to Cataly is down" : "Cataly has not accepted this session's connection" };
-		const params = await withTimeout(Promise.resolve(facts()), remaining()), ms = remaining();
+		const params = await withTimeout(Promise.resolve(facts(file)), remaining()), ms = remaining();
 		if (!params || ms <= 0 || wire !== this.wire || !current()) return changed;
 		const answer = await this.request(method, { session, ...params }, ms);
 		return wire === this.wire && current() ? { answer: remaining() > 0 ? answer : undefined } : changed;
@@ -635,8 +638,7 @@ export class Bridge {
 	async veto(e: ToolCallEvent, ctx: Ctx): Promise<ToolCallEventResult | undefined> {
 		const tool = String(e.toolName ?? "");
 		if (tool !== "bash" && tool !== "task") return undefined;
-		const file = this.file();
-		const { answer, offline } = await this.verdict("bridge.shell", async () => ({
+		const { answer, offline } = await this.verdict("bridge.shell", async file => ({
 			agent: ctx?.agent?.id, call: e.toolCallId, tool, command: (e.input as Json | undefined)?.command,
 			saved: tool === "task" && file !== "" && (await Bun.file(file).exists()),
 		}));
@@ -720,9 +722,10 @@ export class Bridge {
 
 	async shutdown(ctx: Ctx): Promise<void> {
 		if (ctx?.agent?.kind === "sub" && !this.parent) return; // a subagent's own bridge closes for it
-		if (!this.parent) this.event("session_shutdown");
 		this.shutting = true;
-		if (this.wire) await Bun.sleep(SHUTDOWN_MS / 10);
+		if (!this.parent) this.event("session_shutdown");
+		// The triggering command still owes its reply. Drain it and the shutdown event within one bound (EXT req. 16).
+		if (this.wire) await (this.wire.flush ? withTimeout(this.chain.then(this.wire.flush), SHUTDOWN_MS) : Bun.sleep(SHUTDOWN_MS / 10));
 		void (this.wire?.close(), (this.wire = undefined));
 	}
 }

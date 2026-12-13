@@ -3525,7 +3525,30 @@ fn an_unconfirmed_modal_does_not_change_the_draft() {
         {"type": 1, "components": [{"type": 4, "custom_id": "i1", "value": "ship"}]}
     ]});
     fake.script_callbacks(&[403]);
-    fake.interact(OWNER, CH, id, 5, &data);
+    let interaction = "730000000000000023";
+    let token = "held-modal";
+    let path = format!("/interactions/{interaction}/{token}/callback");
+    let release = fake.hold("POST", &path);
+    fake.gw(Gw::Dispatch(
+        "INTERACTION_CREATE",
+        json!({
+            "id": interaction, "token": token, "application_id": support::discord::APP,
+            "channel_id": CH, "guild_id": GUILD, "type": 5, "data": data,
+            "message": {"id": id}, "member": {"user": {"id": OWNER}}
+        }),
+    ));
+    assert_eq!(callback(&fake, 1).body["type"], 6);
+    // Submit cannot use the pending draft. A typed Note cannot silently disappear, either.
+    let submit = card["components"][1]["components"][1]["custom_id"]
+        .as_str()
+        .unwrap();
+    fake.press(OWNER, CH, id, submit);
+    let note = id.parse::<u64>().unwrap() + 100;
+    fake.say(reply_to(note, id, "wait"));
+    let busy = bot_reply(&fake, note);
+    assert!(busy.contains("다시 보내 주세요"), "{busy}");
+    assert!(!hub.root.join("bin/omp-data/responses").exists());
+    release.send(()).unwrap();
     let notice = fake.wait(WAIT, |f| {
         f.bot_messages(CH)
             .into_iter()
@@ -4266,6 +4289,11 @@ fn a_slowly_answered_omp_ask_acknowledgement_still_counts() {
     fake.press(OWNER, CH, id, &button(&card, 0));
     // The delay is the behaviour under test: Discord's answer arrives after the old 2.5 s cut.
     std::thread::sleep(Duration::from_secs(3));
+    // A plain choice during the wait is still an answer, never another lead request.
+    let choice = id.parse::<u64>().unwrap() + 100;
+    fake.say(FakeDiscord::message(CH, choice, OWNER, "Red"));
+    let busy = bot_reply(&fake, choice);
+    assert!(busy.contains("다시 보내 주세요"), "{busy}");
     let responses = hub.root.join("bin/omp-data/responses");
     assert!(!responses.exists(), "neither choice was confirmed yet");
     release.send(()).unwrap();
@@ -4286,6 +4314,46 @@ fn a_slowly_answered_omp_ask_acknowledgement_still_counts() {
     let sent = std::fs::read_to_string(responses).unwrap();
     let answer: Value = serde_json::from_str(&sent).unwrap();
     assert_eq!(answer["data"]["color"], "Blue");
+    assert_eq!(requests(&hub).len(), 1);
+    assert!(hub.stop().success());
+}
+
+/// A local answer can win during a slow or lost callback. Do not ask the owner to retry it.
+#[test]
+fn an_unconfirmed_press_does_not_reopen_a_locally_answered_question() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &["ask"], "");
+    hub.start();
+    ready(&hub);
+    fake.say(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_454,
+        OWNER,
+        "please ASK me",
+    ));
+    let card = question(&fake);
+    let id = card["id"].as_str().unwrap();
+    fake.script_callbacks(&[500]);
+    let release = fake.press_held(OWNER, CH, id, &button(&card, 0));
+    assert_eq!(callback(&fake, 0).body["type"], 6);
+    let local = hub.cli(&["chat", "answer", "d1", r#"{"data":{"color":"Blue"}}"#]);
+    assert!(local.status.success(), "{local:?}");
+    hub.until(WAIT, || {
+        (hub.json(&["chat", "status", "--json"])["session"]["dialogs"] == json!([])).then_some(())
+    });
+    release.send(()).unwrap();
+    fake.wait(WAIT, |f| {
+        f.bot_messages(CH)
+            .into_iter()
+            .find(|m| m["id"] == id && m["components"] == json!([]))
+    });
+    assert!(
+        !fake
+            .bot_messages(CH)
+            .iter()
+            .any(|m| m["message_reference"]["message_id"] == id),
+        "the question is already closed"
+    );
     assert!(hub.stop().success());
 }
 

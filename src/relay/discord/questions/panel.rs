@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use super::super::form::{Field, FieldKind, Limits};
 use super::super::types::Press;
 use super::typed::{self, Words};
-use super::{Card, Kind, State, neutral};
+use super::{Card, Kind, neutral};
 use crate::host::Runtime;
 use crate::host::dialogs::Question;
 use crate::relay::discord::intake::Intake;
@@ -488,18 +488,6 @@ impl<T: Runtime> Intake<T> {
 }
 
 impl super::Cards {
-    pub(super) fn set(&self, dialog: &str, n: usize, val: Val) {
-        let mut inner = self.lock();
-        if let Some(slot) = inner
-            .open
-            .get_mut(dialog)
-            .filter(|c| c.state == State::Open)
-            .and_then(|c| c.draft.get_mut(n))
-        {
-            *slot = val;
-        }
-    }
-
     pub(super) fn draft(&self, dialog: &str) -> Vec<Val> {
         self.lock()
             .open

@@ -44,6 +44,8 @@ pub(super) struct Words {
     pub(super) not_part: &'static str,
     /// A press whose acknowledgement Discord did not confirm, so it did not count.
     pub(super) unconfirmed: &'static str,
+    /// A typed answer that overlapped a press or submission.
+    pub(super) busy: &'static str,
     language: Language,
 }
 
@@ -74,6 +76,7 @@ pub(super) const fn words(language: Language) -> Words {
             owner_only: "주인님만 답할 수 있습니다.",
             not_part: "이 버튼은 이 질문에 속하지 않습니다.",
             unconfirmed: "디스코드가 방금 누른 버튼을 확인해 주지 않아 답으로 받지 못했습니다. 질문은 아직 열려 있으니 다시 눌러 주세요.",
+            busy: "다른 답을 처리하는 중이라 이 답은 받지 못했어요. 질문이 계속 열려 있으면 다시 보내 주세요.",
             language,
         },
         Language::English => Words {
@@ -98,6 +101,7 @@ pub(super) const fn words(language: Language) -> Words {
             owner_only: "Only Master can answer this.",
             not_part: "This button is not part of the question.",
             unconfirmed: "Discord did not confirm that press, so it did not count. The question is still open: press again.",
+            busy: "This answer was not taken because another answer was being processed. If the question stays open, please try again.",
             language,
         },
     }

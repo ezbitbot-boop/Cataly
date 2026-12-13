@@ -167,6 +167,50 @@ test.skipIf(process.platform === "win32")("a lane subagent's long shell frames a
 	}
 });
 
+test.skipIf(process.platform === "win32").each([false, true])("shutdown drains Unix frames and the command reply (paused: %s)", async paused => {
+	const root = mkdtempSync(join(tmpdir(), "cataly-bridge-"));
+	const path = join(root, "hub.sock");
+	const closed = Promise.withResolvers<void>();
+	let buf = "";
+	const server = Bun.listen({
+		unix: path,
+		socket: {
+			data(socket, chunk) {
+				const welcomed = buf.includes("\n");
+				buf += chunk.toString();
+				if (!welcomed && buf.includes("\n")) {
+					const { id } = JSON.parse(buf.split("\n")[0]);
+					socket.write(JSON.stringify({ v: 1, id, ok: { role: "lead", key: "k", tern: true } }) + "\n");
+					if (!paused) return;
+					// Pause long enough to leave the shutdown event queued, but within EXT req. 16.
+					socket.pause();
+					setTimeout(() => socket.resume(), 120);
+				}
+			},
+			close: () => closed.resolve(),
+		},
+	});
+	const pi = fakePi(), ctx = { ...ctxOf(pi), shutdown: () => void pi.emit("session_shutdown", {}, ctx) };
+	const b = cataly.bridge(pi, { env: { CATALY_LAUNCH: "tok", CATALY_SOCKET: path }, connect: cataly.unixConnect, uid: () => 1 });
+	try {
+		await pi.emit("session_start", {}, ctx);
+		const objective = "x".repeat(paused ? 995_000 : 1);
+		await pi.emit("goal_updated", { objective }, ctx);
+		b.receive(JSON.stringify({ v: 1, id: 0, item: { cmd: { n: 8, session: "s1", op: "shutdown" } } }));
+		await closed.promise;
+		expect(buf.endsWith("\n")).toBe(true);
+		const frames = buf.trimEnd().split("\n").map(line => JSON.parse(line));
+		expect(frames.at(-1)).toMatchObject({ method: "bridge.reply", params: { n: 8 } });
+		const events = frames.map(frame => frame.params).filter(p => p.kind);
+		expect(events.map(p => p.kind)).toEqual(["goal_updated", "session_shutdown"]);
+		expect(events[0].objective).toBe(objective);
+	} finally {
+		b.wire?.close();
+		server.stop(true);
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
 test.skipIf(process.platform === "win32")("a stalled Unix peer cannot splice queued frames or retain unlimited UTF-8 bytes", async () => {
 	const root = mkdtempSync(join(tmpdir(), "cataly-bridge-"));
 	const path = join(root, "hub.sock");

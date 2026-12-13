@@ -951,7 +951,7 @@ struct Inner {
     state: Mutex<State>,
     snapshot: watch::Sender<Arc<Snapshot>>,
     events: broadcast::Sender<(u64, SessionEvent)>,
-    busy: AtomicBool,
+    busy: AsyncMutex<()>,
     /// Only one explicit switch may wait for the lead's turn to finish.
     model_change: AsyncMutex<()>,
     readback_gate: AsyncMutex<()>,
@@ -965,15 +965,6 @@ struct Inner {
 /// A headless session.
 pub(crate) struct Session {
     inner: Arc<Inner>,
-}
-
-/// Clears the busy flag when an operation ends.
-struct Busy<'a>(&'a AtomicBool);
-
-impl Drop for Busy<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
 }
 
 /// A message's text as sessions pass it on: masked whole first, so a clip never splits a secret
@@ -1061,7 +1052,7 @@ impl Session {
             }),
             snapshot: watch::channel(Arc::new(placeholder(&spec, now))).0,
             events: broadcast::channel(EVENT_KEEP).0,
-            busy: AtomicBool::new(false),
+            busy: AsyncMutex::new(()),
             model_change: AsyncMutex::new(()),
             readback_gate: AsyncMutex::new(()),
             readbacks: AtomicU64::new(0),
@@ -1237,11 +1228,11 @@ impl Session {
         })
     }
 
-    fn begin(&self) -> Result<Busy<'_>, String> {
-        if self.inner.busy.swap(true, Ordering::AcqRel) {
-            return Err(super::CHANGE_IN_FLIGHT.into());
-        }
-        Ok(Busy(&self.inner.busy))
+    fn begin(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
+        self.inner
+            .busy
+            .try_lock()
+            .map_err(|_| super::CHANGE_IN_FLIGHT.into())
     }
 
     async fn deliver_now(&self, d: Delivery, workflow: Option<Workflow>) -> DeliverOutcome {
@@ -2505,8 +2496,9 @@ impl Control for Session {
         // shutdown available. The subscription includes the latest state even if we raced it.
         drop(busy);
         let mut states = self.states();
-        if let Ok(Err(_)) = tokio::time::timeout(
-            RESPONSE_TIMEOUT,
+        let until = tokio::time::Instant::now() + RESPONSE_TIMEOUT;
+        match tokio::time::timeout_at(
+            until,
             states.wait_for(|s| {
                 s.stop.is_some()
                     || matches!(s.status, Status::Idle | Status::Blocked | Status::Error)
@@ -2514,10 +2506,20 @@ impl Control for Session {
         )
         .await
         {
+            Ok(Err(_)) => return Err("the session stopped".into()),
+            Ok(Ok(s)) if s.stop.is_some() => return Err("the session stopped".into()),
+            Ok(Ok(s)) if s.status != Status::Idle => return Err("the session is held".into()),
+            _ => {}
+        }
+        // An interrupt can publish idle before its abort reply and final readback. Only
+        // this already admitted switch can wait for the slot, within the same deadline.
+        let _busy = tokio::time::timeout_at(until, self.inner.busy.lock())
+            .await
+            .map_err(|_| super::CHANGE_IN_FLIGHT)?;
+        if !self.alive() {
             return Err("the session stopped".into());
         }
         // Even on timeout, trust a live readback rather than the last notification.
-        let _busy = self.begin()?;
         self.inner.readback().await?;
         self.change_model(selector, target).await
     }
@@ -3850,6 +3852,34 @@ mod tests {
                 assert_eq!(fake.seen("set_thinking_level"), Vec::<Value>::new());
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_chat_switch_can_finish_when_idle_precedes_the_interrupt_reply() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        fake.set(|s| s.streaming = true);
+        let switch = session.set_model("fake/other");
+        tokio::pin!(switch);
+        let mut states = session.states();
+        tokio::select! {
+            result = &mut switch => panic!("switch ended during the turn: {result:?}"),
+            _ = states.wait_for(|s| s.status == Status::Working) => {}
+        }
+
+        // The event reader sees settlement while the interrupt still owns the change slot.
+        let interrupt = session.begin().unwrap();
+        fake.set(|s| s.streaming = false);
+        session.refresh().await.unwrap();
+        assert_eq!(session.snapshot().status, Status::Idle);
+        tokio::select! {
+            result = &mut switch => panic!("switch raced the interrupt: {result:?}"),
+            () = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+        assert_eq!(fake.seen("set_model"), Vec::<Value>::new());
+        drop(interrupt);
+        assert_eq!(switch.await.unwrap().model(), "fake/other");
+        assert_eq!(fake.seen("set_model").len(), 1);
     }
 
     #[tokio::test(start_paused = true)]
