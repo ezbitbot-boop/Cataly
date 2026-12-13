@@ -186,8 +186,11 @@ fn stock_headless_bridge_and_owner_restarts() {
 
     discord.say(FakeDiscord::message(ROOM, HUB_REQUEST, OWNER, HUB_PROMPT));
     exact_reply(&discord, &model, HUB_REQUEST, HUB_ACK);
+    // The successor is still running in the same job. Wait only for the original here.
+    let mut original = hub.child.take().unwrap();
     assert!(
-        hub.wait_exit(WAIT).success(),
+        hub.until(WAIT, || original.inner_mut().try_wait().unwrap())
+            .success(),
         "original hub did not exit cleanly"
     );
     let restarted = hub.until(WAIT, || {
@@ -232,6 +235,10 @@ fn stock_headless_bridge_and_owner_restarts() {
         successor.WaitForSingleObject(Some(20_000)).unwrap(),
         co::WAIT::OBJECT_0,
         "replacement hub did not exit after accepting its graceful stop"
+    );
+    assert!(
+        hub.until(WAIT, || original.try_wait().unwrap()).success(),
+        "hub job did not exit cleanly"
     );
     assert!(
         hub.try_request(r#"{"v":1,"id":1,"method":"status"}"#)

@@ -9,8 +9,24 @@
   answer to the starting message follow the same choice. Other threads keep the global setting.
   Set `answer_work = "<key>"` to have an open local headless work session answer the category's
   other messages in the rooms they came from. Changing or removing that setting affects only
-  new hand-offs. Before rolling back to 0.2.17 or earlier, remove the category tables:
+  new hand-offs. Before rolling back to 0.2.18 or earlier, remove the category tables:
   those versions refuse the unknown setting.
+
+## 0.2.18 (2026-12-13)
+
+### Fixes
+
+- Windows finds the native Codex CLI in current standalone, npm and Bun installations
+  and keeps `CODEX_HOME` when registering sign-in startup.
+
+### Changes
+
+- Interactive Discord setup offers Codex subscription voice, OpenAI API, Gemini API or
+  no voice. Codex can automatically join for conversation when the owner is alone.
+  This is opt-in and never authorizes work by voice. Remove `[voice] codex_auto_join`
+  before rolling back to 0.2.17 or earlier.
+- As a release-specific exception, 0.2.18 is not Developer ID signed or Apple notarized.
+  macOS may ask for renewed approval or privacy permissions.
 
 ## 0.2.17 (2026-12-13)
 

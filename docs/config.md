@@ -158,7 +158,7 @@ Then the defaults, each applied only where the config says nothing yet:
 | Home backup | to `<gh login>/cataly-home`, private, created if absent, when `gh` is logged in (see [Home backup](#home-backup)) | `--backup on\|off`, `--backup-repo owner/name` |
 | Jobs | `[jobs.health]` and `[jobs.pressure]` with their defaults, notices to `#cataly-ops`, unless a job of that kind exists | |
 | Service | the user service, enabled and started (see [`cataly service enable`](#cataly-service-enable)); only for an installed release, and not once you turned it off (`[setup] service = false`) | `--service on\|off` |
-| Voice | on for a first Discord setup with a private OpenAI key file; otherwise text chat works without voice. Choose OpenAI GPT-Live, Gemini Live, or signed-in Codex subscription voice. Existing installations keep their setting. `--voice off` saves the opt-out and keeps the other keys. See [Voice](#voice). | `--voice on\|off`, `--voice-provider openai\|gemini\|codex`, `--voice-channel <id\|name>`, `--voice-daily-minutes <n>`, `--voice-cap-usd <usd>` (API only), `--voice-key-file <path>` (API only) |
+| Voice | First interactive Discord setup asks which provider to use. Blank keeps the current setting (off if new). `--voice off` keeps the other keys. See [Voice](#voice). | `--voice on\|off`, `--voice-provider openai\|gemini\|codex`, `--voice-auto-join on\|off` (Codex only), `--voice-channel <id\|name>`, `--voice-daily-minutes <n>`, `--voice-cap-usd <usd>` (API only), `--voice-key-file <path>` (API only) |
 
 Setup then shows one short summary (a `+` marks what this run changes; it also shows whether
 browser and computer use are on, from `[cataly] eval` and `[work] eval`) and asks once; nothing
@@ -492,7 +492,7 @@ The hub resumes an interrupted post after a restart. If the turn itself ended wi
 message, the next turn does not answer for it. Cataly sends no reminder when the work session
 stays silent. The hub forgets a message the session has not taken in within a day.
 
-Remove the category tables before rolling back to 0.2.17 or earlier. Those versions reject
+Remove the category tables before rolling back to 0.2.18 or earlier. Those versions reject
 `[cataly.categories]` as an unknown setting.
 
 Memory normally follows [`[sessions]`](#sessions). `worker_memory = true` selects a different store
@@ -731,9 +731,9 @@ Three providers can carry the call, chosen with `provider`:
   ChatGPT Codex endpoint. The default voice is `cove`. Sign in to the Codex CLI with your ChatGPT
   account (`codex login`, not API-key login) as the OS user that runs the hub. Cataly uses the
   managed login at call start; do not copy credentials into Cataly, Discord, or a key file.
-  On Windows, use a native CLI such as `%USERPROFILE%\.local\bin\codex.exe` or the native
-  x64 binary in the default global npm installation. Cataly does not execute `codex.cmd`
-  or search the current project for a login helper.
+  On Windows, use the official standalone installer or a global npm or Bun installation.
+  Cataly checks the selected standalone release under `CODEX_HOME` (default `%USERPROFILE%\.codex`)
+  and the native x64 package, not a `codex.cmd` shim, the current project or arbitrary `PATH` entries.
   Signing in does not grant realtime entitlement. A rejected or unavailable subscription call
   does not retry on an API key. Cataly applies the local daily and total minute limits but does
   not estimate USD; the account's own entitlements and usage limits also apply.
@@ -747,7 +747,15 @@ the delegation matches the completed transcript of that utterance. No extra text
 is needed for dispatch. Speech cannot grant work approvals that require written confirmation.
 Work results follow Cataly's normal Discord text route; subscription voice does not read them back
 automatically. `/voice stop`, loss of the owner's presence, or another participant joining ends the
-call. The bot does not start a subscription call on voice-channel join alone.
+call. By default, joining the channel alone does not start a subscription call.
+
+To opt into automatic conversation, use `cataly setup --voice on --voice-provider codex --voice-auto-join on`.
+This can use subscription quota immediately if you are already alone in the configured channel,
+including when the hub starts. A stop, a failed call or a guest joining prevents another automatic
+attempt during the same visit. Leave and rejoin or use `/voice start`. Automatic calls never
+authorize spoken work: stop the conversation before using `/voice start work`. To return to manual
+starts while keeping Codex voice enabled, run `cataly setup --voice-auto-join off`.
+Remove `codex_auto_join` before rolling back to 0.2.17.
 
 Keys only one API provider takes are an error with the other: `backend_model`, `backend_prices`,
 `reasoning_effort`, `delegation` and `speech_price_per_minute` are OpenAI's, `live_prices` is
@@ -763,8 +771,9 @@ say. The key in `key_file` is the gateway's key. Gemini model names take no `pro
 With a gateway `api_base`, the key and the voice transcript (up to 6000 characters, in the first
 backend request of each delegation) go to that third party.
 
-When an API key is ready, the first Discord setup previews the call costs and enables voice when
-you apply the changes. `cataly setup --voice on` does the same for an existing installation. Use
+First interactive Discord setup asks you to choose a subscription, an API provider or no voice.
+Scripted first setup with a private OpenAI key file and no voice flags retains the automatic
+API setup. `cataly setup --voice on` enables voice on an existing installation. Use
 `cataly setup --voice on --voice-provider codex` to select the subscription explicitly. Setup
 previews the login requirement and local minute limits for Codex; it does not open a provider call
 or verify the account's entitlement. Setup fills only missing keys unless you change providers;
@@ -817,6 +826,7 @@ updates its role's permissions).
 |---|---|---|---|---|
 | `enabled` | boolean | `false` | | Turns voice on. |
 | `provider` | string | `"openai"` | `openai`, `gemini`, `codex` | Who runs the speech session. |
+| `codex_auto_join` | boolean | `false` | Codex only | Start a conversation automatically when the owner is alone in the configured channel. |
 | `voice_channel` | string | **required** | Discord ID | Voice channel to join while you are there. |
 | `text_channel` | string | **required** | Discord ID | Text channel for the call's text. |
 | `speech_model` | string | **required** with OpenAI and Gemini | 1–64 letters, digits, `.`, `-`, `_`; with OpenAI also `provider/model` | Realtime speech model (API only). |

@@ -36,6 +36,7 @@ const PATH_ENV: &[&str] = &[
     "CATALY_SOCKET",
     "PI_CODING_AGENT_DIR",
     "PI_CONFIG_DIR",
+    "CODEX_HOME",
     "BUN_INSTALL",
     "NPM_CONFIG_PREFIX",
 ];
@@ -646,7 +647,10 @@ mod tests {
             path: String::new(),
             env_file: dir.join("service.env"),
             credentials: vec!["TEST_KEY".into()],
-            dirs: vec![("XDG_STATE_HOME".into(), state.display().to_string())],
+            dirs: vec![
+                ("XDG_STATE_HOME".into(), state.display().to_string()),
+                ("CODEX_HOME".into(), dir.join("codex").display().to_string()),
+            ],
             activation: "10:20".into(),
         };
         save(&layout, &startup).unwrap();
@@ -656,6 +660,10 @@ mod tests {
             write_atomic(&startup.env_file, contents.as_bytes()).unwrap();
             assert!(!environment(&startup).contains_key("TEST_KEY"));
             let env = hub_environment(&startup).unwrap();
+            assert_eq!(
+                env.get("CODEX_HOME"),
+                Some(&dir.join("codex").display().to_string())
+            );
             assert_eq!(env.get("TEST_KEY").map(String::as_str), Some(key));
             assert!(!env.contains_key("OTHER_KEY"));
         }

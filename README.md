@@ -205,11 +205,12 @@ and launchd on macOS; on Windows its opt-in startup entry runs at user sign-in
 and restarts the hub after a crash. You can also run `cataly hub` in a terminal.
 Then write in `#cataly`.
 
-On a new Discord setup from the terminal, Cataly enables voice if you supply an owner-only
-OpenAI key file (`secrets/voice-key`). Calls use that key, with default daily
-limits of 30 minutes and 3 USD. Without a key, text chat still works. Use
-`--voice off` to skip calls or `cataly setup --voice on` to add them later. Add
-`--voice-provider gemini` to talk through Google's Gemini Live on a Gemini key instead.
+First interactive Discord setup offers Codex subscription voice, OpenAI API, Gemini API or
+no voice. API calls default to 30 minutes and 3 USD per day. Codex defaults to manual
+`/voice start`. To have Cataly join for conversation when you are alone in the configured
+channel, choose automatic joining or run `cataly setup --voice on --voice-provider codex --voice-auto-join on`.
+Calls use subscription quota. Use `/voice stop` to end the call, then `/voice start work`
+if you want to delegate spoken instructions.
 
 ## Everyday use
 

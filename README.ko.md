@@ -191,10 +191,12 @@ cataly setup
 직접 시작하려면
 터미널에서 `cataly hub`를 실행하세요. 끝나면 `#cataly`에 글을 쓰세요.
 
-터미널에서 처음 Discord를 설정할 때 소유자만 읽을 수 있는 OpenAI 키 파일(`secrets/voice-key`)이 있으면 음성 통화도 켭니다.
-통화 요금은 이 키로 청구되며 기본 한도는 하루 30분, 3달러입니다. 키가 없어도 글로 대화할 수 있습니다.
-통화를 쓰지 않으려면 `--voice off`, 나중에 켜려면 `cataly setup --voice on`을 쓰세요.
-`--voice-provider gemini`를 더하면 Gemini 키로 Google의 Gemini Live를 통해 대화합니다.
+첫 대화형 Discord 설정에서 음성을 끄거나 Codex 구독, OpenAI API, Gemini API 중 하나를 고릅니다.
+Codex를 선택하면 자동 입장 여부도 묻습니다. 자동 입장을 켜면 지정한 음성 채널에 혼자 있을 때
+대화를 시작하며 구독 한도를 사용합니다. 기본값은 `/voice start`로 직접 시작하는 방식입니다.
+기존 설치에서 자동 입장을 켜려면 `cataly setup --voice on --voice-provider codex --voice-auto-join on`을
+실행하세요. `/voice stop`은 현재 통화를 끕니다. 음성 작업 지시는 `/voice start work`로 따로 시작합니다.
+API 방식은 키로 과금되며 기본 한도는 하루 30분, 3달러입니다. 글로만 대화할 때는 음성 키가 필요 없습니다.
 
 ## 평소 사용
 

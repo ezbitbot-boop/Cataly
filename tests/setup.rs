@@ -181,6 +181,8 @@ fn first_run_at_a_terminal_then_a_second_run_changes_nothing() {
                 None
             }),
         ),
+        #[cfg(feature = "voice")]
+        ("Discord voice:", Box::new(|| Some("\n".into()))),
         (
             "Apply these changes? [Y/n]",
             Box::new(|| Some("y\n".into())),
@@ -206,19 +208,7 @@ fn first_run_at_a_terminal_then_a_second_run_changes_nothing() {
     // The work-session forum, with a tag for each status in the owner's language.
     assert_eq!(made_forum_tags(&fake), TAGS);
 
-    // Owner-only folders and files whatever the umask; the loose config folder was tightened.
-    let dir = config_dir(&hub);
-    for d in [dir.clone(), dir.join("secrets"), hub.state()] {
-        assert_eq!(mode(&d), 0o700, "{d:?}");
-    }
-    for f in [
-        hub.config_path(),
-        dir.join("secrets/discord-token"),
-        dir.join("secrets/service.env"),
-    ] {
-        assert_eq!(mode(&f), 0o600, "{f:?}");
-    }
-    assert_eq!(read(&dir.join("secrets/discord-token")).trim(), TOKEN);
+    assert_private_setup(&hub);
 
     let text = read(&hub.config_path());
     assert!(text.starts_with("# mine\n"), "{text}");
@@ -275,6 +265,22 @@ fn first_run_at_a_terminal_then_a_second_run_changes_nothing() {
     assert_eq!(fake.calls("PATCH", "/users/@me").len(), patches);
     assert_eq!(fake.calls("PATCH", "/applications/@me").len(), app_patches);
     assert_eq!(service(&hub).1, log);
+}
+
+// Owner-only folders and files whatever the umask; the loose config folder was tightened.
+fn assert_private_setup(hub: &TestHub) {
+    let dir = config_dir(hub);
+    for d in [dir.clone(), dir.join("secrets"), hub.state()] {
+        assert_eq!(mode(&d), 0o700, "{d:?}");
+    }
+    for f in [
+        hub.config_path(),
+        dir.join("secrets/discord-token"),
+        dir.join("secrets/service.env"),
+    ] {
+        assert_eq!(mode(&f), 0o600, "{f:?}");
+    }
+    assert_eq!(read(&dir.join("secrets/discord-token")).trim(), TOKEN);
 }
 
 #[test]
@@ -816,6 +822,206 @@ fn config_warnings(hub: &TestHub) -> Value {
     let report: Value = serde_json::from_slice(&check.stdout).unwrap();
     assert_eq!(report["valid"], true);
     report["warnings"].clone()
+}
+
+#[cfg(feature = "voice")]
+#[test]
+fn terminal_voice_keeps_a_ready_key_idle_and_respects_explicit_flags() {
+    let (hub, fake) = sandbox(false);
+    fake.join(GUILD, "home");
+    let token = hub.private_file("discord-token", TOKEN);
+    let base = script(&token);
+    let mut args = vec!["setup"];
+    args.extend(base.iter().map(String::as_str));
+    voice_key(&hub);
+
+    let steps: Vec<Step<'_>> = vec![
+        ("Discord voice:", Box::new(|| Some("\n".into()))),
+        ("Apply these changes?", Box::new(|| Some("n\n".into()))),
+    ];
+    let (code, shown) = hub.pty(&args, steps, RUN);
+    assert_eq!(code, Some(0), "{shown}");
+    assert!(shown.contains("off: `--voice on`"), "{shown}");
+    assert!(!shown.contains("calls cost money"));
+    assert_eq!(creates(&fake), Vec::<String>::new());
+
+    let mut explicit = args.clone();
+    explicit.extend(["--voice", "off"]);
+    let steps: Vec<Step<'_>> = vec![("Apply these changes?", Box::new(|| Some("n\n".into())))];
+    let (code, shown) = hub.pty(&explicit, steps, RUN);
+    assert_eq!(code, Some(0), "{shown}");
+    assert!(!shown.contains("Discord voice:"));
+    assert!(shown.contains("other [voice] keys are kept"));
+
+    args.push("--yes");
+    let (code, shown) = hub.pty(&args, Vec::new(), RUN);
+    assert_eq!(code, Some(0), "{shown}");
+    assert!(!shown.contains("Discord voice:"));
+    assert!(shown.contains("calls cost money on your OpenAI key"));
+    assert!(read(&hub.config_path()).contains("[voice]"));
+}
+
+#[cfg(feature = "voice")]
+#[test]
+fn terminal_voice_api_key_and_channel_wait_for_confirmation() {
+    const KEY: &str = "private-test-voice-key";
+    let (hub, fake) = sandbox(false);
+    fake.join(GUILD, "home");
+    let token = hub.private_file("discord-token", TOKEN);
+    let base = script(&token);
+    let mut args = vec!["setup"];
+    args.extend(base.iter().map(String::as_str));
+    let key = config_dir(&hub).join("secrets/voice-key-gemini");
+    for answer in ["n\n", "y\n"] {
+        let steps: Vec<Step<'_>> = vec![
+            ("Discord voice:", Box::new(|| Some("Gemini\n".into()))),
+            ("Voice channel", Box::new(|| Some("Lounge\n".into()))),
+            ("Daily call limit", Box::new(|| Some("17\n".into()))),
+            ("Daily spending limit", Box::new(|| Some("0.5\n".into()))),
+            ("voice API key", Box::new(|| Some(format!("{KEY}\n")))),
+            (
+                "Apply these changes?",
+                Box::new(|| {
+                    assert!(!key.exists());
+                    assert_eq!(creates(&fake), Vec::<String>::new());
+                    Some(answer.into())
+                }),
+            ),
+        ];
+        let (code, shown) = hub.pty(&args, steps, RUN);
+        assert_eq!(code, Some(0), "{shown}");
+        assert!(!shown.contains(KEY));
+        assert!(!shown.contains("Codex auto-join:"));
+        assert!(shown.contains("17 minutes and 0.5 USD a day"), "{shown}");
+        let text = read(&hub.config_path());
+        assert!(!text.contains(KEY));
+        if answer == "n\n" {
+            assert!(!key.exists());
+            assert_eq!(creates(&fake), Vec::<String>::new());
+            assert!(!text.contains("[voice]"));
+        } else {
+            assert_eq!(read(&key), KEY);
+            assert_eq!(mode(&key), 0o600);
+            assert!(creates(&fake).contains(&"Lounge".to_string()));
+            let config: toml::Table = toml::from_str(&text).unwrap();
+            let voice = &config["voice"];
+            assert_eq!(voice["provider"].as_str(), Some("gemini"));
+            assert_eq!(voice["daily_minutes"].as_integer(), Some(17));
+            assert_eq!(voice["spending_cap_usd"].as_float(), Some(0.5));
+            assert_eq!(voice["key_file"].as_str(), key.to_str());
+            assert!(voice.get("codex_auto_join").is_none());
+        }
+    }
+}
+
+#[cfg(feature = "voice")]
+#[test]
+fn terminal_voice_codex_defaults_to_manual_without_a_key_or_usd_cap() {
+    let (hub, fake) = sandbox(false);
+    fake.join(GUILD, "home");
+    fake.named("500000000000000012", "Lounge", 2, GUILD);
+    let steps: Vec<Step<'_>> = vec![
+        (
+            "Bot token (not shown):",
+            Box::new(|| Some(format!("{TOKEN}\n"))),
+        ),
+        ("Discord voice:", Box::new(|| Some("3\n".into()))),
+        ("Voice channel", Box::new(|| Some("Lounge\n".into()))),
+        ("Daily call limit", Box::new(|| Some("18\n".into()))),
+        ("Codex auto-join:", Box::new(|| Some("\n".into()))),
+        ("Apply these changes?", Box::new(|| Some("y\n".into()))),
+    ];
+    let (code, shown) = hub.pty(
+        &["setup", "--service", "off", "--backup", "off"],
+        steps,
+        RUN,
+    );
+    assert_eq!(code, Some(0), "{shown}");
+    for choice in ["OpenAI API", "Gemini API", "Codex subscription", "0 off"] {
+        assert!(shown.contains(choice), "{shown}");
+    }
+    assert!(!shown.contains("voice API key"));
+    assert!(!shown.contains("Daily spending limit"));
+    assert!(shown.contains("auto-join off"));
+    assert!(shown.contains("/voice start"));
+    assert!(shown.contains("18 minutes a day"));
+    let config: toml::Table = toml::from_str(&read(&hub.config_path())).unwrap();
+    let voice = &config["voice"];
+    assert_eq!(voice["provider"].as_str(), Some("codex"));
+    assert_eq!(voice["voice_channel"].as_str(), Some("500000000000000012"));
+    assert!(voice.get("key_file").is_none());
+    assert!(voice.get("spending_cap_usd").is_none());
+    assert!(voice.get("codex_auto_join").is_none());
+    assert_eq!(config_warnings(&hub), json!([]));
+}
+
+#[cfg(feature = "voice")]
+#[test]
+fn voice_auto_join_requires_codex_and_tracks_the_saved_provider() {
+    let (hub, fake) = sandbox(false);
+    let token = hub.private_file("discord-token", TOKEN);
+    fake.join(GUILD, "home");
+    let base = script(&token);
+    for (args, reason) in [
+        (
+            &["--voice-auto-join", "on"][..],
+            "requires --voice-provider codex",
+        ),
+        (
+            &["--voice-provider", "gemini", "--voice-auto-join", "off"][..],
+            "requires --voice-provider codex",
+        ),
+        (
+            &["--voice-provider", "codex", "--voice-auto-join", "yes"][..],
+            "--voice-auto-join: expected on or off",
+        ),
+        (
+            &["--voice-provider", "codex", "--voice-cap-usd", "1"][..],
+            "API voice providers only",
+        ),
+    ] {
+        let (ok, _, stderr) = run_with(&hub, &base, args);
+        assert!(!ok && stderr.contains(reason), "{stderr}");
+    }
+    let flags = [
+        "--voice",
+        "on",
+        "--voice-provider",
+        "codex",
+        "--voice-auto-join",
+        "on",
+    ];
+    let (ok, preview, stderr) = run_with(&hub, &base, &flags);
+    assert!(ok, "{stderr}");
+    let access = item(&preview, "voice access")["value"].as_str().unwrap();
+    assert!(access.contains("auto-join on") && access.contains("subscription quota"));
+    assert_eq!(creates(&fake), Vec::<String>::new());
+    assert!(!read(&hub.config_path()).contains("[voice]"));
+
+    let applied = apply_flags(&token);
+    let (ok, _, stderr) = run_with(&hub, &applied, &flags);
+    assert!(ok, "{stderr}");
+    assert!(read(&hub.config_path()).contains("codex_auto_join = true"));
+    let (ok, again, stderr) = run_with(&hub, &base, &[]);
+    assert!(ok, "{stderr}");
+    assert_eq!(again["action"], "keep");
+    assert!(
+        item(&again, "voice access")["value"]
+            .as_str()
+            .unwrap()
+            .contains("auto-join on")
+    );
+    let (ok, done, stderr) = run_with(&hub, &applied, &["--voice-auto-join", "off"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(item(&done, "voice access")["change"], true);
+    assert!(read(&hub.config_path()).contains("codex_auto_join = false"));
+    let key = voice_key(&hub);
+    let (ok, _, stderr) = run_with(&hub, &applied, &["--voice-provider", "openai"]);
+    assert!(ok, "{stderr}");
+    let text = read(&hub.config_path());
+    assert!(!text.contains("codex_auto_join"));
+    assert!(text.contains(key.to_str().unwrap()));
+    assert_eq!(config_warnings(&hub), json!([]));
 }
 
 #[cfg(feature = "voice")]

@@ -46,6 +46,7 @@ remote_approvals = false
 # [voice]
 # enabled = true
 # provider = "codex"                     # WebRTC only; no API key, model or USD pricing settings
+# codex_auto_join = false                # true: use subscription quota for conversation when alone
 # voice_channel = "100000000000000020"
 # text_channel = "100000000000000003"
 # voice = "cove"

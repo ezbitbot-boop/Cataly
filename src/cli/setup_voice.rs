@@ -1,5 +1,5 @@
-//! A first Discord setup offers voice when its key is ready. `--voice on` also enables it on an
-//! existing installation; `--voice off` saves that choice without changing other voice settings.
+//! A first interactive Discord setup asks which voice provider to use. Scripts retain the
+//! key-based default. `--voice off` saves that choice without changing other voice settings.
 //!
 //! The defaults: the voice channel named by `--voice-channel`, else the server's only voice
 //! channel, else the one named "General" or "일반", else a `Cataly` voice channel found or created;
@@ -29,10 +29,11 @@ use crate::relay::discord::Snowflake;
 use crate::sys::paths::Paths;
 
 /// The flags that change one voice setting while voice is on.
-const TUNING: [&str; 5] = [
+const TUNING: [&str; 6] = [
     "--voice-provider",
     "--voice-channel",
     "--voice-daily-minutes",
+    "--voice-auto-join",
     "--voice-cap-usd",
     "--voice-key-file",
 ];
@@ -65,9 +66,9 @@ pub(super) struct Pending {
     new_key: Option<(PathBuf, String)>,
 }
 
-/// The desktop wizard never opts into paid calls implicitly, even with a key on disk.
-#[cfg(all(windows, feature = "voice"))]
-pub(super) fn wizard(
+/// Both interactive surfaces require a choice, even with a key on disk.
+#[cfg(feature = "voice")]
+fn wizard(
     term: &super::setup::Terminal,
     paths: &Paths,
     planned: &config::Config,
@@ -79,20 +80,16 @@ pub(super) fn wizard(
     use super::out;
 
     let cancelled = || Failure::Refused("Voice setup cancelled.".into());
-    let keep = |items: &mut Vec<Item>| {
-        if enabled(&text) {
-            describe(&text, planned, None, items, false, false);
-        } else {
-            items.push(Item::new("voice", "Discord voice calls are off.", false));
-        }
-    };
     let provider = loop {
         let choice = term
-            .ask("Discord voice: 1 OpenAI, 2 Gemini, 3 Codex, 0 off. Blank: keep current setting.")
+            .ask(
+                "Discord voice: 1 OpenAI API, 2 Gemini API, 3 Codex subscription, 0 off. \
+                 Blank: keep current setting (off if new).",
+            )
             .ok_or_else(cancelled)?;
         match choice.to_ascii_lowercase().as_str() {
             "" => {
-                keep(items);
+                describe_current(&text, planned, items);
                 return Ok((text, None));
             }
             "0" | "off" => break None,
@@ -102,16 +99,10 @@ pub(super) fn wizard(
             _ => out::line("Choose 1, 2, 3, 0 or leave blank."),
         }
     };
-    let mut words = vec!["setup".into(), "--voice".into()];
-    let parse_voice = |args: &[String]| match parse(args).map_err(Failure::Usage)? {
-        Invocation::Run(p) => Ok(p),
-        Invocation::Help(_) => Err(Failure::Usage("Invalid voice request.".into())),
-    };
     let Some(provider) = provider else {
-        words.push("off".into());
-        return decide(&parse_voice(&words)?, paths, planned, text, discord, items);
+        return turn_off(text, items);
     };
-    words.extend(["on".into(), "--voice-provider".into(), provider.into()]);
+    let mut words = vec!["setup".into(), "--voice-provider".into(), provider.into()];
     for (flag, prompt) in [
         (
             "--voice-channel",
@@ -121,49 +112,57 @@ pub(super) fn wizard(
             "--voice-daily-minutes",
             "Daily call limit in minutes (1-1440). Blank: keep current or default.",
         ),
-        (
-            "--voice-cap-usd",
-            "Daily spending limit in USD. Blank: keep current or default.",
-        ),
+        if provider == "codex" {
+            (
+                "--voice-auto-join",
+                "Codex auto-join: on or off. Start a conversation when you join alone? \
+                 Calls use your subscription quota. Blank: keep current setting (manual if new).",
+            )
+        } else {
+            (
+                "--voice-cap-usd",
+                "Daily spending limit in USD. Blank: keep current or default.",
+            )
+        },
     ] {
-        if provider == "codex" && flag == "--voice-cap-usd" {
-            continue;
-        }
         let answer = term.ask(prompt).ok_or_else(cancelled)?;
         if !answer.is_empty() {
             words.extend([flag.into(), answer]);
         }
     }
-    if provider == "codex" {
-        return decide(&parse_voice(&words)?, paths, planned, text, discord, items);
-    }
-    let (path, exists) = wizard_key(&text, &default_key(paths), provider)?;
-    let mode = if exists {
-        crate::relay::intake::read_secret(&path).map_err(Failure::Refused)?;
-        words.extend(["--voice-key-file".into(), path.display().to_string()]);
+    let mode = if provider == "codex" {
         Mode::Enable
     } else {
-        let key = term
-            .hidden(&format!(
-                "Paste your {provider} voice API key. Blank: skip voice changes."
-            ))
-            .ok_or_else(cancelled)?;
-        if key.is_empty() {
-            keep(items);
-            return Ok((text, None));
+        let (path, exists) = wizard_key(&text, &default_key(paths), provider)?;
+        if exists {
+            crate::relay::intake::read_secret(&path).map_err(Failure::Refused)?;
+            words.extend(["--voice-key-file".into(), path.display().to_string()]);
+            Mode::Enable
+        } else {
+            let key = term
+                .hidden(&format!(
+                    "Paste your {provider} voice API key. Blank: skip voice changes."
+                ))
+                .ok_or_else(cancelled)?;
+            if key.is_empty() {
+                describe_current(&text, planned, items);
+                return Ok((text, None));
+            }
+            if key.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(Failure::Refused("Enter a single voice API key.".into()));
+            }
+            Mode::NewKey(path, key)
         }
-        if key.chars().any(|c| c.is_whitespace() || c.is_control()) {
-            return Err(Failure::Refused("Enter a single voice API key.".into()));
-        }
-        Mode::NewKey(path, key)
     };
-    let p = parse_voice(&words)?;
+    let Invocation::Run(p) = parse(&words).map_err(Failure::Usage)? else {
+        return Err(Failure::Usage("Invalid voice request.".into()));
+    };
     turn_on(&p, paths, planned, text, discord, items, mode)
 }
 
 /// A custom endpoint must name its own existing key. Never offer it a retained
 /// provider key. Switching providers removes the old endpoint in `switched`.
-#[cfg(all(feature = "voice", any(windows, test)))]
+#[cfg(feature = "voice")]
 fn wizard_key(text: &str, default: &Path, provider: &str) -> Result<(PathBuf, bool), Failure> {
     let dedicated = default.with_file_name(format!("voice-key-{provider}"));
     let exists = |p: &Path| p.try_exists().map_err(|e| Failure::Refused(e.to_string()));
@@ -199,24 +198,30 @@ fn wizard_key(text: &str, default: &Path, provider: &str) -> Result<(PathBuf, bo
     Ok((dedicated, found))
 }
 
-#[cfg_attr(not(all(windows, feature = "voice")), derive(Clone, Copy))]
+#[cfg_attr(not(feature = "voice"), derive(Clone, Copy))]
 enum Mode {
     Tune,
     Enable,
-    #[cfg(all(windows, feature = "voice"))]
+    #[cfg(feature = "voice")]
     NewKey(PathBuf, String),
 }
 
-/// The voice settings the flags ask for, written into `text`, with the summary's lines.
+/// Plan the requested voice settings in memory and show them before confirmation.
 pub(super) fn decide(
     p: &Parsed,
     paths: &Paths,
     planned: &config::Config,
-    mut text: String,
+    text: String,
     discord: Option<&Discord>,
     items: &mut Vec<Item>,
+    term: Option<&super::setup::Terminal>,
 ) -> Result<(String, Option<Pending>), Failure> {
     let flag = switch(p, "--voice")?;
+    if p.value("--voice-auto-join").is_some() && provider(p, &text)? != "codex" {
+        return Err(Failure::Usage(
+            "--voice-auto-join requires --voice-provider codex or a saved Codex provider".into(),
+        ));
+    }
     let tuned: Vec<&str> = TUNING
         .iter()
         .copied()
@@ -229,6 +234,18 @@ pub(super) fn decide(
         && planned.discord.guild.is_none()
         && planned.discord.channels.is_empty()
         && !in_file(&text, SECTION, "enabled");
+    if let Some(term) = term
+        && (super::out::wizard_active()
+            || (first_discord && !p.flag("--yes") && flag.is_none() && tuned.is_empty()))
+    {
+        #[cfg(feature = "voice")]
+        return wizard(term, paths, planned, text, discord, items);
+        #[cfg(not(feature = "voice"))]
+        {
+            let _ = term;
+            return Ok((text, None));
+        }
+    }
     if flag.is_none() && first_discord {
         if provider(p, &text)? != "codex"
             && p.value("--voice-key-file").is_none()
@@ -292,33 +309,27 @@ pub(super) fn decide(
         )));
     }
     match flag {
-        Some(false) => {
-            let change = on || !in_file(&text, SECTION, "enabled");
-            if change {
-                text = set_voice_setting(&text, "enabled", "false").map_err(Failure::Refused)?;
-            }
-            items.push(Item::new(
-                "voice",
-                "off (the other [voice] keys are kept)",
-                change,
-            ));
-            Ok((text, None))
-        }
+        Some(false) => turn_off(text, items),
         Some(true) => turn_on(p, paths, planned, text, discord, items, Mode::Enable),
         None if !tuned.is_empty() => turn_on(p, paths, planned, text, discord, items, Mode::Tune),
         None => {
-            if on {
-                describe(&text, planned, None, items, false, false);
-            } else {
-                items.push(Item::new(
-                    "voice",
-                    "off: `--voice on` adds Discord voice calls using an API key or Codex login",
-                    false,
-                ));
-            }
+            describe_current(&text, planned, items);
             Ok((text, None))
         }
     }
+}
+
+fn turn_off(mut text: String, items: &mut Vec<Item>) -> Result<(String, Option<Pending>), Failure> {
+    let change = enabled(&text) || !in_file(&text, SECTION, "enabled");
+    if change {
+        text = set_voice_setting(&text, "enabled", "false").map_err(Failure::Refused)?;
+    }
+    items.push(Item::new(
+        "voice",
+        "off (the other [voice] keys are kept)",
+        change,
+    ));
+    Ok((text, None))
 }
 
 /// `--voice on` (`fill`), or a voice flag while voice is on.
@@ -335,6 +346,7 @@ fn turn_on(
     let selected = provider(p, &text)?;
     let gemini = selected == "gemini";
     let codex = selected == "codex";
+    let auto_join = switch(p, "--voice-auto-join")?;
     if codex && (p.value("--voice-key-file").is_some() || p.value("--voice-cap-usd").is_some()) {
         return Err(Failure::Usage(
             "--voice-key-file and --voice-cap-usd are for API voice providers only".into(),
@@ -358,7 +370,7 @@ fn turn_on(
     };
     let before = text.clone();
     let (key, new_key) = match mode {
-        #[cfg(all(windows, feature = "voice"))]
+        #[cfg(feature = "voice")]
         Mode::NewKey(path, value) => (Some(path.clone()), Some((path, value))),
         _ if codex => (None, None),
         Mode::Enable | Mode::Tune => (key_file(p, paths, &text, fill || old_codex, gemini)?, None),
@@ -393,6 +405,10 @@ fn turn_on(
     };
     text = apply_provider_defaults(text, selected, switching, old_codex, fill, starting)
         .map_err(Failure::Refused)?;
+    if let Some(auto_join) = auto_join {
+        text = set_voice_setting(&text, "codex_auto_join", &auto_join.to_string())
+            .map_err(Failure::Refused)?;
+    }
     // The caps the flags name replace whatever the file says.
     let (minutes, usd) = caps(p)?;
     if let Some(minutes) = minutes {
@@ -409,11 +425,7 @@ fn turn_on(
     }
     let text_channel = !in_file(&text, SECTION, "text_channel");
     let fills = text != before || create.is_some() || text_channel || new_key.is_some();
-    let cost = |t: &str| {
-        let v = table(t);
-        ["provider", "daily_minutes", "spending_cap_usd", "key_file"].map(|k| v.get(k).cloned())
-    };
-    let cost_change = cost(&before) != cost(&text);
+    let cost_change = access_settings(&before) != access_settings(&text);
     describe(&text, planned, create.as_deref(), items, fills, cost_change);
     Ok((
         text,
@@ -439,6 +451,7 @@ fn apply_provider_defaults(
         } else {
             if old_codex {
                 text = remove_voice_setting(&text, "transport")?;
+                text = remove_voice_setting(&text, "codex_auto_join")?;
             }
             switched(text, selected == "gemini", &starting)
         }?;
@@ -454,6 +467,34 @@ fn apply_provider_defaults(
         }
     }
     Ok(text)
+}
+
+fn access_settings(text: &str) -> [Option<toml::Value>; 5] {
+    let v = table(text);
+    [
+        "provider",
+        "daily_minutes",
+        "codex_auto_join",
+        "spending_cap_usd",
+        "key_file",
+    ]
+    .map(|k| v.get(k).cloned())
+}
+
+fn describe_current(text: &str, planned: &config::Config, items: &mut Vec<Item>) {
+    if enabled(text) {
+        describe(text, planned, None, items, false, false);
+    } else {
+        items.push(Item::new(
+            "voice",
+            if super::out::wizard_active() {
+                "Discord voice calls are off."
+            } else {
+                "off: `--voice on` adds Discord voice calls using an API key or Codex login"
+            },
+            false,
+        ));
+    }
 }
 
 /// The two summary lines of voice that is on.
@@ -513,9 +554,17 @@ fn describe(
     ));
     let minutes = shown("daily_minutes");
     if codex {
+        let join = if v.get("codex_auto_join").and_then(toml::Value::as_bool) == Some(true) {
+            "auto-join on: conversation when you join alone"
+        } else {
+            "auto-join off: start manually with `/voice start`"
+        };
         items.push(Item::new(
             "voice access",
-            format!("requires `codex login` with a ChatGPT account on this host; no API key; capped at {minutes} minutes a day"),
+            format!(
+                "{join}; calls use your subscription quota; requires `codex login` with a ChatGPT \
+                 account on this host; no API key; capped at {minutes} minutes a day"
+            ),
             cost_change,
         ));
         return;

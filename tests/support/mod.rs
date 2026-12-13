@@ -17,7 +17,7 @@ use std::os::unix::fs::OpenOptionsExt;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -133,7 +133,7 @@ impl Drop for TempRoot {
 /// releases the root.
 pub struct TestHub {
     pub root: PathBuf,
-    pub child: Option<Child>,
+    pub child: Option<contract::StockChild>,
     /// Extra environment for the hub and CLI processes.
     pub env: Vec<(String, PathBuf)>,
 }
@@ -262,11 +262,11 @@ impl TestHub {
 
     /// Starts the hub after installing its bridge in the sandbox's OMP agent directory. On Unix
     /// a shell poller sends TERM if the test process dies without running `Drop`.
-    pub fn spawn_hub(&self) -> Child {
+    pub fn spawn_hub(&self) -> contract::StockChild {
         self.spawn_hub_as(BIN)
     }
 
-    fn spawn_hub_as(&self, binary: &str) -> Child {
+    fn spawn_hub_as(&self, binary: &str) -> contract::StockChild {
         self.link_bridge();
         #[cfg(unix)]
         let mut command = {
@@ -285,9 +285,10 @@ impl TestHub {
         command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap()
+            .stderr(Stdio::piped());
+        // On Windows, descendants can still hold sandbox files after the hub exits.
+        // Wait for the whole job before releasing its private profile and TEMP.
+        contract::spawn_stock(command).unwrap()
     }
 
     /// Starts the hub and waits until `status` answers; returns the time that took.
@@ -419,7 +420,7 @@ impl TestHub {
         #[cfg(unix)]
         self.signal("-KILL");
         #[cfg(windows)]
-        self.child.as_mut().unwrap().kill().unwrap();
+        self.child.as_mut().unwrap().inner_mut().kill().unwrap();
         self.wait_exit(Duration::from_secs(5));
     }
 

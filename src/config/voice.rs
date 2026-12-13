@@ -57,14 +57,17 @@ impl VoiceConfig {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct VoiceOn {
     pub(crate) settings: cataly_voice::Settings,
+    /// Opt into conversation only, never spoken work delegation.
+    pub(crate) codex_auto_join: bool,
     /// Default `<config dir>/secrets/voice-key`.
     pub(crate) key_file: Option<PathBuf>,
 }
 
 /// Every `[voice]` key. Misspellings are load errors whether or not voice is on.
-const KEYS: [&str; 25] = [
+const KEYS: [&str; 26] = [
     "enabled",
     "provider",
+    "codex_auto_join",
     "voice_channel",
     "text_channel",
     "speech_model",
@@ -270,6 +273,12 @@ fn enabled(
                 errors.push(v.error(key, &format!("only for provider = \"{who}\"")));
             }
         }
+    };
+    let codex_auto_join = if codex {
+        v.bool(errors, "codex_auto_join").unwrap_or(false)
+    } else {
+        only(errors, v, &["codex_auto_join"], "codex");
+        false
     };
     let (speech_model, summary_model, voice, summary_prices, search_price) = if codex {
         for &key in API_ONLY {
@@ -484,6 +493,7 @@ fn enabled(
             (Some(speech_model), Some(summary_model), Some(voice)),
             (Some(provider), Some(summary_prices), Some(search_price)),
         ) => Some(Box::new(VoiceOn {
+            codex_auto_join,
             settings: Settings {
                 guild,
                 owner,
@@ -611,7 +621,13 @@ total_minutes = 40
         assert_eq!(on.settings.daily_cap.as_secs(), 720);
         assert_eq!(on.settings.total_cap.as_secs(), 2_400);
         assert!(on.key_file.is_none());
+        assert!(!on.codex_auto_join);
+        let VoiceConfig::On(auto) = voice_of(&format!("{base}codex_auto_join = true\n")) else {
+            panic!("explicit subscription auto-join must be valid");
+        };
+        assert!(auto.codex_auto_join);
         for (field, value) in [
+            ("codex_auto_join", "\"true\""),
             ("key_file", "\"/private/key\""),
             ("api_base", "\"https://example.test\""),
             ("spending_cap_usd", "10"),
@@ -689,6 +705,10 @@ summary_prices = { input = 0.1, cached_input = 0.01, cache_write = 0.125, output
             };
             assert!(errors.iter().any(|e| e.path == path), "{path}");
         };
+        refused_at(
+            &format!("{base}codex_auto_join = true\n"),
+            "voice.codex_auto_join",
+        );
         refused_at(
             &format!("{base}delegation = \"server\"\n"),
             "voice.delegation",

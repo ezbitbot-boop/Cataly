@@ -1,9 +1,9 @@
 //! `cataly setup` (COORD-51, COORD-52, IR-09): the whole first run in one command, and every later
 //! change of what it manages. It makes Cataly's folders owner-only (0700, files 0600, whatever the
 //! umask), runs the Discord steps only the owner can take (the bot token, asked without echo; the
-//! invite link, then a wait for the bot to join), and fills in the rest with defaults, asking
-//! nothing: the application's owner as the owner, `#cataly`, `#cataly-ops` and the forum
-//! `#cataly-work` found or created, OMP's default model for Cataly, remote approvals on, the home
+//! invite link, then a wait for the bot to join), offers a voice provider on first interactive
+//! setup, and fills in defaults: the application's owner as the owner, `#cataly`, `#cataly-ops`
+//! and the forum `#cataly-work` found or created, OMP's default model, remote approvals on, the home
 //! backup to `<gh login>/cataly-home`, the health and pressure jobs, and the user service. It shows
 //! one short summary and asks one yes/no before it changes anything; `--yes` answers it in scripts.
 //! A default is applied only where the config says nothing yet, so a second run shows what is set
@@ -611,7 +611,7 @@ pub(super) fn run_setup(
     } else {
         None
     };
-    let mut decided = decide(p, paths, &planned, text, discord, term.filter(|_| wizard))?;
+    let mut decided = decide(p, paths, &planned, text, discord, term)?;
     if let Some(what) = edited {
         decided.items.insert(0, Item::new("config", what, true));
     }
@@ -718,7 +718,7 @@ fn decide(
     planned: &Config,
     mut text: String,
     discord: Option<Discord>,
-    wizard: Option<&Terminal>,
+    term: Option<&Terminal>,
 ) -> Result<Decided, Failure> {
     let mut items = Vec::new();
     let mut profile = Vec::new();
@@ -770,20 +770,10 @@ fn decide(
             true,
         ));
     }
+    let wizard = term.filter(|_| out::wizard_active());
     let text = lead(planned, text, &mut items, wizard)?;
-    let (text, voice) = if let Some(term) = wizard {
-        #[cfg(all(windows, feature = "voice"))]
-        {
-            super::setup_voice::wizard(term, paths, planned, text, discord.as_ref(), &mut items)?
-        }
-        #[cfg(not(all(windows, feature = "voice")))]
-        {
-            let _ = term;
-            (text, None)
-        }
-    } else {
-        super::setup_voice::decide(p, paths, planned, text, discord.as_ref(), &mut items)?
-    };
+    let (text, voice) =
+        super::setup_voice::decide(p, paths, planned, text, discord.as_ref(), &mut items, term)?;
     items.push(eval_item(planned));
     let (text, home) = if wizard.is_some() {
         // Opening the desktop wizard never creates a GitHub backup or changes one already set.

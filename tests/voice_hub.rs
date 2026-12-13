@@ -333,6 +333,55 @@ fn follows_owner(t: &str) {
 }
 both!(joins_and_leaves_with_owner, follows_owner);
 
+/// A loopback listener holds the Discord handshake open: the hub must issue real join/leave
+/// frames, but cannot send audio or start a subscription connection.
+#[test]
+fn codex_auto_join_follows_the_owner_only_after_opt_in() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let discord = FakeDiscord::start();
+    discord.channel(CH, 0, None);
+    discord.set_voice(
+        &listener.local_addr().unwrap().to_string(),
+        json!({"id": GUILD, "channels": [{"id": VOICE_CH, "type": 2}, {"id": CH, "type": 0}],
+            "voice_states": [{"user_id": OWNER, "channel_id": VOICE_CH, "session_id": "o1"}]}),
+    );
+    let mut hub = sandbox();
+    let voice = format!(
+        "[voice]\nenabled = true\nprovider = \"codex\"\nvoice_channel = \"{VOICE_CH}\"\ntext_channel = \"{CH}\"\n"
+    );
+    hub.write_config(&config(&hub, &discord, &voice));
+    hub.start();
+    hub.until(WAIT, || {
+        let s = hub.json(&["status", "voice", "--json"]);
+        (s["gateway"] == true && s["state"] == "waiting" && s["codex_auto_join"] == false)
+            .then_some(())
+    });
+    assert!(discord.voice_ops().is_empty());
+    let auto = format!("{voice}codex_auto_join = true\n");
+    hub.write_config(&config(&hub, &discord, &auto));
+    assert!(hub.cli(&["config", "reload"]).status.success());
+    let op = |index: usize| hub.until(WAIT, || discord.voice_ops().get(index).cloned());
+    assert_eq!(op(0)["channel_id"], VOICE_CH);
+    let shown = hub.cli(&["status", "voice"]);
+    assert!(String::from_utf8_lossy(&shown.stdout).contains("codex_auto_join true"));
+    let presence = |user: &str, channel: Option<&str>, session: &str| {
+        discord.gw(Gw::Dispatch(
+            "VOICE_STATE_UPDATE",
+            json!({"guild_id": GUILD, "user_id": user, "channel_id": channel, "session_id": session}),
+        ));
+    };
+    presence(OWNER, None, "o1");
+    assert!(op(1)["channel_id"].is_null());
+    presence(OWNER, Some(VOICE_CH), "o2");
+    assert_eq!(op(2)["channel_id"], VOICE_CH);
+    presence(OTHER, Some(VOICE_CH), "guest");
+    assert!(op(3)["channel_id"].is_null());
+    hub.until(WAIT, || {
+        (hub.json(&["status", "voice", "--json"])["state"] == "waiting").then_some(())
+    });
+    hub.stop_voice();
+}
+
 #[test]
 fn hub_restart_joins_when_owner_is_already_present() {
     let mut call = Call::start("websocket", Script::default(), 0, "");
