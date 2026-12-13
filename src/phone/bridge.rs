@@ -724,8 +724,8 @@ pub(crate) async fn run(
                     Some(Ok(_)) => continue,
                 };
                 let ev: Value = serde_json::from_str(text.as_str()).unwrap_or_default();
-                if let Err(e) = on_model_event(&mut talk, &mut phone, model.as_mut(), &ev).await {
-                    break (EndedBy::ModelClosed, Some(e));
+                if let Err((by, e)) = on_model_event(&mut talk, &mut phone, model.as_mut(), &ev).await {
+                    break (by, Some(e));
                 }
             }
         }
@@ -747,13 +747,14 @@ async fn on_model_event(
     phone: &mut Stream,
     model: Option<&mut Model>,
     ev: &Value,
-) -> Result<(), String> {
+) -> Result<(), (EndedBy, String)> {
+    let model_closed = |e| (EndedBy::ModelClosed, e);
     let start_ms = ev.get("start_ms").and_then(Value::as_u64);
     match pstr(ev, "/type") {
         "session.started" => {
             talk.started = Some(Instant::now());
             if let Some(m) = model {
-                ask_opening(talk.s, m).await?;
+                ask_opening(talk.s, m).await.map_err(model_closed)?;
             }
         }
         "session.output_audio.delta" => {
@@ -763,7 +764,11 @@ async fn on_model_event(
             }
             if talk.bye.is_none() {
                 let media = talk.frame("media", &json!({"payload": payload}));
-                send(phone, &media).await?;
+                // A hang-up can surface on a media write before we read the stop. As with a
+                // failed read, the carrier must confirm the call ended before we skip hang-up.
+                send(phone, &media)
+                    .await
+                    .map_err(|e| (EndedBy::StreamStop, e))?;
             }
         }
         "session.input_transcript.delta" => {
@@ -795,7 +800,8 @@ async fn on_model_event(
                         &json!({"type": "session.commentary.append", "delegation_id": id,
                         "content": intake_words(talk.s.language)}),
                     )
-                    .await?;
+                    .await
+                    .map_err(model_closed)?;
                 }
                 return Ok(());
             }
@@ -812,10 +818,10 @@ async fn on_model_event(
                     "content": "No answer is settled yet. Keep asking briefly."}),
             };
             if let Some(m) = model {
-                send(m, &reply).await?;
+                send(m, &reply).await.map_err(model_closed)?;
             }
         }
-        "session.closed" => return Err("the GPT-Live session closed".into()),
+        "session.closed" => return Err(model_closed("the GPT-Live session closed".into())),
         "error" => {
             let what = ev
                 .pointer("/error/message")

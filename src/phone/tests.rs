@@ -29,6 +29,7 @@ const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 const CALL: &str = "CA0123456789abcdef0123456789abcdef";
 const KAT_ACCOUNT: &str = "AC1a2b3c4d";
 const KAT_KEY: &str = "kat-fake-0000";
+const HANG_UP: &[u8] = b"hang-up";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Carrier {
@@ -524,7 +525,7 @@ async fn live(
             .unwrap()
             .to_string(),
     );
-    tokio::spawn(record_model_events(rx, Arc::clone(&seen)));
+    tokio::spawn(record_model_events(rx, Arc::clone(&seen), hang));
     let send = |v: Value| Message::text(v.to_string());
     tx.send(send(
         json!({"type": "session.started", "session": {"id": "s1"}}),
@@ -557,7 +558,9 @@ async fn live(
                 return;
             }
             Step::HangUp => {
-                let _ = hang.send(true);
+                // The phone is a separate socket. Only stop it once the bridge has handled
+                // all preceding model messages, including the owner's transcript.
+                tx.send(Message::Ping(HANG_UP.into())).await.unwrap();
             }
             Step::Delegate(id) => {
                 tx.send(send(
@@ -601,8 +604,17 @@ async fn live(
 async fn record_model_events(
     mut rx: futures_util::stream::SplitStream<WebSocketStream<TcpStream>>,
     seen: Shared,
+    hang: Arc<watch::Sender<bool>>,
 ) {
-    while let Some(Ok(Message::Text(t))) = rx.next().await {
+    while let Some(Ok(msg)) = rx.next().await {
+        let t = match msg {
+            Message::Text(t) => t,
+            Message::Pong(data) if data.as_ref() == HANG_UP => {
+                let _ = hang.send(true);
+                continue;
+            }
+            _ => break,
+        };
         let v: Value = serde_json::from_str(t.as_str()).unwrap();
         let kind = v["type"].as_str().unwrap_or_default().to_string();
         let mut seen = seen.lock().unwrap();
@@ -866,7 +878,6 @@ async fn the_owner_hanging_up_ends_it_without_a_second_hang_up() {
         vec![
             Step::Say("주인님, Cataly입니다."),
             Step::Hear("한식"),
-            Step::Wait(200),
             Step::HangUp,
         ],
         Duration::from_mins(2),

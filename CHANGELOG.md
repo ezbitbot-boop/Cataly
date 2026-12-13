@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Pull requests run the required Linux checks by default. Failed CI jobs no longer
+  retry automatically unless enabled. Intel Mac checks are optional for release,
+  and releases still ship the Intel Mac binary.
+- A phone media write failure is reported as a stopped stream, not a closed model.
+  On Unix, releasing an install or hub lock no longer waits for an unrelated child to exec.
+
 ## 0.2.19 (2026-12-13)
 
 ### Windows Setup

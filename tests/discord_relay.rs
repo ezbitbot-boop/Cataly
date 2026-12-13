@@ -679,6 +679,9 @@ fn caught_up(hub: &TestHub) -> u64 {
 #[test]
 fn a_live_request_the_gateway_shows_no_thread_for_is_answered_without_a_read() {
     let fake = FakeDiscord::start();
+    // An unanswered heartbeat requires a read. Let the jittered first heartbeat and its ACK
+    // precede the lookup on both the initial connection and the resumed one.
+    fake.ready_after_heartbeat(Duration::from_secs(8));
     let mut hub = relay_hub(&fake, &[], "");
     hub.start();
     ready(&hub);

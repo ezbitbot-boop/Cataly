@@ -14,12 +14,21 @@ use super::fs::FsError;
 #[cfg(unix)]
 use super::fs::check_private_file;
 
-/// Held for the hub's lifetime; the OS releases the lock when the process ends.
+/// Held for the operation's lifetime; the OS also releases it on process exit.
 #[derive(Debug)]
 pub(crate) struct HubLock {
-    _file: File,
+    file: File,
     #[cfg(windows)]
     _parents: Vec<File>,
+}
+
+#[cfg(unix)]
+impl Drop for HubLock {
+    fn drop(&mut self) {
+        // A child forked by another thread shares the open file description until exec.
+        // Closing our descriptor alone would leave the lock held during that interval.
+        let _ = self.file.unlock();
+    }
 }
 
 /// Result of trying to become the one hub.
@@ -39,7 +48,7 @@ pub(crate) fn acquire(path: &Path) -> Result<LockOutcome, FsError> {
         source,
     };
     #[cfg(unix)]
-    let mut file = {
+    let file = {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -54,19 +63,21 @@ pub(crate) fn acquire(path: &Path) -> Result<LockOutcome, FsError> {
         file
     };
     #[cfg(windows)]
-    let (mut file, parents) = super::fs::lock_file(path, true).map_err(io)?;
+    let (file, parents) = super::fs::lock_file(path, true).map_err(io)?;
     match file.try_lock() {
         Ok(()) => {
-            file.set_len(0).map_err(io)?;
-            file.seek(SeekFrom::Start(0)).map_err(io)?;
-            file.write_all(format!("{}\n", std::process::id()).as_bytes())
-                .map_err(io)?;
-            file.sync_all().map_err(io)?;
-            Ok(LockOutcome::Acquired(HubLock {
-                _file: file,
+            let mut lock = HubLock {
+                file,
                 #[cfg(windows)]
                 _parents: parents,
-            }))
+            };
+            lock.file.set_len(0).map_err(io)?;
+            lock.file.seek(SeekFrom::Start(0)).map_err(io)?;
+            lock.file
+                .write_all(format!("{}\n", std::process::id()).as_bytes())
+                .map_err(io)?;
+            lock.file.sync_all().map_err(io)?;
+            Ok(LockOutcome::Acquired(lock))
         }
         Err(TryLockError::WouldBlock) => {
             #[cfg(unix)]
@@ -131,19 +142,7 @@ mod tests {
             LockOutcome::Acquired(_) => panic!("lock taken twice"),
         }
         drop(first);
-        // Another test thread that forks a child at this moment holds a copy of the lock's
-        // descriptor until the child's exec closes it, so the lock may stay taken for a few
-        // milliseconds after the drop.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        loop {
-            match acquire(&path).unwrap() {
-                LockOutcome::Acquired(_) => break,
-                LockOutcome::Held { .. } if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                LockOutcome::Held { .. } => panic!("the lock stayed held after its drop"),
-            }
-        }
+        assert!(matches!(acquire(&path).unwrap(), LockOutcome::Acquired(_)));
     }
 
     #[cfg(windows)]

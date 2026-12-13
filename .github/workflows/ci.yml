@@ -7,15 +7,15 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, closed]
   schedule:
-    # Nightly: the same minimum/latest stock OMP contract gate as PRs and releases (IR-38).
+    # Nightly: minimum/latest stock OMP on every supported target for omp-follow (IR-38).
     - cron: "17 3 * * *"
   workflow_dispatch:
     inputs:
       os:
-        description: "Runners: linux (x64 and arm64), macos (arm64 and x64), windows (x64) or all"
+        description: "release excludes Intel Mac; all and macos include it"
         type: choice
-        options: [all, linux, macos, windows]
-        default: all
+        options: [release, all, linux, macos, windows]
+        default: release
 
 permissions:
   contents: read
@@ -56,11 +56,10 @@ env:
 # runners (one fat-LTO codegen unit and hub timing on a shared 8-CPU machine), and they kept the
 # build jobs waiting for a free cue runner.
 #
-# Pull requests run Linux by default, plus `macos` and/or `windows` if labeled. `ci:all` enables
-# every platform for changes such as releases. After applying a label, rerun all jobs to pick it
-# up. Pushes to main, the nightly and release calls still run all platforms.
+# PRs run only the required Linux checks by default. Platform labels opt into the
+# extended matrix; `ci:all` includes Intel Mac. Rerun all jobs to pick up new labels.
 jobs:
-  # The release targets this run covers: every target, or with a manual dispatch one family.
+  # Main and the default dispatch cover the four targets required by release-ci.sh.
   # `patience` stretches the tests' waits (CATALY_TEST_PATIENCE) on the slower macOS
   # runners; what a test checks is the same everywhere. `max_voice_bytes`, `max_bytes` and
   # `max_idle_kb` are the release binary sizes (with and without voice) and the idle hub's resident
@@ -94,6 +93,7 @@ jobs:
       && fromJSON('["self-hosted", "linux", "x64", "cue"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
+      essentials: ${{ steps.pick.outputs.essentials }}
       matrix: ${{ steps.pick.outputs.matrix }}
       build_matrix: ${{ steps.pick.outputs.build_matrix }}
       contract_matrix: ${{ steps.pick.outputs.contract_matrix }}
@@ -104,13 +104,14 @@ jobs:
       - id: pick
         shell: bash
         env:
-          OS: ${{ inputs.os || 'all' }}
+          OS: ${{ inputs.os || (github.event_name == 'push' && 'release') || 'all' }}
           GH_TOKEN: ${{ github.token }}
           CUE: ${{ runner.environment == 'self-hosted' }}
           EVENT: ${{ github.event_name }}
           PR: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
+          essentials=false
           macos=false
           windows=false
           # Read at run time, not from the event, so that a re-run sees the labels as they are then.
@@ -119,12 +120,14 @@ jobs:
             if grep -qx 'ci:all' <<< "$labels"; then
               echo "pull request #$PR labeled ci:all: every target runs"
             else
-              OS=pr
+              OS="pr"
               if grep -qx macos <<< "$labels"; then macos=true; fi
               if grep -qx windows <<< "$labels"; then windows=true; fi
+              if ! $macos && ! $windows; then essentials=true; fi
               echo "pull request #$PR targets: Linux, macOS=$macos, Windows=$windows"
             fi
           fi
+          echo "essentials=$essentials" >> "$GITHUB_OUTPUT"
           all='[
             {"target": "linux-x64", "family": "linux", "os": "ubuntu-latest", "patience": 1, "test_jobs": "", "format": "ELF 64-bit LSB.*x86-64", "max_voice_bytes": 21990000, "max_bytes": 13120000, "max_idle_kb": 17720, "max_idle_anon_kb": 4700},
             {"target": "linux-arm64", "family": "linux", "os": "ubuntu-24.04-arm", "patience": 1, "test_jobs": "", "format": "ELF 64-bit LSB.*ARM aarch64", "max_voice_bytes": 17940000, "max_bytes": 11260000, "max_idle_kb": 15900, "max_idle_anon_kb": 5200},
@@ -140,7 +143,7 @@ jobs:
           # One target at a time (before) took a test step 24-28 minutes; three at once with all
           # three runners busy took 7.5-8.5 minutes and passed twice in a row.
           matrix=$(echo "$all" | jq -c --arg os "$OS" --argjson macos "$macos" --argjson windows "$windows" '{include: [.[] |
-            select($os == "all" or .family == $os or ($os == "pr" and
+            select($os == "all" or ($os == "release" and .target != "darwin-x64") or .family == $os or ($os == "pr" and
               (.family == "linux" or (.family == "macos" and $macos) or (.family == "windows" and $windows)))) |
             . + {runs_on: .os}]}')
           echo "$matrix"
@@ -149,16 +152,19 @@ jobs:
             '{include: [.include[] | select($event != "pull_request" or .family == "windows")]}')
           echo "smoke_matrix=$smoke_matrix" >> "$GITHUB_OUTPUT"
           echo "has_smoke=$(jq -r '.include | length > 0' <<< "$smoke_matrix")" >> "$GITHUB_OUTPUT"
-          build_matrix=$(echo "$matrix" | jq -c --argjson cue "$CUE" --argjson linux "$linux_runner" '{include: [.include[] |
+          build_matrix=$(echo "$matrix" | jq -c --argjson cue "$CUE" --argjson linux "$linux_runner" --argjson essentials "$essentials" '{include: [.include[] |
             if .target == "linux-x64" and $cue then . + {runs_on: $linux, test_jobs: "3", patience: 2} else . end |
-            . + {voice: false}, . + {voice: true}]}')
+            . + {voice: false}, (select($essentials | not) + {voice: true})]}')
           echo "$build_matrix"
           echo "build_matrix=$build_matrix" >> "$GITHUB_OUTPUT"
-          latest=$(gh release view --repo can1357/oh-my-pi --json tagName --jq .tagName)
-          echo "OMP latest release: $latest"
+          latest=""
+          if ! $essentials; then
+            latest=$(gh release view --repo can1357/oh-my-pi --json tagName --jq .tagName)
+            echo "OMP latest release: $latest"
+          fi
           contract_matrix=$(echo "$matrix" | jq -c --arg latest "$latest" '{include: [.include[] |
             . + {omp: "v19.1.1", omp_name: "OMP"},
-            . + {omp: $latest, omp_name: "latest OMP"}]}')
+            (select($latest != "") + {omp: $latest, omp_name: "latest OMP"})]}')
           echo "contract_matrix=$contract_matrix" >> "$GITHUB_OUTPUT"
 
   # The checks of one feature set, without and with voice, each its own job so the two run at once.
@@ -192,10 +198,14 @@ jobs:
         if: ${{ !matrix.voice }}
         run: cargo fmt --check
       - name: Clippy
-        run: cargo clippy --locked $FEATURES --all-targets -- -D warnings
+        run: |
+          read -ra args <<< "$FEATURES"
+          cargo clippy --locked "${args[@]}" --all-targets -- -D warnings
       - name: Test
         if: runner.os != 'Windows'
-        run: sh scripts/ci-test.sh $FEATURES
+        run: |
+          read -ra args <<< "$FEATURES"
+          sh scripts/ci-test.sh "${args[@]}"
       - name: Test signed Windows onboarding and the Setup protocol
         if: ${{ runner.os == 'Windows' && !matrix.voice }}
         run: |
@@ -205,7 +215,9 @@ jobs:
         if: runner.os == 'Windows'
         env:
           CATALY_CONTRACT_WINDOWS_OMP_INSTALL: ${{ matrix.voice && '1' || '' }}
-        run: cargo test --locked --no-fail-fast $FEATURES
+        run: |
+          read -ra args <<< "$FEATURES"
+          cargo test --locked --no-fail-fast "${args[@]}"
       # The later steps run even when an earlier one failed, so one run shows every failure.
       - name: Bridge dependencies (Bun, OMP's types for the type check)
         if: ${{ !cancelled() && !matrix.voice }}
@@ -224,7 +236,7 @@ jobs:
   # memory: a job of its own, so it runs beside the tests rather than after them.
   release:
     name: release build (${{ matrix.target }})
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && needs.targets.outputs.essentials != 'true'
     needs: targets
     strategy:
       fail-fast: false
@@ -243,10 +255,12 @@ jobs:
       - name: Binary size (voice)
         if: runner.os != 'Windows'
         shell: bash
+        env:
+          MAX_BYTES: ${{ matrix.max_voice_bytes }}
         run: |
           n=$(wc -c < target/release/cataly | tr -d ' ')
-          echo "release binary bytes with voice: $n (limit ${{ matrix.max_voice_bytes }})"
-          [ "$n" -le ${{ matrix.max_voice_bytes }} ] || { echo "::error::the voice binary grew past its limit"; exit 1; }
+          echo "release binary bytes with voice: $n (limit $MAX_BYTES)"
+          [ "$n" -le "$MAX_BYTES" ] || { echo "::error::the voice binary grew past its limit"; exit 1; }
       - name: Report Windows voice binary size
         if: runner.os == 'Windows'
         shell: pwsh
@@ -256,12 +270,16 @@ jobs:
       - name: Binary size and idle memory
         if: runner.os != 'Windows'
         shell: bash
+        env:
+          MAX_BYTES: ${{ matrix.max_bytes }}
+          MAX_IDLE_KB: ${{ matrix.max_idle_kb }}
+          MAX_IDLE_ANON_KB: ${{ matrix.max_idle_anon_kb }}
         run: |
           set -euo pipefail
           B="$PWD/target/release/cataly"
           n=$(wc -c < "$B" | tr -d ' ')
-          echo "release binary bytes: $n (limit ${{ matrix.max_bytes }})"
-          [ "$n" -le ${{ matrix.max_bytes }} ] || { echo "::error::the binary grew past its limit"; exit 1; }
+          echo "release binary bytes: $n (limit $MAX_BYTES)"
+          [ "$n" -le "$MAX_BYTES" ] || { echo "::error::the binary grew past its limit"; exit 1; }
           R=$(mktemp -d /tmp/cy.XXXXXX)
           mkdir -p "$R/home" "$R/config/cataly" "$R/state" "$R/run"
           : > "$R/config/cataly/config.toml"
@@ -272,14 +290,14 @@ jobs:
           for _ in $(seq 500); do "$B" status > /dev/null 2>&1 && break; sleep 0.02; done
           sleep 10
           kb=$(ps -o rss= -p "$P" | tr -d ' ')
-          echo "hub idle resident memory kB: $kb (limit ${{ matrix.max_idle_kb }})"
+          echo "hub idle resident memory kB: $kb (limit $MAX_IDLE_KB)"
           # The hub's own data, without the pages of the program file (Linux tells them apart).
           anon=$(awk '/^RssAnon:/ {print $2}' "/proc/$P/status" 2> /dev/null || true)
-          echo "hub idle anonymous memory kB: ${anon:-not told by this OS} (limit ${{ matrix.max_idle_anon_kb }})"
+          echo "hub idle anonymous memory kB: ${anon:-not told by this OS} (limit $MAX_IDLE_ANON_KB)"
           kill -TERM "$P"
           wait "$P"
-          [ "$kb" -le ${{ matrix.max_idle_kb }} ] || { echo "::error::the idle hub's memory grew past its limit"; exit 1; }
-          [ -z "$anon" ] || [ "$anon" -le ${{ matrix.max_idle_anon_kb }} ] || { echo "::error::the idle hub's own data grew past its limit"; exit 1; }
+          [ "$kb" -le "$MAX_IDLE_KB" ] || { echo "::error::the idle hub's memory grew past its limit"; exit 1; }
+          [ -z "$anon" ] || [ "$anon" -le "$MAX_IDLE_ANON_KB" ] || { echo "::error::the idle hub's own data grew past its limit"; exit 1; }
       - name: Windows release runtime
         if: runner.os == 'Windows'
         shell: pwsh
@@ -315,7 +333,7 @@ jobs:
         if: success() || failure()
         run: sh scripts/dependency-count.sh
 
-  # Every contract binary against both minimum and latest stock OMP on every event.
+  # Minimum stock OMP on every change; also latest outside the essential PR checks.
   contract:
     name: contract against ${{ matrix.omp_name }} (${{ matrix.target }})
     needs: targets

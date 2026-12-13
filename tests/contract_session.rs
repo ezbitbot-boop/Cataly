@@ -97,7 +97,8 @@ impl Sandbox {
         .envs(env.iter().map(|(k, v)| (*k, v)))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        // Keep stock OMP's own diagnostics when it exits before sending an RPC error.
+        .stderr(Stdio::inherit());
         let mut child = spawn_stock(cmd).unwrap();
         #[cfg(unix)]
         let (stdin, stdout) = (child.stdin.take(), child.stdout.take());
@@ -201,6 +202,7 @@ impl Rpc {
     /// Ends input and waits for OMP's own exit. This test's budget mirrors the hub's 15 s close
     /// wait; it is stretched by `CATALY_TEST_PATIENCE` on the slower runners, where an OMP that
     /// shares the host with the other contract tests can take longer to exit.
+    #[track_caller]
     fn close(mut self) {
         drop(self.stdin.take());
         let wait = support::patience(Duration::from_secs(15));

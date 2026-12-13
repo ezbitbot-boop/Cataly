@@ -102,8 +102,8 @@ struct State {
     /// Channel -> its object.
     channels: HashMap<String, Value>,
     threads: Vec<Value>,
-    /// Gateway: hello interval, whether heartbeats are acknowledged, the resume URL offered.
-    interval_ms: u64,
+    /// Optionally defer READY and RESUMED until the first heartbeat ACK at this interval.
+    ready_after_heartbeat: Option<Duration>,
     no_ack: bool,
     resume_url: Option<String>,
     seq: u64,
@@ -162,7 +162,6 @@ impl FakeDiscord {
         let gateway_port = gw.local_addr().unwrap().port();
         let state = Arc::new(Mutex::new(State {
             next_id: 900_000_000_000_000_000,
-            interval_ms: 1_000,
             app_flags: 1 << 18,
             ..State::default()
         }));
@@ -540,6 +539,12 @@ impl FakeDiscord {
         self.state.lock().unwrap().no_ack = on;
     }
 
+    /// On each connection, ACK the first, randomly timed heartbeat before READY or RESUMED.
+    /// The client schedules the next heartbeat a full `interval` after the first.
+    pub fn ready_after_heartbeat(&self, interval: Duration) {
+        self.state.lock().unwrap().ready_after_heartbeat = Some(interval);
+    }
+
     /// Answers op 4 with voice-state and voice-server updates naming `endpoint`, and sends `guild`
     /// as `GUILD_CREATE` after `READY` when the guilds intent is requested.
     pub fn set_voice(&self, endpoint: &str, guild: Value) {
@@ -718,12 +723,13 @@ async fn gateway(stream: tokio::net::TcpStream, state: Arc<Mutex<State>>, port: 
         return;
     };
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let interval = {
+    let ready_after_heartbeat = {
         let mut s = state.lock().unwrap();
         s.gateway = Some(tx);
-        s.interval_ms
+        s.ready_after_heartbeat
     };
-    let hello = json!({"op": 10, "d": {"heartbeat_interval": interval}});
+    let interval = ready_after_heartbeat.unwrap_or(Duration::from_secs(1));
+    let hello = json!({"op": 10, "d": {"heartbeat_interval": interval.as_millis()}});
     if ws.send(Message::text(hello.to_string())).await.is_err() {
         return;
     }
@@ -732,17 +738,27 @@ async fn gateway(stream: tokio::net::TcpStream, state: Arc<Mutex<State>>, port: 
         s.seq += 1;
         s.seq
     };
+    let mut pending_handshake = None;
     loop {
         tokio::select! {
             incoming = ws.next() => {
                 let Some(Ok(Message::Text(text))) = incoming else { return };
-                let Ok(frame) = serde_json::from_str::<Value>(text.as_str()) else { continue };
-                match frame["op"].as_u64() {
-                    Some(1) => {
-                        if !state.lock().unwrap().no_ack {
-                            let _ = ws.send(Message::text(json!({"op": 11}).to_string())).await;
-                        }
+                let Ok(mut frame) = serde_json::from_str::<Value>(text.as_str()) else { continue };
+                if ready_after_heartbeat.is_some() && matches!(frame["op"].as_u64(), Some(2 | 6)) {
+                    pending_handshake = Some(frame);
+                    continue;
+                }
+                if frame["op"] == 1 {
+                    if state.lock().unwrap().no_ack {
+                        continue;
                     }
+                    if ws.send(Message::text(json!({"op": 11}).to_string())).await.is_err() {
+                        return;
+                    }
+                    let Some(handshake) = pending_handshake.take() else { continue };
+                    frame = handshake;
+                }
+                match frame["op"].as_u64() {
                     Some(2) => {
                         let guild = {
                             let mut s = state.lock().unwrap();

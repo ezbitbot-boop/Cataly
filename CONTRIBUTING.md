@@ -52,10 +52,17 @@ git config core.hooksPath .githooks
 `.github/workflows/ci.yml` runs on every pull request, every push to `main`, nightly and on a
 manual dispatch, on the five release targets: `linux-x64` (`ubuntu-latest`), `linux-arm64`
 (`ubuntu-24.04-arm`), `darwin-arm64` (`macos-latest`), `darwin-x64` (`macos-15-intel`) and
-`windows-x64` (`windows-latest`). A pull request runs Linux by default; add `windows` or `macos`
-to also test that platform, or `ci:all` to test all five targets. Labels are read by the
-`targets` job: after changing them, re-run all jobs. A dispatch takes `os` = `linux`, `macos`,
-`windows` or `all` (the default).
+`windows-x64` (`windows-latest`).
+
+- Pull requests default to `targets`, `cargo deny`, and the default build and minimum OMP
+  contract on both Linux architectures. `provenance` runs separately. Add `windows` or `macos`
+  for extended checks on Linux and that platform, or `ci:all` for all five targets.
+  After changing labels, re-run all jobs so `targets` reads the new labels.
+- Pushes to `main` and manual dispatches with `os=release` (the default) run all checks on
+  both Linux architectures, Apple Silicon and Windows. `os=all` also runs Intel Mac.
+  A dispatch can instead select one family: `linux`, `macos` (both architectures) or `windows`.
+- Nightly runs check the minimum and latest OMP contracts on all five targets.
+
 Every job sets up through `.github/actions/setup`: the toolchain from `rust-toolchain.toml`, the
 Cargo cache per OS, CPU, target and `Cargo.lock`, and Bun with its cache per `extension/bun.lock`.
 
@@ -73,17 +80,16 @@ Cargo cache per OS, CPU, target and `Cargo.lock`, and Bun with its cache per `ex
 - `contract against OMP (<target>)`: every `contract*` test against stock OMP 19.1.1, the
   minimum supported release.
 - `contract against latest OMP (<target>)`: the same tests against the latest stock release,
-  resolved once per run by the `targets` job. Both contract jobs run on PRs, pushes, nightly,
-  manual dispatches and release calls, and verify the executable against the release's
-  `SHA256SUMS.txt` before running it. The release workflow requires a green run of this CI
-  workflow on the tagged commit before it builds.
+  resolved once per extended run by the `targets` job. Both contract jobs verify the
+  executable against the release's `SHA256SUMS.txt` before running it.
 - `release smoke (<target>)`, on pushes to `main` and dispatches, plus Windows on pull requests: the release binary built
   with a throwaway key and installed from a signed local folder via the platform installer,
   then `cataly version` and `cataly health`.
 
 A newer push to a pull request or to `main` cancels the older run's checks, so on `main` only the
-newest commit is tested to the end. A release requires an existing green full CI on its exact
-tagged commit; it never starts another CI run. Closing or merging a pull request cancels its running
+newest commit is tested to the end. A release requires all four release-check targets to pass
+in one completed run on its exact tagged commit; it never starts another CI run. Intel Mac CI
+is optional, not the Intel Mac release artifact. Closing or merging a pull request cancels its running
 checks. On macOS the tests' waits for something to happen are three times as long (`CATALY_TEST_PATIENCE`, read
 by `tests/support`); Windows runs native executable, named pipe and stock OMP tests, not POSIX
 shell and terminal fixtures. Debug and test builds keep line
@@ -119,12 +125,15 @@ systemctl daemon-reload && systemctl enable --now cataly-ci-disk-guard.timer
 
 In a fork, no workflow runs (each would spend the fork owner's Actions minutes, macOS at ten
 times the rate) unless the fork sets the repository variable `FORK_CI` to `on`. A pull request
-from a fork into `vntrevx/Cataly` still runs the full CI here, in this repository.
+from a fork into `vntrevx/Cataly` still runs the same PR checks here, in this repository.
 
 ### Reruns
 
-`.github/workflows/ci-watch.yml` (logic in `scripts/ci-watch.sh`) runs when a ci run finishes,
-every 15 minutes and on dispatch, on the cue runners while `CUE_RUNNER` is `on`. For each open pull
+By default failures stay visible without automatic retries. Re-run a specific job on GitHub,
+or dispatch `ci watch` to sweep all open pull requests and the latest push to `main` once.
+Set the repository variable `CI_AUTO_RETRY` to `on` to also run the sweep after CI and every
+15 minutes. `.github/workflows/ci-watch.yml` runs `scripts/ci-watch.sh` on the cue runners
+while `CUE_RUNNER` is `on`. For each open pull
 request it runs the failed jobs of a failed ci run again until the run's third attempt; a third
 failure stays for a person to read. It never merges, and it never runs pull request code.
 
@@ -176,13 +185,13 @@ same team when renewing the certificate. Missing credentials or a rejected submi
 release job; it cannot publish an ad-hoc build.
 
 1. Merge the release pull request (version in `Cargo.toml`, `CHANGELOG.md`, and the GitHub
-   release notes as `release-notes/v<version>.md`) and wait until the full `ci` workflow on
-   `main` is green for the exact commit you will tag. If you tagged too early, let that CI
+   release notes as `release-notes/v<version>.md`) and wait until the required `ci` checks on
+   `main` pass for the exact commit you will tag. If you tagged too early, let that CI
    finish and rerun the failed release jobs. If it was cancelled or no full run exists for the
-   tagged commit, run `gh workflow run ci.yml --ref v<version> -f os=all` once, wait for it to
+   tagged commit, run `gh workflow run ci.yml --ref v<version> -f os=release` once, wait for it to
    pass, then rerun the failed release jobs. Do not dispatch another CI while one is running.
 2. Tag that commit `v<version>` and push the tag. `.github/workflows/release.yml` checks the tag
-   and that the commit is on `main`, and links to the green full CI run on that commit.
+   and that the commit is on `main`, and links to the CI run that passed the required checks.
    Without that run it fails before starting the builds. It builds each target twice
    and compares the builds, signs and notarizes the macOS builds, and uploads `binary-<target>`
    with each binary's SHA-256. Its summary lists the digests and the next command.

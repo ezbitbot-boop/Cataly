@@ -4,7 +4,7 @@
 
 ## How it was verified
 
-<!-- The commands you ran and what they showed, on Linux and/or macOS. CI runs every target. -->
+<!-- The commands you ran and what they showed. PR CI defaults to Linux; name any extra targets checked. -->
 
 - [ ] `cargo fmt --check` and `cargo clippy --locked --all-targets -- -D warnings` (with and without `--features voice`)
 - [ ] `cargo test --locked --no-fail-fast`

@@ -168,6 +168,24 @@ fn goal(hub: &TestHub, session: &Value) -> String {
         .to_string()
 }
 
+/// The lane sets its goal in a turn of its own, as OMP's goal tool does.
+#[track_caller]
+fn set_goal_in_a_turn(hub: &TestHub, rec: &Value, status: &str) {
+    let id = rec["session_id"].as_str().unwrap();
+    let session_file = || std::fs::read_to_string(rec["session_file"].as_str().unwrap()).unwrap();
+    let before = session_file().matches("background result read").count();
+    // The fake's get_state can be reading "active\n" as we publish "budget-limited".
+    // In-place replacement lets cat append "limited" to the old line, breaking the JSON frame.
+    let goal = data(hub).join(format!("goal-{id}"));
+    let pending = goal.with_extension("tmp");
+    std::fs::write(&pending, status).unwrap();
+    std::fs::rename(pending, goal).unwrap();
+    std::fs::write(data(hub).join(format!("background-{id}")), "").unwrap();
+    hub.until(WAIT, || {
+        (session_file().matches("background result read").count() > before).then_some(())
+    });
+}
+
 /// The reconnect key the fake OMP's bridge of this session got: its launch token is used by that
 /// bridge's own hello, so a test speaks for the session as a reconnect.
 fn bridge_key(hub: &TestHub, session: &Value) -> String {
@@ -1065,14 +1083,7 @@ fn owner_alerts_off_keeps_only_urgent_lane_alerts_in_the_home_room() {
     assert_eq!(open(&hub, "u-1", &json!({}))["outcome"], "started");
     // The lane's goal turns budget-limited in a turn of its own; the lead's message then waits.
     let rec = record(&hub, "u-1");
-    let id = rec["session_id"].as_str().unwrap();
-    let session_file = || std::fs::read_to_string(rec["session_file"].as_str().unwrap()).unwrap();
-    let before = session_file().matches("background result read").count();
-    std::fs::write(data(&hub).join(format!("goal-{id}")), "budget-limited").unwrap();
-    std::fs::write(data(&hub).join(format!("background-{id}")), "").unwrap();
-    hub.until(WAIT, || {
-        (session_file().matches("background result read").count() > before).then_some(())
-    });
+    set_goal_in_a_turn(&hub, &rec, "budget-limited");
     lane(&hub, "send", &json!({ "key": "u-1", "text": "any news?" })).unwrap();
     // The other two alerts were raised before their `open` returned.
     hub.until(WAIT, || {
@@ -1560,22 +1571,11 @@ fn waiting_lane_gets_the_answer(config: &str) {
         &json!({ "thread": format!("discord:{THREAD}"), "cwd": work }),
     );
     let rec = record(&hub, "w-1");
-    let id = rec["session_id"].as_str().unwrap();
     let session_file = || std::fs::read_to_string(rec["session_file"].as_str().unwrap()).unwrap();
     hub.until(WAIT, || {
         (hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
     });
-    // The lane sets its goal to `status` in a turn of its own, as OMP's goal tool does while the
-    // lane waits on the owner.
-    let set_goal_in_a_turn = |status: &str| {
-        let before = session_file().matches("background result read").count();
-        std::fs::write(data(&hub).join(format!("goal-{id}")), status).unwrap();
-        std::fs::write(data(&hub).join(format!("background-{id}")), "").unwrap();
-        hub.until(WAIT, || {
-            (session_file().matches("background result read").count() > before).then_some(())
-        });
-    };
-    set_goal_in_a_turn("paused");
+    set_goal_in_a_turn(&hub, &rec, "paused");
     fake.say(FakeDiscord::message(
         THREAD,
         700_000_000_000_000_001,
@@ -1603,7 +1603,7 @@ fn waiting_lane_gets_the_answer(config: &str) {
     };
     expect_resumed(1);
     // The lead's message does the same.
-    set_goal_in_a_turn("paused");
+    set_goal_in_a_turn(&hub, &rec, "paused");
     lane(
         &hub,
         "send",
@@ -1617,7 +1617,7 @@ fn waiting_lane_gets_the_answer(config: &str) {
     expect_resumed(2);
     // A goal blocked by its budget is not the lane's to lift: the message waits and the lead
     // hears why.
-    set_goal_in_a_turn("budget-limited");
+    set_goal_in_a_turn(&hub, &rec, "budget-limited");
     fake.say(FakeDiscord::message(
         THREAD,
         700_000_000_000_000_002,

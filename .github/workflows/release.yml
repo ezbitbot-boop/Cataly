@@ -1,8 +1,8 @@
 name: release
 
 # Releases come only from here (DESIGN 11.4; IR req. 41-48): a pushed tag v<version> whose commit is
-# on main. A successful ci run covering all five targets on that exact commit must already exist
-# (a push to main or a dispatch with os = all); this workflow links it and never starts another CI.
+# on main. The four required platforms must pass CI on that exact commit (main push or dispatch).
+# Intel Mac CI is optional, but its signed release artifact is still required.
 # Then each target builds twice on its native runner, the two
 # binaries must be identical, and the job uploads the binary and its notices as the artifact
 # binary-<target> and reports its SHA-256 as the annotation "sha256 cataly-<version>-<target>".
@@ -36,7 +36,7 @@ env:
 # every job here waits on `gate`.
 jobs:
   gate:
-    name: tag, ancestry and green CI
+    name: tag, ancestry and required CI
     if: github.repository == 'vntrevx/Cataly' || vars.FORK_CI == 'on'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -65,7 +65,7 @@ jobs:
           grep -Fxq "\$ReleaseKey = '$RELEASE_KEY'" install.ps1
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - name: Require green full CI on the tagged commit
+      - name: Require passing release checks on the tagged commit
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
