@@ -109,8 +109,12 @@ pub(crate) enum Cause {
     TranscriptSize,
     /// A requested fresh conversation did not bind.
     Fresh,
-    /// Another OMP holds the session, or its lease is unknown.
+    /// Another OMP holds the session.
     InUse,
+    /// OMP could not establish whether the session is in use.
+    LeaseUnknown,
+    /// The ownership check ran out of time.
+    LeaseTimeout,
     /// The configured or recorded target changed or conflicts.
     Target,
     /// No proven conversation to resume.
@@ -125,7 +129,7 @@ pub(crate) enum Cause {
 
 impl Cause {
     #[cfg(test)]
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 18] = [
         Self::Exhausted,
         Self::Rejected,
         Self::Stopped,
@@ -137,6 +141,8 @@ impl Cause {
         Self::TranscriptSize,
         Self::Fresh,
         Self::InUse,
+        Self::LeaseUnknown,
+        Self::LeaseTimeout,
         Self::Target,
         Self::NoAnchor,
         Self::Runtime,
@@ -168,10 +174,11 @@ impl Cause {
             Self::Transcript
         } else if has("fresh") && has("did not bind") {
             Self::Fresh
-        } else if has("unknown lease")
-            || has("is held by a running OMP")
-            || has("is held by another OMP")
-        {
+        } else if has("lease check timed out") {
+            Self::LeaseTimeout
+        } else if has("unknown lease") {
+            Self::LeaseUnknown
+        } else if has("is held by a running OMP") || has("is held by another OMP") {
             Self::InUse
         } else if has("changed during recovery") || has("conflicts with --fresh") || has("differs")
         {
@@ -250,8 +257,16 @@ impl Cause {
                 "새 대화를 다시 시도하려면 `cataly chat start --fresh`, 이전 대화로 돌아가려면 `cataly chat start`를 실행하세요.",
             ),
             Self::InUse => (
-                "Cataly 대화를 다른 OMP가 쓰고 있거나, 쓰고 있는지 확인할 수 없어요.",
+                "다른 OMP가 이 대화를 사용하고 있어요.",
                 "그 OMP를 닫은 뒤 `cataly chat start`를 실행하세요.",
+            ),
+            Self::LeaseUnknown => (
+                "다른 OMP가 이 대화를 사용 중인지 확인하지 못했어요.",
+                "`cataly health`로 OMP 상태를 확인한 뒤 `cataly chat start`로 다시 확인하세요.",
+            ),
+            Self::LeaseTimeout => (
+                "이 대화의 사용 여부를 확인하는 동안 OMP가 제한 시간 안에 응답하지 않았어요.",
+                "`cataly chat start`를 실행하면 사용 여부를 다시 확인하고 비어 있으면 같은 대화를 이어갑니다.",
             ),
             Self::Target => (
                 "Cataly가 이어갈 대화 설정이 바뀌었거나 서로 맞지 않아요.",
@@ -319,8 +334,16 @@ impl Cause {
                 "Run `cataly chat start --fresh` to try it again, or `cataly chat start` to go back to the earlier one.",
             ),
             Self::InUse => (
-                "Another OMP is using Cataly's conversation, or its use could not be verified.",
+                "Another OMP is using Cataly's conversation.",
                 "Close that OMP, then run `cataly chat start`.",
+            ),
+            Self::LeaseUnknown => (
+                "Cataly could not verify whether another OMP is using this conversation.",
+                "Check OMP with `cataly health`, then run `cataly chat start` to check again.",
+            ),
+            Self::LeaseTimeout => (
+                "OMP did not answer in time when Cataly checked whether this conversation was in use.",
+                "Run `cataly chat start` to check again and resume the same conversation if free.",
             ),
             Self::Target => (
                 "The conversation Cataly should continue changed or conflicts with the settings.",
@@ -662,9 +685,11 @@ TranscriptSize|session file exceeds 64 MiB
 Fresh|a fresh lead attempt did not bind; the old conversation is retained and held. Choose `cataly chat start --fresh` to retry fresh or `cataly chat start` to resume old
 Fresh|fresh start did not bind; choose `chat start --fresh` or `chat start` to resume old
 InUse|lead session {id} is held by a running OMP; conversation retained
-InUse|lead session {id} has an unknown lease; conversation retained
+LeaseUnknown|lead session {id} has an unknown lease; conversation retained
+LeaseTimeout|lead session {id} lease check timed out; conversation retained
 InUse|is held by another OMP
-InUse|has an unknown lease
+LeaseUnknown|has an unknown lease
+LeaseTimeout|lease check timed out
 Target|lead anchor changed during recovery; held
 Target|session_id={id} conflicts with --fresh; remove the pin before requesting a different conversation
 Target|required lead identity differs from {id}; held

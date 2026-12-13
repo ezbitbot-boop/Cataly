@@ -338,6 +338,9 @@ pub(crate) enum Lease {
     Free,
     Held,
     Unknown,
+    /// Keep the public ownership verdict unknown; the hold reason names the failed check.
+    #[serde(rename = "unknown")]
+    TimedOut,
 }
 
 /// Decides fresh or resume from the resolver's proven binding (HOST req. 81-82, 86-88).
@@ -399,6 +402,9 @@ pub(crate) fn plan(
         )),
         Lease::Unknown => Plan::Refuse(format!(
             "lead session {id} has an unknown lease; conversation retained"
+        )),
+        Lease::TimedOut => Plan::Refuse(format!(
+            "lead session {id} lease check timed out; conversation retained"
         )),
     }
 }
@@ -863,7 +869,7 @@ impl<R: Runtime> Lead<R> {
                             ..SessionUpdate::default()
                         }
                     }
-                    Lease::Unknown => SessionUpdate {
+                    Lease::Unknown | Lease::TimedOut => SessionUpdate {
                         state: Some("held".into()),
                         fault: Some("lease unknown at recovery".into()),
                         ..SessionUpdate::default()
@@ -887,10 +893,14 @@ impl<R: Runtime> Lead<R> {
         let Some(path) = self.env.omp.path() else {
             return Lease::Unknown;
         };
-        let lease = match crate::omp::usage::lease(&path, &[id]).await {
-            Ok(lease) if lease.held.iter().any(|h| h == id) => Lease::Held,
-            Ok(lease) if lease.unknown.iter().any(|u| u == id) => Lease::Unknown,
-            Ok(_) => Lease::Free,
+        let lease = match crate::omp::usage::lease_once(&path, &[id]).await {
+            Ok(Some(lease)) if lease.held.iter().any(|h| h == id) => Lease::Held,
+            Ok(Some(lease)) if lease.unknown.iter().any(|u| u == id) => Lease::Unknown,
+            Ok(Some(_)) => Lease::Free,
+            Ok(None) => {
+                log::warn("lease check timed out", &[("session", &id)]);
+                Lease::TimedOut
+            }
             Err(e) => {
                 log::warn("lease check failed", &[("error", &e)]);
                 Lease::Unknown
@@ -901,6 +911,19 @@ impl<R: Runtime> Lead<R> {
             lease,
             at_ms: now_ms(),
         });
+        lease
+    }
+
+    /// Under the start lock, recheck a slow read once before spawning anything.
+    /// Never retry an actual held or unknown answer.
+    async fn resume_lease(&self, id: &str) -> Lease {
+        let lease = self.lease(id).await;
+        if lease == Lease::TimedOut
+            && !self.shutting_down.load(Ordering::Acquire)
+            && !*self.startup_cancel.borrow()
+        {
+            return self.lease(id).await;
+        }
         lease
     }
 
@@ -1167,6 +1190,7 @@ impl<R: Runtime> Lead<R> {
             return Err("lead anchor changed during recovery; held".into());
         }
         let lease = match last.as_ref().and_then(|r| r.session_id.as_deref()) {
+            Some(id) if !fresh => self.resume_lease(id).await,
             Some(id) => self.lease(id).await,
             None => Lease::Unknown,
         };
@@ -1560,12 +1584,14 @@ impl<R: Runtime> Lead<R> {
                 }
             }
         };
-        let lease = self.lease(&id).await;
+        let lease = self.resume_lease(&id).await;
         if lease != Lease::Free {
             let reason = format!(
                 "the lead's session {id} {}; not restarted, held for the owner",
                 if lease == Lease::Held {
                     "is held by another OMP"
+                } else if lease == Lease::TimedOut {
+                    "lease check timed out"
                 } else {
                     "has an unknown lease"
                 }

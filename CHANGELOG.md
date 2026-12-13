@@ -4,6 +4,9 @@
 
 ### Fixes
 
+- Waking an existing conversation rechecks ownership once if OMP's first check times out.
+  A timeout no longer tells you to close another OMP. A busy or unverified conversation
+  stays on hold with its messages queued.
 - Hosted language servers exit with their OMP session instead of staying warm in a shared
   daemon. On Linux, a tool killed by the kernel for lack of memory no longer takes down the
   whole systemd service. The hub itself still restarts on failure.

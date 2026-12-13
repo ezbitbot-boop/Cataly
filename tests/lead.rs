@@ -707,6 +707,43 @@ fn user_entries(file: &Value, marker: &str) -> usize {
         .count()
 }
 
+#[test]
+fn a_wake_rechecks_a_timed_out_lease_before_delivering_once() {
+    let mut hub = sleepy_hub(&[], "2s", "", "");
+    hub.start();
+    let first = live(&hub, &Value::Null);
+    let session = &first["session"];
+    asleep(&hub);
+    hub.fixture("omp", "lease-stall", Some("once\n"));
+    assert!(hub.cli(&["chat", "send", "WAKE-LEASE"]).status.success());
+    let woke = live(&hub, &session["pid"]);
+    assert_eq!(woke["session"]["session_id"], session["session_id"]);
+    assert_eq!(woke["session"]["session_file"], session["session_file"]);
+    assert_eq!(asleep(&hub)["waiting"], 0);
+    assert_eq!(user_entries(&session["session_file"], "WAKE-LEASE"), 1);
+}
+
+#[test]
+fn a_wake_never_assumes_a_lease_is_free_after_two_timeouts() {
+    let mut hub = sleepy_hub(&[], "1s", "", "");
+    hub.start();
+    let first = live(&hub, &Value::Null);
+    asleep(&hub);
+    let starts = omp_starts(&hub);
+    hub.fixture("omp", "lease-stall", Some("first\nsecond\n"));
+    assert!(hub.cli(&["chat", "send", "KEEP-LEASE"]).status.success());
+    let view = held(&hub, 35);
+    assert!(view["reason"].as_str().unwrap().contains("timed out"));
+    assert_eq!(view["attempt"]["lease"]["lease"], "unknown");
+    assert_eq!(view["anchor"]["session_id"], first["session"]["session_id"]);
+    assert_eq!(view["waiting"], 1);
+    assert_eq!(omp_starts(&hub), starts);
+    assert_eq!(
+        user_entries(&first["session"]["session_file"], "KEEP-LEASE"),
+        0
+    );
+}
+
 /// An idle lead sleeps: its OMP ends and the session is kept, shown in `chat status`, `status` and
 /// `health`. A hub restart (the update path) keeps it asleep without starting OMP; an owner message
 /// then wakes it on the same session and is delivered exactly once, and it sleeps again.

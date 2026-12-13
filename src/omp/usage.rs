@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::sys::command::{KILL_GRACE, Output, Spec};
+use crate::sys::command::{Exit, Finished, KILL_GRACE, Output, Spec};
 use crate::sys::now_ms;
 use crate::worker::Place;
 
@@ -435,6 +435,16 @@ async fn read_command_on(
     words: &[&str],
     limit: Duration,
 ) -> Result<Vec<u8>, String> {
+    read_output(run_read(omp, place, cwd, words, limit).await?, words)
+}
+
+async fn run_read(
+    omp: &Path,
+    place: &Place,
+    cwd: Option<&Path>,
+    words: &[&str],
+    limit: Duration,
+) -> Result<Finished, String> {
     let mut argv = vec![omp.display().to_string()];
     argv.extend(words.iter().map(|a| (*a).to_string()));
     let env = match place {
@@ -451,7 +461,10 @@ async fn read_command_on(
         output_cap: OUTPUT_CAP,
         output: Output::Capture,
     };
-    let done = place.run(&spec).await?;
+    place.run(&spec).await
+}
+
+fn read_output(done: Finished, words: &[&str]) -> Result<Vec<u8>, String> {
     if done.timed_out {
         return Err(format!("omp {} timed out", words.join(" ")));
     }
@@ -466,9 +479,20 @@ async fn read_command_on(
 
 /// `omp session lease --json -- <ids>`.
 pub(crate) async fn lease(omp: &Path, ids: &[&str]) -> Result<Lease, String> {
+    lease_once(omp, ids)
+        .await?
+        .ok_or_else(|| format!("omp session lease --json -- {} timed out", ids.join(" ")))
+}
+
+/// `None` means only that the read timed out and was reaped. OMP's own `unknown` is an answer.
+pub(crate) async fn lease_once(omp: &Path, ids: &[&str]) -> Result<Option<Lease>, String> {
     let mut args = vec!["session", "lease", "--json", "--"];
     args.extend_from_slice(ids);
-    parse_lease(&read_command(omp, &args, LEASE_TIMEOUT).await?)
+    let done = run_read(omp, &Place::Local, None, &args, LEASE_TIMEOUT).await?;
+    if done.timed_out && done.exit != Exit::Unknown && !done.cancelled && !done.pipes_held {
+        return Ok(None);
+    }
+    parse_lease(&read_output(done, &args)?).map(Some)
 }
 
 /// The model OMP starts with when none is named: `modelRoles.default` of `omp config get

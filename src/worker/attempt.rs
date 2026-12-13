@@ -102,7 +102,7 @@ mod lease_wire {
         out.serialize_str(match lease {
             Lease::Free => "free",
             Lease::Held => "held",
-            Lease::Unknown => "unknown",
+            Lease::Unknown | Lease::TimedOut => "unknown",
         })
     }
 
