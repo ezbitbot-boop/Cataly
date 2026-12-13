@@ -442,6 +442,59 @@ has no chat session to answer messages.
 | `stop_words` | list of strings | `[]` (off) | at most 16, each 1–32 characters on one line; matched whole, ignoring case and surrounding blanks | A message of yours that is exactly one of these, with no file, stops the turn under way instead of reaching anyone: in a work session's thread that work session's, elsewhere Cataly's. It is not handed on, it is taken once however often the messenger delivers it, and a reply says what was stopped or that nothing was running. It stops only a turn that was already running when you sent it (one waiting on a question or approval included), and only when it reaches Cataly less than a minute after you sent it, also when it comes late over a lost connection; a turn that started after you sent it (after a restart, for one), or a stop that comes over a minute late, stops nothing, and the reply asks you to send it again. A session in a terminal (`runtime = "tern"`) is not stopped this way; stop it at its terminal. Nothing else is stripped: on Telegram `/stop@your_bot` is not `/stop`. Stopping keeps the conversation; it ends only the turn under way. |
 | `promise_jev` | boolean | `false` | | Use Jev to decide which time, delay, repeat, or work condition in an answer is a promise. See [promise classification](#promise-classification). |
 
+**Per Discord category.** Set `work_threads` in `[cataly.categories.<id>]` to choose who
+answers in the work threads of one Discord category. Use the category ID, not a channel ID.
+For a forum post, the forum's category counts. Threads with no override, including those outside
+a category, follow `[cataly] work_threads`. The setting does not affect Telegram or Slack.
+
+For example, to let work sessions take their own threads in the research category and have
+Cataly take all other work threads:
+
+```toml
+[cataly]
+model = "anthropic/claude-sonnet-4-5"
+work_threads = "cataly"
+
+[cataly.categories.100000000000000050]
+work_threads = "work"
+```
+
+Reports, last words, alerts and Cataly's answer to the starting message follow the same choice.
+The hub caches the category for 10 minutes, so moving a channel can take that long to change
+where replies go. If Discord cannot tell the hub the category, the hub keeps the last one it
+read. For a room it has never read, it uses the global settings.
+
+**Other messages in the category.** Add `answer_work` to the same table to send messages in
+channels and threads no work session owns to a particular work session instead of Cataly:
+
+```toml
+[cataly.categories.100000000000000050]
+work_threads = "work"
+answer_work = "research-desk"
+```
+
+Open `research-desk` on this machine with the model you want. It must be open, not closing,
+and using the headless runtime. Otherwise Cataly takes new messages. Work threads still follow
+`work_threads`, never `answer_work`. A stop word in a room served by `answer_work` stops the
+work session's turn.
+
+Changing or removing `answer_work` with `cataly config reload` affects only new hand-offs.
+If `research-desk` already took your message, it still answers in the room you wrote in,
+even if you name a different session before the reply is ready.
+
+The hub reads the whole final message from the session file and posts it as a reply, splitting
+it as it would Cataly's answer, even if the turn also made a report. A queued message counts
+in the turn that takes it in. When a turn takes several requests, including any in the work
+session's own thread, the final message answers the newest one. A later turn started by a
+background result follows the session's normal posting rules.
+
+The hub resumes an interrupted post after a restart. If the turn itself ended without a final
+message, the next turn does not answer for it. Cataly sends no reminder when the work session
+stays silent. The hub forgets a message the session has not taken in within a day.
+
+Remove the category tables before rolling back to 0.2.17 or earlier. Those versions reject
+`[cataly.categories]` as an unknown setting.
+
 Memory normally follows [`[sessions]`](#sessions). `worker_memory = true` selects a different store
 for Cataly chat, in `cataly-worker-memory/` under the OMP agent directory where the bridge is
 installed. It is private, outside the Cataly state and home backup, and scoped by project. This

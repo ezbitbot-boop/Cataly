@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added
+
+- Set `work_threads = "work"` or `"cataly"` in `[cataly.categories.<id>]` to choose who
+  answers in that Discord category's work threads. Reports, last words, alerts and Cataly's
+  answer to the starting message follow the same choice. Other threads keep the global setting.
+  Set `answer_work = "<key>"` to have an open local headless work session answer the category's
+  other messages in the rooms they came from. Changing or removing that setting affects only
+  new hand-offs. Before rolling back to 0.2.17 or earlier, remove the category tables:
+  those versions refuse the unknown setting.
+
 ## 0.2.17 (2026-12-13)
 
 ### Changes
