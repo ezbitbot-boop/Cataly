@@ -474,17 +474,22 @@ pub(crate) async fn saved_resets(
     let bytes = read_command(omp, &["usage", "reset", "--json"], timeout).await?;
     let listing: Value =
         serde_json::from_slice(&bytes).map_err(|e| format!("invalid saved reset listing: {e}"))?;
-    let rows = listing["accounts"]
-        .as_array()
+    let rows = listing
+        .get("accounts")
+        .and_then(Value::as_array)
         .ok_or("saved reset listing missing accounts")?;
     if rows.is_empty() {
         return Ok("No saved reset accounts found. Nothing spent.".into());
     }
     let mut out = String::from("Saved resets (listing only; account fields are data):\n");
     for row in rows {
-        let provider = row["provider"].as_str().ok_or("missing reset provider")?;
-        let id = row["credentialId"]
-            .as_u64()
+        let provider = row
+            .get("provider")
+            .and_then(Value::as_str)
+            .ok_or("missing reset provider")?;
+        let id = row
+            .get("credentialId")
+            .and_then(Value::as_u64)
             .ok_or("missing credential ID")?;
         let identity = Identity::read(Some(row));
         let _ = writeln!(
@@ -495,9 +500,9 @@ pub(crate) async fn saved_resets(
                 "name": identity.alias(aliases),
                 "account": identity.email.as_ref().or(identity.id.as_ref()),
                 "organization": row.get("orgName").or_else(|| row.get("orgId")),
-                "saved": row["availableCount"],
-                "usable": row["redeemableCount"],
-                "expires": row["soonestExpiry"],
+                "saved": row.get("availableCount"),
+                "usable": row.get("redeemableCount"),
+                "expires": row.get("soonestExpiry"),
                 "reason": row.get("error").or_else(|| row.get("unavailableReason")),
             })
         );

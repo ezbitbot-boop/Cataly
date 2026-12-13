@@ -3054,6 +3054,23 @@ fn the_lead_updates_only_on_the_owners_word() {
     hub.stop();
 }
 
+fn assert_reset_listing(listed: &str) {
+    assert!(!listed.contains("omp usage reset"), "{listed}");
+    let row = |name: &str| {
+        listed
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|row| row["name"] == name)
+            .unwrap_or_else(|| panic!("missing {name} in {listed}"))
+    };
+    let pro = row("Pro");
+    assert_eq!(pro["reset"], "openai-codex/1");
+    assert_eq!(pro["saved"], 1);
+    assert_eq!(pro["usable"], 0);
+    assert_eq!(pro["reason"], "limit not reached");
+    assert_eq!(row("Team")["reset"], "openai-codex/2");
+}
+
 /// Plan §7: on the owner's own message the lead reloads the config, spends the resets he named
 /// (once per account) and restarts the hub in place once its reply is posted, without asking
 /// again; a stranger's message, a forward, a quoted message or no message runs none of them.
@@ -3134,20 +3151,8 @@ fn owner_bound_ops_run_on_the_owners_word_only() {
     let (why, err) = lead_tool(&mut b, &s, "reset2", with(&ops[1]));
     assert!(err && why.contains("once per owner message"), "{why}");
     let (listed, err) = lead_tool(&mut b, &s, "list", with(&json!({ "op": "omp.reset" })));
-    assert!(!err && !listed.contains("omp usage reset"), "{listed}");
-    let row = |name: &str| {
-        listed
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .find(|row| row["name"] == name)
-            .unwrap_or_else(|| panic!("missing {name} in {listed}"))
-    };
-    let pro = row("Pro");
-    assert_eq!(pro["reset"], "openai-codex/1");
-    assert_eq!(pro["saved"], 1);
-    assert_eq!(pro["usable"], 0);
-    assert_eq!(pro["reason"], "limit not reached");
-    assert_eq!(row("Team")["reset"], "openai-codex/2");
+    assert!(!err, "{listed}");
+    assert_reset_listing(&listed);
     let team = with(&json!({ "op": "omp.reset", "reset": " CODEX / 002 " }));
     let (spent, err) = lead_tool(&mut b, &s, "team", team);
     assert!(!err && spent.contains("spent openai-codex/2"), "{spent}");
