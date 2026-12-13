@@ -2,9 +2,8 @@
 //! the hub's own OMP children, the reconnect key of each accepted connection, and what the hub knows
 //! about each session's bridge. Roles are assigned here, never claimed by the bridge.
 //!
-//! It also carries the one query the hub may send any accepted session's bridge, headless or not:
-//! the read-only `model.resolve` (HOST req. 27). It never changes the model or the effort; a
-//! terminal session's other commands stay with its port.
+//! The hub reuses accepted connections for model resolution and opted-in project memory sync.
+//! Terminal session commands otherwise stay with their own port.
 
 mod calls;
 
@@ -72,12 +71,14 @@ struct Query {
     /// `Err` with the reason when the hello lacks the model-resolution capability.
     capable: Result<(), String>,
     change_proof: bool,
+    memory: bool,
     tx: mpsc::Sender<Response>,
 }
 
 struct PendingQuery {
     handle: String,
     key: String,
+    memory: bool,
     reply: oneshot::Sender<Value>,
 }
 
@@ -321,6 +322,7 @@ impl Links {
             session: text("session").to_string(),
             capable,
             change_proof: supports_change_proof(hello),
+            memory: hello.get("memory_version").and_then(Value::as_u64) == Some(1),
             tx,
         };
         self.lock().queries.insert(handle.to_string(), query);
@@ -329,16 +331,54 @@ impl Links {
 
     /// A `bridge.reply` to a query from the connection that received it.
     pub(crate) fn answer(&self, handle: &str, key: &str, params: &Value) {
+        self.answer_kind(handle, key, params, false);
+    }
+
+    pub(crate) fn answer_memory(&self, handle: &str, key: &str, params: &Value) {
+        self.answer_kind(handle, key, params, true);
+    }
+
+    fn answer_kind(&self, handle: &str, key: &str, params: &Value, memory: bool) {
         let n = params.get("n").and_then(Value::as_u64).unwrap_or(0);
         let mut inner = self.lock();
-        if inner
-            .asked
-            .get(&n)
-            .is_some_and(|query| query.handle == handle && query.key == key)
-            && let Some(query) = inner.asked.remove(&n)
+        if inner.asked.get(&n).is_some_and(|query| {
+            query.handle == handle && query.key == key && query.memory == memory
+        }) && let Some(query) = inner.asked.remove(&n)
         {
             let _ = query.reply.send(params.clone());
         }
+    }
+
+    pub(crate) async fn memory_query(
+        &self,
+        handle: &str,
+        expected: &str,
+        connection: Option<&str>,
+        mut cmd: serde_json::Map<String, Value>,
+    ) -> Option<Value> {
+        let (key, tx) = {
+            let inner = self.lock();
+            let q = inner.queries.get(handle)?;
+            (q.memory && q.session == expected && connection.is_none_or(|key| q.key == key))
+                .then(|| (q.key.clone(), q.tx.clone()))?
+        };
+        cmd.insert("session".into(), json!(expected));
+        self.ask(
+            handle,
+            &key,
+            &tx,
+            cmd,
+            Instant::now() + std::time::Duration::from_secs(3),
+        )
+        .await
+        .ok()
+    }
+
+    pub(crate) fn memory_connected(&self, handle: &str, key: &str, expected: &str) -> bool {
+        self.lock()
+            .queries
+            .get(handle)
+            .is_some_and(|q| q.memory && q.key == key && q.session == expected)
     }
 
     /// What OMP in session `handle` makes of `selector` (with an explicit `thinking`, which wins
@@ -412,50 +452,18 @@ impl Links {
         if managed.is_some_and(|(expected, _)| expected != session) {
             return unverified("a different conversation is current".into());
         }
-        let (waiter, answered) = oneshot::channel();
-        let n = {
-            let mut inner = self.lock();
-            if inner.asked.len() >= ASKED_MAX {
-                return Err("too many model queries are waiting".into());
-            }
-            inner.next += 1;
-            let n = inner.next;
-            inner.asked.insert(
-                n,
-                PendingQuery {
-                    handle: handle.to_owned(),
-                    key: key.clone(),
-                    reply: waiter,
-                },
-            );
-            n
-        };
         let mut cmd = selection.resolve_fields();
         cmd.insert("op".into(), json!("model.resolve"));
-        cmd.insert("n".into(), json!(n));
         cmd.insert("session".into(), json!(session));
         if let Some((_, package)) = managed {
             cmd.insert("workflow_package".into(), json!(package));
         }
-        let closed = "the session's Cataly bridge closed before answering";
-        let reply =
-            match tokio::time::timeout_at(until, tx.send(Response::item(0, json!({ "cmd": cmd }))))
-                .await
-            {
-                Ok(Ok(())) => match tokio::time::timeout_at(until, answered).await {
-                    Ok(Ok(reply)) => Ok(reply),
-                    Ok(Err(_)) => Err(closed),
-                    Err(_) => Err("the session's Cataly bridge did not answer in time"),
-                },
-                _ => Err(closed),
-            };
-        let mut inner = self.lock();
-        inner.asked.remove(&n);
-        let reply = reply?;
+        let reply = self.ask(handle, &key, &tx, cmd, until).await?;
         let proof = selection.proof(&reply)?;
         let workflows = if managed.is_some()
             && matches!(proof, Proof::Resolved(_))
-            && inner
+            && self
+                .lock()
                 .queries
                 .get(handle)
                 .is_some_and(|q| q.key == key && q.session == session)
@@ -469,6 +477,54 @@ impl Links {
             Vec::new()
         };
         Ok((proof, workflows))
+    }
+
+    async fn ask(
+        &self,
+        handle: &str,
+        key: &str,
+        tx: &mpsc::Sender<Response>,
+        mut cmd: serde_json::Map<String, Value>,
+        until: Instant,
+    ) -> Result<Value, String> {
+        let (waiter, answered) = oneshot::channel();
+        let memory = cmd
+            .get("op")
+            .and_then(Value::as_str)
+            .is_some_and(|op| op.starts_with("memory."));
+        let n = {
+            let mut inner = self.lock();
+            if inner.asked.len() >= ASKED_MAX {
+                return Err("too many bridge queries are waiting".into());
+            }
+            inner.next += 1;
+            let n = inner.next;
+            inner.asked.insert(
+                n,
+                PendingQuery {
+                    handle: handle.to_owned(),
+                    key: key.to_owned(),
+                    memory,
+                    reply: waiter,
+                },
+            );
+            n
+        };
+        cmd.insert("n".into(), json!(n));
+        let closed = "the session's Cataly bridge closed before answering";
+        let reply =
+            match tokio::time::timeout_at(until, tx.send(Response::item(0, json!({ "cmd": cmd }))))
+                .await
+            {
+                Ok(Ok(())) => match tokio::time::timeout_at(until, answered).await {
+                    Ok(Ok(reply)) => Ok(reply),
+                    Ok(Err(_)) => Err(closed),
+                    Err(_) => Err("the session's Cataly bridge did not answer in time"),
+                },
+                _ => Err(closed),
+            };
+        self.lock().asked.remove(&n);
+        reply.map_err(str::to_owned)
     }
 
     /// Records what a bridge proved about a session's model (also over a terminal port).
@@ -767,6 +823,41 @@ mod tests {
             assert_eq!(seen, [current]);
             links.disconnect("h", key);
         }
+    }
+
+    #[tokio::test]
+    async fn memory_query_requires_the_enrolled_connection_and_reply_kind() {
+        let links = Links::default();
+        let (tx, mut rx) = mpsc::channel(1);
+        let cmd = serde_json::Map::from_iter([("op".into(), json!("memory.ready"))]);
+        links.open_query("h", "old", &json!({"session": "s"}), tx.clone());
+        assert!(
+            links
+                .memory_query("h", "s", None, cmd.clone())
+                .await
+                .is_none()
+        );
+        assert!(rx.try_recv().is_err());
+        links.open_query(
+            "h",
+            "current",
+            &json!({"session": "s", "memory_version": 1}),
+            tx,
+        );
+        assert!(
+            links
+                .memory_query("h", "s", Some("old"), cmd.clone())
+                .await
+                .is_none()
+        );
+        let (reply, ()) = tokio::join!(links.memory_query("h", "s", Some("current"), cmd), async {
+            let frame = rx.recv().await.unwrap().item.unwrap();
+            let n = &frame["cmd"]["n"];
+            links.answer("h", "current", &json!({"n": n, "ready": false}));
+            links.answer_memory("h", "old", &json!({"n": n, "ready": false}));
+            links.answer_memory("h", "current", &json!({"n": n, "ready": true}));
+        });
+        assert_eq!(reply.unwrap()["ready"], true);
     }
 
     /// The model query waits for the session's bridge, goes out on its connection with the

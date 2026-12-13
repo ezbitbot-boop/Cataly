@@ -99,7 +99,7 @@ trimmed, must not be empty). Default locations, next to the config file:
 | Discord bot token | `secrets/discord-token` | `[discord] token_file` |
 | Telegram bot token | `secrets/telegram-token` | `[telegram] token_file` |
 | Slack tokens, one per line: `app=xapp-…` and `api=xoxb-…` | `secrets/slack-tokens` | `[slack] token_file` |
-| Voice provider key | `secrets/voice-key` | `[voice] key_file` |
+| Voice provider key (OpenAI or Gemini API only) | `secrets/voice-key` | `[voice] key_file` |
 | Twilio account, lines `account_sid=AC…` and `auth_token=…` | `secrets/twilio` | `[phone] twilio_file` |
 | 한국AI통신 account, lines `account_id=…` and `api_key=…` | `secrets/koreaaitel` | `[phone] koreaaitel_file` |
 | Phone-call OpenAI key | `secrets/phone-key` | `[phone] key_file` |
@@ -117,7 +117,7 @@ left out. A token replaced in its file stays masked until the hub restarts.
 - `cataly config check [--file <path>]` validates a file without applying it. Validation is strict:
   an unknown key, a wrong type or an out-of-range value is an error, and every error names its
   setting path, such as `jobs.nightly.cron: never fires`. Nothing in an invalid file is applied.
-- `cataly config reload` (or `SIGHUP` to the hub) reads the file again. A valid file replaces the
+- `cataly config reload` (or `SIGHUP` to the hub on Unix) reads the file again. A valid file replaces the
   running configuration as a whole; the log level changes at once, and a job whose trigger changed
   starts a new schedule. An invalid file is refused, the previous configuration stays in force, a
   `config.invalid` event is sent, and the `config` health check warns until a valid file is applied
@@ -158,7 +158,7 @@ Then the defaults, each applied only where the config says nothing yet:
 | Home backup | to `<gh login>/cataly-home`, private, created if absent, when `gh` is logged in (see [Home backup](#home-backup)) | `--backup on\|off`, `--backup-repo owner/name` |
 | Jobs | `[jobs.health]` and `[jobs.pressure]` with their defaults, notices to `#cataly-ops`, unless a job of that kind exists | |
 | Service | the user service, enabled and started (see [`cataly service enable`](#cataly-service-enable)); only for an installed release, and not once you turned it off (`[setup] service = false`) | `--service on\|off` |
-| Voice | on for a first Discord setup with a private OpenAI key file; otherwise text chat works without voice. Voice runs on OpenAI's GPT-Live, or Google's Gemini Live with `--voice-provider gemini`. Existing installations keep their setting. `--voice off` saves the opt-out and keeps the other keys. See [Voice](#voice). | `--voice on\|off`, `--voice-provider openai\|gemini`, `--voice-channel <id\|name>`, `--voice-daily-minutes <n>`, `--voice-cap-usd <usd>`, `--voice-key-file <path>` |
+| Voice | on for a first Discord setup with a private OpenAI key file; otherwise text chat works without voice. Choose OpenAI GPT-Live, Gemini Live, or signed-in Codex subscription voice. Existing installations keep their setting. `--voice off` saves the opt-out and keeps the other keys. See [Voice](#voice). | `--voice on\|off`, `--voice-provider openai\|gemini\|codex`, `--voice-channel <id\|name>`, `--voice-daily-minutes <n>`, `--voice-cap-usd <usd>` (API only), `--voice-key-file <path>` (API only) |
 
 Setup then shows one short summary (a `+` marks what this run changes; it also shows whether
 browser and computer use are on, from `[cataly] eval` and `[work] eval`) and asks once; nothing
@@ -295,6 +295,16 @@ path = "/home/me/.bun/bin/omp"
 
 Settings for every OMP session the hub starts, including Cataly and work sessions.
 
+When `memory_backend` is unset or set to `"omp"`, chat and work sessions keep OMP's existing
+settings, including an explicit `off` or a project-selected backend. To opt in to Mnemopi or
+turn memory off for these hosted sessions, use `memory_backend = "mnemopi"` or `"off"`.
+The selector sets only `memory.backend` in the launch overlay, which **outranks** OMP's global
+and project files. An SSH worker uses its own OMP profile with the same Cataly overlay; this
+selects a backend in each process and does not transfer memory between machines.
+The selector does not set Mnemopi's Harrier endpoint, model, or any other embedding options. Look-only
+work always keeps memory off. Restart the hub to change the hosted selection.
+Before rolling back to a Cataly release without this key, remove it from your Cataly config.
+
 OMP's `eval` tool runs Python and JavaScript cells, and OMP's browser and computer-use helpers
 run inside it. Both runtimes, including on remote workers, use `[cataly] eval` and `[work] eval`:
 
@@ -339,6 +349,7 @@ usable by hosted code. See [the safety limits](../DESIGN.md#92-accidental-spend-
 |---|---|---|---|---|
 | `cap` | integer | `8` | 1–32 | Live OMP sessions at most, all roles together. |
 | `superkit_auto_update` | boolean | `true` | | After the owner enables Superkit, fetch and install verified stable releases. `false` keeps the existing installation without making release requests. |
+| `memory_backend` | string | `"omp"` | `omp`, `mnemopi`, `off` | Memory for normal hosted sessions; `omp` leaves the choice to the running OMP profile and project settings. |
 | `credentials` | list of strings | `[]` | environment variable names: upper-case letters, digits, `_`, not starting with a digit, not starting with `CATALY_` | Variables passed from the hub's environment to OMP (provider keys). Nothing else is passed. A name the hosted policy pins (`PI_PY`, `PI_JS`) gets the overlay's value instead. |
 | `extra_flags` | list of strings | `[]` | `--name` or `--name=value` only | Extra OMP command-line flags. Refused: flags the hub sets itself (`--mode`, `--session-dir`, `--resume`/`-r`, `--continue`/`-c`, `--restore`, `--fork`, `--print`/`-p`, `--goal`, `--plan`, `--approval-mode`, `--auto-approve`, `--yolo`, `--cwd`, `--config`, `--model`, `--thinking`, `--append-system-prompt`, `--system-prompt`, `--tools`, `--no-session`), `--extension`, and anything starting with `approval` or containing `approve`. |
 | `spend_phrases` | list of strings | `[]` | any; matched case-insensitively, blanks dropped | Extra phrases that mark an OMP dialog as an offer to spend money, beside the built-in ones. Such dialogs are never accepted for you. |
@@ -423,62 +434,22 @@ has no chat session to answer messages.
 | `session_id` | string | none | any non-blank | Cataly resumes exactly this earlier conversation, even behind newer ones; if it cannot, Cataly is held, never replaced. `cataly chat start --fresh` is refused while it is set. |
 | `instructions` | string | none | absolute path to an owner-only file | Role instructions appended to Cataly's system prompt. Cataly's name and personality, set in chat with `persona.set` on your message, live in one block of this file marked `<!-- cataly persona`; the rest of the file stays as you wrote it. The name must be a word of that message and the personality text whole sentences or whole lines of it, copied word for word (a fragment such as the part after a comma is refused), so Cataly adds nothing of its own; Cataly then shows you the saved words. They reach Cataly when its session next starts. |
 | `autostart` | boolean | `true` | | Start Cataly when the hub starts. |
+| `worker_memory` | boolean | `false` | requires `[sessions] memory_backend = "mnemopi"` | Opt in to private lexical worker memory for Cataly chat only. Applies after a hub restart. |
 | `work_threads` | string | `"work"` | `work`, `cataly` | Who takes your messages in a work session's Discord thread. `work`: the session that owns the thread; two sessions claiming it hold the message. `cataly`: Cataly receives it with a line naming the work session, answers you in the thread, and passes the session its part with `work.send`, even when it is busy. Replies and presses answering Cataly's questions go to Cataly either way. With `cataly` the thread is Cataly's: the hub posts none of the work session's reports or last words there; they wake Cataly instead, which decides what you read there. Cataly's answer to the message a work session's thread was started from goes into that thread after its kickoff, not into the channel as the reply. Every work session alert reaches Cataly too, besides those you are told. |
 | `idle_sleep` | duration | `"2h"` | `"0s"` (off), or `"5m"` to `"720h"` | Put Cataly to sleep after it has been fully idle this long: no turn running, no message waiting for it or in doubt, no open question or approval card, no open work session and no message of yours still unanswered with a reminder to come (reminders reach Cataly only while it is awake). Quiet notes that wait for its next turn do not keep it awake; they go with its first turn after it wakes. The hub then stops Cataly's OMP the orderly way (never during a turn) and keeps its session. A message that would start a turn (yours, an urgent event, a work session report, `cataly chat send`) resumes the same session and is delivered once it is accepted. `cataly chat stop` and `cataly chat start` work as usual when Cataly is asleep, and an update keeps it asleep. |
 | `answers` | string | `"final"` | `final`, `tool` | How Cataly answers your messages. `final`: the hub posts the final message from the turn your message started and the text of later turns after it. `tool`: Cataly posts no turn text by itself; each message handed to Cataly says to answer it with its tool (`cataly` op `answer`), which posts it the same way (split, into the thread started from your message), settles the owed reply and can add follow-ups. Unanswered messages still bring reminders. A change applies from your next message: a message already handed keeps the way it was handed with, so the turn text of one handed with `tool` is never posted, also after a change back to `final`. Either way, a turn started only by notices (a work session report or alert, a watched job's line) answers none of your messages, and its text is not posted: Cataly tells you with its tool, in the room the matter belongs to. |
 | `eval` | string | `"on"` | `on`, `ask`, `deny` | Cataly's OMP `eval` tool (browser and computer use). `on`: offered, and it asks only when your OMP approval settings ask. `ask`: offered, and every cell waits for your approval. `deny`: hidden and refused. Applies after a hub restart. See [`[sessions]`](#sessions) for what each sets and the risk. |
 | `stop_words` | list of strings | `[]` (off) | at most 16, each 1–32 characters on one line; matched whole, ignoring case and surrounding blanks | A message of yours that is exactly one of these, with no file, stops the turn under way instead of reaching anyone: in a work session's thread that work session's, elsewhere Cataly's. It is not handed on, it is taken once however often the messenger delivers it, and a reply says what was stopped or that nothing was running. It stops only a turn that was already running when you sent it (one waiting on a question or approval included), and only when it reaches Cataly less than a minute after you sent it, also when it comes late over a lost connection; a turn that started after you sent it (after a restart, for one), or a stop that comes over a minute late, stops nothing, and the reply asks you to send it again. A session in a terminal (`runtime = "tern"`) is not stopped this way; stop it at its terminal. Nothing else is stripped: on Telegram `/stop@your_bot` is not `/stop`. Stopping keeps the conversation; it ends only the turn under way. |
+| `promise_jev` | boolean | `false` | | Use Jev to decide which time, delay, repeat, or work condition in an answer is a promise. See [promise classification](#promise-classification). |
 
-**Per Discord category.** A `[cataly.categories.<id>]` table, keyed by a Discord category's ID,
-sets `work_threads` for the work-session threads whose channel is in that category; a forum post
-counts in the forum's category. Threads in any other category, outside a category, in a DM, or on
-Telegram or Slack follow `[cataly] work_threads`. With one research category taken by its work
-sessions and Cataly taking every other work thread:
+Memory normally follows [`[sessions]`](#sessions). `worker_memory = true` selects a different store
+for Cataly chat, in `cataly-worker-memory/` under the OMP agent directory where the bridge is
+installed. It is private, outside the Cataly state and home backup, and scoped by project. This
+store uses text search only: no embeddings or model-backed memory extraction. Your normal OMP
+memory store and Harrier settings are not changed. Turn `worker_memory` off and restart the hub
+to return to the normal store; the isolated worker memories are not copied into it.
 
-```toml
-[cataly]
-model = "anthropic/claude-sonnet-4-5"
-work_threads = "cataly"
-
-[cataly.categories.100000000000000050]
-work_threads = "work"
-```
-
-Everything `work_threads` decides (who takes your messages, whether reports and last words post
-in the thread or wake Cataly, which alerts Cataly hears, where Cataly's answer to the starting
-message goes) follows the thread's category. The hub reads a room's category from Discord only
-while some category sets `work_threads`, and keeps it for 10 minutes: a channel moved to another
-category counts there within that time. When Discord cannot be read, the category read before is
-kept; a room never read follows `[cataly]`. 0.2.16 and earlier refuse a config with
-`[cataly.categories]` (an unknown setting): remove it before rolling back.
-
-`answer_work = "<key>"` in the same table hands that category's messages to a work session
-instead of Cataly: each message of yours in a channel of the category, or in a thread there that
-no work session owns, goes to the open headless work session `<key>` on this machine (open it yourself,
-with the model you want answering there). The final message of the turn the message is the latest
-request of is read whole from the session's file and posted in the room the message came from,
-split into parts as Cataly's own answers are, also when the turn made a report. A message that
-waits (the work session is in a dialog, or busy) goes with the turn that takes it in. When one
-turn takes in messages from several rooms (its own thread included), its final message answers
-the newest one; a turn that ends without a final message answers none of them. When OMP starts
-another turn for a background result, that turn follows the work session's usual posting rules.
-The messages are kept in the store until their answer is posted: an answer whose post a hub restart cut short is
-posted after the restart, and a turn the restart cut short answers nothing (the next turn, started
-by anything else, answers where its words always go). These messages owe no reply from Cataly: no
-reminder comes when the work session stays silent, and one not taken in within a day is
-forgotten. A stop word in such a room stops the work session's turn. While `<key>` is not open,
-is closing, runs on a worker, or uses the Tern runtime, Cataly takes the messages as before.
-Tern's turn events do not identify their end in the session file. Messages in a work session's
-thread follow `work_threads`, never `answer_work`.
-
-```toml
-[cataly.categories.100000000000000050]
-work_threads = "work"
-answer_work = "research-desk"
-```
-
-Memory uses your OMP `memory.backend` setting; Cataly does not enable a backend for you. Fixed
-facts belong in `instructions`. At the first updated hub start, an existing `profile.md` is
+Fixed facts belong in `instructions`. At the first updated hub start, an existing `profile.md` is
 copied there once, preserving its original bytes and archives. If no file was configured,
 Cataly creates a private `lead-instructions.md` in its state directory and adds its absolute path
 to whichever section configures Cataly (`[cataly]` in a new file). Later edits to that file remain
@@ -528,6 +499,29 @@ Starting and resuming Cataly. These limits are fixed, not settings:
   and confirm only those found in their original transcript. The shell's administrative commands
   stay restricted. `relay.recover` can reopen one room held for a legacy uncertainty or
   transcript search failure, without replaying its message; it releases no other hold.
+
+### Promise classification
+
+By default Cataly reads its posted answers with local rules in Korean and English. Set
+`[cataly] promise_jev = true`, include `TYPESAFE_API_KEY` in `[sessions] credentials`, and set
+that environment variable for the hub to opt in to the [TypeSafe System One API]. The API call can
+incur charges. Cataly sends at most 20 masked candidate sentences of up to 200 characters each,
+and asks whether each time, period, or work condition in them is a follow-up promise. It sends no
+files, conversation history, or separate metadata identifying the owner or work session.
+The request includes the posting time and UTC offset, computed schedule cues, and the candidate
+sentences themselves, not just the times. Cataly masks known secrets, Basic and Bearer header
+values and URL credentials such as `scheme://user:pass@host`. Masking does not anonymize prose:
+names, project details or other private text in those sentences may still be sent. Leave this
+option off unless you want to share that text with TypeSafe. Other lines stay local. Cataly
+computes the schedule from the answer. If Jev is off, unavailable, or returns an invalid result,
+Cataly uses the local rules. The rules also cover candidates outside those limits. The rules do
+not reconsider a valid "no" from Jev, so a model that answers "no" to every candidate it reads
+creates no watch for those sentences while the setting stays on. These checks
+do not delay the answer. After creating one or more
+watches, Cataly posts one short confirmation in the actual room of that answer. If a send has an
+uncertain outcome, Cataly does not send the confirmation again.
+
+[TypeSafe System One API]: https://docs.typesafe.ai/api/system-one
 
 ## `[fallback]` (moving to OMP)
 
@@ -657,17 +651,17 @@ facts = true
 
 `[voice]` is the Discord voice assistant. It is off unless `enabled = true`; while off, its other
 keys are not read, but a key that is not in the table below is an error at load time either way.
-When enabled, a missing or invalid voice key turns voice off and names the
+When enabled, a missing or invalid setting turns voice off and names the
 field, but the rest of the configuration still applies. A build without the `voice` feature refuses
 `enabled = true` the same way. Voice also needs `[discord] guild` and `[discord] owner`.
 
-The bot joins `voice_channel` when you join it and leaves when you leave. At hub start, after
-an update, or after you ask Cataly to restart voice, it joins only if the Gateway shows you there; otherwise
-it waits for you. Silence closes only the paid provider session: while you remain in the channel,
-the bot stays connected so your next speech can wake it. Holds and minute and spending caps still
-govern whether a paid session can start.
+For `openai` and `gemini`, the bot joins `voice_channel` when you join it and leaves when you leave.
+At hub start, after an update, or after you ask Cataly to restart voice, it joins only if the Gateway
+shows you there; otherwise it waits for you. Silence closes only the paid provider session: while
+you remain in the channel, the bot stays connected so your next speech can wake it. Holds and minute
+and spending caps still govern whether a paid session can start.
 
-Two providers can carry the call, chosen with `provider`:
+Three providers can carry the call, chosen with `provider`:
 
 - `openai` (the default): OpenAI's GPT-Live. The speech model hands facts, status and work to a
   backend model (`backend_model`), which calls the tools. Speech is billed by the minute; the
@@ -680,8 +674,29 @@ Two providers can carry the call, chosen with `provider`:
   connection without a break, and a sliding context window lets a call outlast Gemini's
   15-minute audio session limit. Gemini runs over `websocket` only. The key in `key_file` is a
   Gemini API key from Google AI Studio.
+- `codex`: signed-in Codex subscription voice on Windows, Linux and macOS. Speech is realtime over WebRTC at the fixed
+  ChatGPT Codex endpoint. The default voice is `cove`. Sign in to the Codex CLI with your ChatGPT
+  account (`codex login`, not API-key login) as the OS user that runs the hub. Cataly uses the
+  managed login at call start; do not copy credentials into Cataly, Discord, or a key file.
+  On Windows, use a native CLI such as `%USERPROFILE%\.local\bin\codex.exe` or the native
+  x64 binary in the default global npm installation. Cataly does not execute `codex.cmd`
+  or search the current project for a login helper.
+  Signing in does not grant realtime entitlement. A rejected or unavailable subscription call
+  does not retry on an API key. Cataly applies the local daily and total minute limits but does
+  not estimate USD; the account's own entitlements and usage limits also apply.
 
-Keys only one provider takes are an error with the other: `backend_model`, `backend_prices`,
+**Using Codex subscription voice.** As the configured Discord owner, join the configured voice
+channel and send `/voice start` in the configured text channel for conversation, briefings, and Q&A. When
+available, ask for a live briefing on work status. Send `/voice start work` instead to let the
+call send spoken instructions to the existing Cataly lead. Start an instruction with
+“Cataly task” or “카탈리 작업 지시,” followed by the work itself. Cataly accepts the task only when
+the delegation matches the completed transcript of that utterance. No extra text confirmation
+is needed for dispatch. Speech cannot grant work approvals that require written confirmation.
+Work results follow Cataly's normal Discord text route; subscription voice does not read them back
+automatically. `/voice stop`, loss of the owner's presence, or another participant joining ends the
+call. The bot does not start a subscription call on voice-channel join alone.
+
+Keys only one API provider takes are an error with the other: `backend_model`, `backend_prices`,
 `reasoning_effort`, `delegation` and `speech_price_per_minute` are OpenAI's, `live_prices` is
 Gemini's.
 
@@ -695,14 +710,18 @@ say. The key in `key_file` is the gateway's key. Gemini model names take no `pro
 With a gateway `api_base`, the key and the voice transcript (up to 6000 characters, in the first
 backend request of each delegation) go to that third party.
 
-When the key is ready, the first Discord setup previews the call costs and enables voice when
-you apply the changes. `cataly setup --voice on` does the same for an existing installation.
-Both fill only missing keys; a later run changes only what a voice flag names:
+When an API key is ready, the first Discord setup previews the call costs and enables voice when
+you apply the changes. `cataly setup --voice on` does the same for an existing installation. Use
+`cataly setup --voice on --voice-provider codex` to select the subscription explicitly. Setup
+previews the login requirement and local minute limits for Codex; it does not open a provider call
+or verify the account's entitlement. Setup fills only missing keys unless you change providers;
+a later run changes only what a voice flag names:
 
-- `provider`: `gemini` with `--voice-provider gemini`; OpenAI otherwise. Naming the other provider
-  while voice is on (`--voice-provider openai|gemini`) replaces the models, voice and prices with
-  that provider's starting values and removes the keys only the old provider takes, `api_base`
-  included; channels, caps and the key file stay.
+- `provider`: the file's current provider, or `openai` if not set. Naming another provider while
+  voice is on (`--voice-provider openai|gemini|codex`) keeps channels and local minute limits,
+  replaces provider defaults and removes incompatible settings, including `api_base`. A switch
+  between OpenAI and Gemini keeps the USD cap and key file path; a switch to Codex removes those
+  settings but does not delete any key file on disk.
 - `voice_channel`: the voice channel `--voice-channel <id|name>` names (a name that does not exist
   is created), else the server's only voice channel, else the one named `General` or `일반`, else a
   voice channel `Cataly`, found or created.
@@ -721,17 +740,18 @@ Both fill only missing keys; a later run changes only what a voice flag names:
   The prices only feed the spending cap's estimate, and they are yours to check and correct in
   the file.
 - `zone`: the system's time zone.
-- `daily_minutes = 30` and `spending_cap_usd = 3.0`, or what `--voice-daily-minutes` and
-  `--voice-cap-usd` say.
-- `key_file`: the file `--voice-key-file` names, else `secrets/voice-key` when it exists. Cataly
-  does not look for a key OMP stores: OMP keeps provider keys in its own credential store and has
-  no public command that names a key file without reading the key. If the default key is missing,
-  first setup leaves voice off and finishes the rest. Save the key (`chmod 600`), then run
-  `cataly setup --voice on`. Explicitly enabling voice without a private key stops setup.
+- `daily_minutes = 30`, or what `--voice-daily-minutes` says. For API providers only,
+  `spending_cap_usd = 3.0` unless `--voice-cap-usd` says otherwise.
+- `key_file` (API providers only): the file `--voice-key-file` names, else `secrets/voice-key` when
+  it exists. Cataly does not look for a key OMP stores: OMP keeps provider keys in its own credential
+  store and has no public command that names a key file without reading the key. If the default key
+  is missing, first setup leaves API voice off and finishes the rest. Save the key (`chmod 600`),
+  then run `cataly setup --voice on`. Explicitly enabling an API provider without a private key stops
+  setup.
 
-The summary says plainly that calls cost money on your OpenAI or Gemini key and shows the caps. On
-yes setup creates the voice channel if one is to be made, checks that voice would start with what
-it wrote, and asks a running hub to reload.
+The summary distinguishes API billing from signed-in Codex usage and shows the applicable caps. On
+yes setup creates the voice channel if one is to be made, validates what it wrote, and asks a running
+hub to reload.
 
 Before it enables voice (or moves it with `--voice-channel`), setup reads the bot's permissions
 in the chosen voice channel: its roles, then the channel's overwrites. An overwrite may grant
@@ -743,17 +763,17 @@ updates its role's permissions).
 | Key | Type | Default | Allowed | What it does |
 |---|---|---|---|---|
 | `enabled` | boolean | `false` | | Turns voice on. |
-| `provider` | string | `"openai"` | `openai`, `gemini` | Who runs the speech session. |
+| `provider` | string | `"openai"` | `openai`, `gemini`, `codex` | Who runs the speech session. |
 | `voice_channel` | string | **required** | Discord ID | Voice channel to join while you are there. |
 | `text_channel` | string | **required** | Discord ID | Text channel for the call's text. |
-| `speech_model` | string | **required** | 1–64 letters, digits, `.`, `-`, `_`; with OpenAI also `provider/model` | Realtime speech model. |
+| `speech_model` | string | **required** with OpenAI and Gemini | 1–64 letters, digits, `.`, `-`, `_`; with OpenAI also `provider/model` | Realtime speech model (API only). |
 | `backend_model` | string | **required** with OpenAI | as `speech_model` | Model that answers (OpenAI only). |
-| `summary_model` | string | **required** | as `speech_model` | Model that summarises. |
-| `voice` | string | **required** | 1–64 letters, digits, `.`, `-`, `_` | Voice name. |
+| `summary_model` | string | **required** with OpenAI and Gemini | as `speech_model` | Model that summarises (API only). |
+| `voice` | string | `"cove"` with Codex; **required** with OpenAI and Gemini | 1–64 letters, digits, `.`, `-`, `_` | Voice name. |
 | `backend_prices` | table | **required** with OpenAI | `input`, `cached_input`, `cache_write`, `output`: USD per million tokens, 0 or more, all required | Prices of the backend model, for the spending cap (OpenAI only). |
 | `live_prices` | table | **required** with Gemini | `text_input`, `audio_input`, `text_output`, `audio_output`: USD per million tokens, 0 or more, all required | Prices of the speech model's tokens, for the spending cap (Gemini only). |
-| `summary_prices` | table | **required** | `input`, `cached_input`, `cache_write`, `output` as above | Prices of the summary model. |
-| `search_price` | number | **required** | USD, 0 or more | Price of one web search (with Gemini, of one Google Search query). |
+| `summary_prices` | table | **required** with OpenAI and Gemini | `input`, `cached_input`, `cache_write`, `output` as above | Prices of the summary model (API only). |
+| `search_price` | number | **required** with OpenAI and Gemini | USD, 0 or more | Price of one web search (with Gemini, of one Google Search query; API only). |
 | `speech_price_per_minute` | number | none | USD, 0 or more | Price of speech per minute (OpenAI only). |
 | `reasoning_effort` | string | `"low"` | `minimal`, `low`, `medium`, `high` | Reasoning effort of the backend model (OpenAI only). |
 | `delegation` | string | `"responses"` | `responses`, `client` | Who runs the backend model: GPT-Live (`responses`), or voice itself (`client`, for gateways such as Vercel AI Gateway). OpenAI only. |
@@ -761,12 +781,24 @@ updates its role's permissions).
 | `zone` | string | `"UTC"` | IANA zone | Time zone for the daily cap. |
 | `daily_minutes` | integer | `30` | 1–1440 | Call minutes per day. |
 | `total_minutes` | integer | `0` (no total cap) | 0–4294967295 | Call minutes in all. |
-| `spending_cap_usd` | number | `3.0` | above 0 | Spending cap. |
-| `idle_close_seconds` | integer | `120` | 1–3600 | Close the paid session after this much silence, staying in Discord while you are there so speech can wake it. |
+| `spending_cap_usd` | number | `3.0` | above 0 | Spending cap (API only). |
+| `idle_close_seconds` | integer | `120` | 1–3600 | Close the provider session after this much silence. In API modes the bot stays in Discord while you are there so speech can wake it. |
 | `wake_dbfs` | number | `-45.0` | between -120 and 0, exclusive | Sound level that counts as speech. |
-| `transport` | string | `"websocket"` | `websocket`, `webrtc` (OpenAI only) | Connection to the speech provider. |
-| `api_base` | string | `"https://api.openai.com"`, with Gemini `"https://generativelanguage.googleapis.com"` | URL | Speech provider address. |
-| `key_file` | string | `secrets/voice-key` | absolute path | Provider key file. |
+| `transport` | string | `"webrtc"` with Codex, `"websocket"` otherwise | OpenAI: `websocket` or `webrtc`; Gemini: `websocket` only; Codex: `webrtc` only | Connection to the speech provider. |
+| `api_base` | string | `"https://api.openai.com"`, with Gemini `"https://generativelanguage.googleapis.com"` | URL | Speech provider address (API only). |
+| `key_file` | string | `secrets/voice-key` | absolute path | Provider key file (API only). |
+
+For signed-in Codex, a minimal `[voice]` section (in addition to the Discord settings) is:
+
+```toml
+[voice]
+enabled = true
+provider = "codex"
+voice_channel = "100000000000000020"
+text_channel = "100000000000000010"
+```
+
+For Gemini Live:
 
 ```toml
 [voice]
@@ -1384,6 +1416,8 @@ security boundary are described in `docs/design/workers.md`.
 | `name` | string | the section name | The name shown (the tailnet machine name with `tailscale`) |
 | `tailscale` | bool | `false` | `worker doctor` checks the address again with `tailscale ip` |
 | `repos` | list of strings | `[]` | Git origins (normalised to `host/owner/name`): placement evidence and doctor checks |
+| `memory_sync` | boolean | `false` | Enrol newly opened Git work sessions on this worker for project memory transfer to Cataly. Also enable `[cataly] worker_memory`. |
+| `memory_repos` | list of strings | `[]` | Required when `memory_sync` is on. Exact trusted Git origin URLs for memory transfer. |
 | `work` | integer 1-8 | `1` | Remote work sessions at once (`cataly worker add --work <n>`) |
 | `check` | duration 1m-24h | `"10m"` | How often the hub checks the worker while no work session keeps it connected: it connects, reads its versions, OS, load, free memory and disk, and closes the connection again. The panel shows the result; the worker's details button checks at once |
 
@@ -1399,12 +1433,57 @@ worker keeps one bare clone per Git origin under `<root>/repos/` and a worktree 
 of the hub's `[sessions] runtime`; recovery and reopening keep the runtime stored with the session.
 `repos` is placement evidence, not an allow-list.
 
+Only enable memory transfer for workers and repositories you trust to supply text to future
+sessions. The hub compares the full origin URL (including scheme, case, port and suffix) on both
+machines against `memory_repos`. Use HTTPS without credentials or Git SSH (`git@host:owner/repo.git`
+or `ssh://git@host/owner/repo.git`). Changing the origin or removing it from this list stops transfer.
+This checks configuration, not the truth of a worker’s claims or the safety of its text.
+
+With these options on, open a new remote work session from the same Git checkout root that the
+Cataly chat uses. The hub verifies the matching origin and uses the existing worker connection.
+Only explicit project facts from successful built-in `retain` or `learn` calls by the main OMP
+agent are eligible. This includes direct calls and foreground Bash or Eval calls whose native
+completion the bridge can verify. Existing sessions, empty workspaces, look-only sessions,
+automatic retention, subagent writes, and background or unconfirmed calls are excluded.
+
+The worker reports a sequence when it has new eligible facts. Cataly requests a bounded page only
+when both sessions are idle, after queued work and dialogs. The bridge uses the public OMP memory
+API and checks the original tool, record ID and content again before export. Only a single
+project bank is eligible. A record that cannot be verified is never forwarded.
+
+Imported facts carry a bracketed receipt ID in the receiving bank. The hub checks the ID,
+import source and content digest through OMP search if a save reply is lost. If it cannot
+prove that a save committed, it holds the import without repeating the write.
+Logs record counts or receipt IDs, not the fact text. The receiving bank is
+local and text-only; enabling sync does not modify Harrier or the ordinary OMP bank. Cataly never
+reconnects a worker or wakes chat solely for memory transfer.
+
+```toml
+[sessions]
+memory_backend = "mnemopi"
+
+[cataly]
+model = "anthropic/claude-sonnet-4-5"
+cwd = "/home/owner/my-repo"
+worker_memory = true
+
+[workers.build-box]
+destination = "dev@build-box"
+memory_sync = true
+memory_repos = ["https://github.com/owner/my-repo.git"]
+```
+
+Restart the hub to select the receiving bank and enrol a new work session. If you turn either
+option off, future transfers stop after configuration reload. Restart the hub to have chat use its
+ordinary OMP bank again. Neither change moves or deletes existing memory.
+
 For work without a checkout, pass `"workspace": "empty"` and an explicit `worker` name, and omit
 `cwd` and `worktree`. Cataly ignores `[work] cwd` for this open and starts OMP in
 `<root>/lanes/<key>/work` on the worker. The directory, its files and the exact OMP session are
-kept when the work session closes, and reopening resumes them there. The worker's state
-filesystem must support user extended attributes (`user.*` xattrs) on directories; the open fails
-with that reason otherwise. Proof commands run in that directory on the worker. Run
+kept when the work session closes, and reopening resumes them there. On Unix, the worker's state
+filesystem must support user extended attributes (`user.*` xattrs) on directories. On Windows,
+use a private local NTFS directory with directory streams and stable file IDs.
+Proof commands run in that directory on the worker. Run
 `cataly worker update <name>` from the hub if the worker reports that it lacks empty workspace
 support.
 

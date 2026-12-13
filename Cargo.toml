@@ -24,7 +24,7 @@ print_stdout = "deny"
 
 [package]
 name = "cataly"
-version = "0.2.16"
+version = "0.2.17"
 description = "Cataly hub, CLI and job engine"
 edition.workspace = true
 rust-version.workspace = true
@@ -117,20 +117,38 @@ codegen-units = 1
 lto = "fat"
 strip = "symbols"
 
-# The hub and CLI mostly coordinate subprocesses, I/O and SQL. Keep their release code as small
-# as it goes without changing the optimization level of dependencies, including the real-time
-# voice crate (`"z"` against `"s"`: 1.18 MB less, docs/measurements.md).
+# Optimize the hub's data formats, pattern matching and network stack for size. Keep the
+# real-time voice codecs, cryptography primitives and SQLite at their own settings.
+[profile.release.package]
+bytes.opt-level = "z"
+http.opt-level = "z"
+http-body-util.opt-level = "z"
+httparse.opt-level = "z"
+hyper.opt-level = "z"
+hyper-util.opt-level = "z"
+jiff.opt-level = "z"
+jiff-core.opt-level = "z"
+memchr.opt-level = "z"
+regex.opt-level = "z"
+regex-automata.opt-level = "z"
+regex-syntax.opt-level = "z"
+rusqlite.opt-level = "z"
+rustls.opt-level = "z"
+rustls-webpki.opt-level = "z"
+serde_core.opt-level = "z"
+serde_json.opt-level = "z"
+tokio.opt-level = "z"
+toml.opt-level = "z"
+toml_parser.opt-level = "z"
+tungstenite.opt-level = "z"
+winnow.opt-level = "z"
+zip.opt-level = "z"
+zlib-rs.opt-level = "z"
+
 [profile.release.package.cataly]
 opt-level = "z"
 # Cargo 1.100 does not inherit the top-level strip setting in this package override.
 strip = "symbols"
-
-# These crates parse the owner's configuration, including the spans used to edit a lead model.
-[profile.release.package.toml]
-opt-level = "s"
-
-[profile.release.package.toml_parser]
-opt-level = "s"
 
 # Size-optimize the bundled SQLite C code without changing its features or durability settings.
 [profile.release.package.libsqlite3-sys]

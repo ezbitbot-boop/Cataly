@@ -11,6 +11,7 @@ pub(crate) mod discord;
 pub(crate) mod http;
 pub(crate) mod intake;
 pub(crate) mod pipeline;
+pub(crate) mod promise;
 pub(crate) mod slack;
 pub(crate) mod stop;
 pub(crate) mod superkit;
@@ -95,7 +96,7 @@ pub(crate) trait Relay: Send + Sync + 'static {
 
     /// The answer text as the parts this platform takes (outgoing checks applied, tables rendered,
     /// split at its limit), or why it cannot be posted.
-    fn parts(&self, text: &str) -> Result<Vec<String>, String>;
+    fn parts(&self, text: &str) -> Result<Vec<text::SplitPart>, String>;
 
     /// The deterministic nonce of part `index` of the reply to `source` in `room`.
     fn nonce(&self, room: &str, source: &str, index: usize) -> String;
@@ -191,7 +192,7 @@ pub(crate) trait Relay: Send + Sync + 'static {
 /// so the code that makes them is built once for every relay ([`pipeline::Core`]). Each call is
 /// the [`Relay`] method of the same name.
 pub(crate) trait AnyRelay: Send + Sync {
-    fn parts(&self, text: &str) -> Result<Vec<String>, String>;
+    fn parts(&self, text: &str) -> Result<Vec<text::SplitPart>, String>;
 
     fn nonce(&self, room: &str, source: &str, index: usize) -> String;
 
@@ -229,7 +230,7 @@ pub(crate) trait AnyRelay: Send + Sync {
 }
 
 impl<R: Relay> AnyRelay for R {
-    fn parts(&self, text: &str) -> Result<Vec<String>, String> {
+    fn parts(&self, text: &str) -> Result<Vec<text::SplitPart>, String> {
         Relay::parts(self, text)
     }
 

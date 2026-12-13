@@ -5,6 +5,7 @@ use super::{Hiding, Role, SettingValue, Tool};
 
 const ALL: &[Role] = &[Role::Lead, Role::Lane, Role::Subagent, Role::LookOnly];
 const LANES: &[Role] = &[Role::Lane, Role::Subagent, Role::LookOnly];
+const MEMORY_ROLES: &[Role] = &[Role::Lead, Role::Lane, Role::Subagent];
 
 macro_rules! off {
     ($key:literal) => {
@@ -132,26 +133,38 @@ pub(crate) const STOCK: &[Tool] = &[
         "optional context management",
         off!("compaction.experimentalContextManagement")
     ),
-    tool!(
-        "retain",
-        "optional owner memory backend",
-        Hiding::Features(&[("memory.backend", SettingValue::Text("off"))])
-    ),
-    tool!(
-        "recall",
-        "optional owner memory backend",
-        Hiding::Features(&[("memory.backend", SettingValue::Text("off"))])
-    ),
-    tool!(
-        "reflect",
-        "optional owner memory backend",
-        Hiding::Features(&[("memory.backend", SettingValue::Text("off"))])
-    ),
-    tool!(
-        "memory_edit",
-        "optional memory maintenance",
-        Hiding::Features(&[("memory.backend", SettingValue::Text("off"))])
-    ),
+    Tool {
+        offered_in: MEMORY_ROLES,
+        ..tool!(
+            "retain",
+            "optional owner memory backend",
+            Hiding::Features(&[("memory.backend", SettingValue::Text("off"))])
+        )
+    },
+    Tool {
+        offered_in: MEMORY_ROLES,
+        ..tool!(
+            "recall",
+            "optional owner memory backend",
+            Hiding::Features(&[("memory.backend", SettingValue::Text("off"))])
+        )
+    },
+    Tool {
+        offered_in: MEMORY_ROLES,
+        ..tool!(
+            "reflect",
+            "optional owner memory backend",
+            Hiding::Features(&[("memory.backend", SettingValue::Text("off"))])
+        )
+    },
+    Tool {
+        offered_in: MEMORY_ROLES,
+        ..tool!(
+            "memory_edit",
+            "optional memory maintenance",
+            Hiding::Features(&[("memory.backend", SettingValue::Text("off"))])
+        )
+    },
     tool!(
         "learn",
         "optional owner learning",

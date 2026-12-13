@@ -103,6 +103,8 @@ pub enum Provider {
         /// The speech model's token prices.
         live_prices: LivePrices,
     },
+    /// Realtime audio through the `ChatGPT` subscription of the signed-in Codex CLI.
+    Codex,
 }
 
 impl Provider {
@@ -112,15 +114,17 @@ impl Provider {
         match self {
             Self::OpenAi { .. } => "openai",
             Self::Gemini { .. } => "gemini",
+            Self::Codex => "codex",
         }
     }
 
     /// The HTTP header that carries the provider key, with its value.
     #[must_use]
-    pub fn auth(&self, key: &str) -> (&'static str, String) {
+    pub fn auth(&self, key: &str) -> Option<(&'static str, String)> {
         match self {
-            Self::OpenAi { .. } => ("authorization", format!("Bearer {key}")),
-            Self::Gemini { .. } => ("x-goog-api-key", key.to_string()),
+            Self::OpenAi { .. } => Some(("authorization", format!("Bearer {key}"))),
+            Self::Gemini { .. } => Some(("x-goog-api-key", key.to_string())),
+            Self::Codex => None,
         }
     }
 }

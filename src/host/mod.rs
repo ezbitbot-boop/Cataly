@@ -540,6 +540,14 @@ impl Snapshot {
         self.status == Status::Idle && !self.background_pending
     }
 
+    pub(crate) fn idle_for_memory(&self) -> bool {
+        self.fresh
+            && self.settled_idle()
+            && self.dialogs.is_empty()
+            && self.stop.is_none()
+            && self.takes_input()
+    }
+
     /// Whether a turn runs or waits on a dialog, as OMP's events and readbacks show it: a turn start
     /// not read back as idle since (its readback may be stale meanwhile), a working readback, or an
     /// open dialog. A fault or a stop ends it. A status that is merely not idle (a goal blocked by

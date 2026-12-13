@@ -29,7 +29,8 @@ const DESCRIPTION: &str = "Cataly's records and watches. op is one of: answer (m
     opened, not on Slack; attach?: 1 to 10 files, 24 MiB together, from your working directory or an open work session's, \
     named by path or by a report-file reference from a held report; posted after the text as Discord attachments, \
     only on Discord and only when message is the owner's own words; \
-    id?: only the ID a timer.fired event names for that message, so each occurrence's follow-up posts once): \
+    id?: only the ID a timer.fired or promise.due event names for that message, so each occurrence's \
+    follow-up posts once): \
     posts your answer to that owner message like an automatic answer (split, into the thread started from \
     it if any) and settles it; later calls for the same message post follow-ups. A repeat with the same text posts \
     only what is missing, where it went (naming another room is refused): after \"still being posted by itself\" it \
@@ -41,7 +42,12 @@ const DESCRIPTION: &str = "Cataly's records and watches. op is one of: answer (m
     timers, timer.set (name, text: your note to yourself, at: an instant with its offset or a delay such as 20m, \
     or cron with zone for a repeating one; message?: the owner message it answers, kept answerable while the timer \
     lasts): at that time text comes back to you as [event timer.fired] and wakes you; act on it, and answer the \
-    owner with op answer on that message with the id the event names; timer.cancel (name); \
+    owner with op answer on that message with the id the event names; timer.cancel (name, \
+    reason?: needed to cancel a timer that answers an owner message while nothing was posted there \
+    since it was set; post your result there first instead). Cataly sends [event promise.due] when an \
+    answer's promised follow-up is missing from its room: post it with the id the event names. \
+    promise.end (message: the owner \
+    message): ends its watches and the room's repeat when the owner no longer needs them (tell him too). \
     decisions (the open ones on the decisions board, when [decisions] is set), decision.open (key, title, text: a short summary of what \
     he must decide, message: an existing discord:<room>/<message> it links, such as the owner message you asked it in answer to; \
     room?: discord:<room> where you asked it, if elsewhere; it must be watched by Discord intake): one message per decision, \
@@ -70,7 +76,8 @@ const DESCRIPTION: &str = "Cataly's records and watches. op is one of: answer (m
     message), persona.set (name?: a name his message says, text?: whole sentences or whole lines of personality copied word for word from his message, not a fragment; at least one; message), \
     avatar.set (message: his message with one JPEG, PNG or GIF image attached; you name no address), \
     worker.add (host, name?, host_key?, repo?, work?, tailscale?, message), omp.reset (reset?: without it \
-    lists the saved resets; with it spends that one, once per owner message, only when the owner named it; message). \
+    lists saved resets; use a listed provider/numeric ID only for an account the owner explicitly included. \
+    Respect exclusions, ask about ambiguous names and spend sequentially, once per account per message). \
     superkit.set (enabled: true or false, message: the owner's own standalone request for that setting, \
     e.g. \"Please turn off Superkit for Cataly\" or \"카탈리 슈퍼킷 켜 줘\"; no target argument): sets managed \
     Superkit for future Cataly-hosted OMP starts, once per owner message; leaves running sessions alone. \
@@ -206,8 +213,19 @@ pub(crate) async fn call(hub: &Arc<Hub>, input: &Value) -> Result<String, String
         "job.start" => hub.streams.start(input).await,
         "job.stop" => hub.streams.stop(p::NAME.need(input, 64, true)?).await,
         "timers" => hub.timers.list().await,
+        "promise.end" => {
+            crate::relay::promise::end(&hub.store, p::MESSAGE.need(input, 400, true)?.trim()).await
+        }
         "timer.set" => hub.timers.set(input).await,
-        "timer.cancel" => hub.timers.cancel(p::NAME.need(input, 64, true)?).await,
+        "timer.cancel" => {
+            let reason = p::REASON
+                .text(input)
+                .map(str::trim)
+                .filter(|r| !r.is_empty());
+            hub.timers
+                .cancel(p::NAME.need(input, 64, true)?, reason)
+                .await
+        }
         "decisions" | "decision.open" | "decision.close" => hub.decisions.op(op, input).await,
         "job.run" => {
             let name = p::NAME.need(input, 64, true)?.to_string();
@@ -357,7 +375,7 @@ async fn answer(hub: &Hub, input: &Value, restart_result: bool) -> Result<String
     let (relay, room, message) = super::owner::cited(reference.trim()).ok_or(
         "message: the owner message as <relay>:<room>/<message> (the [<relay> <room>/<message>] tag of the request)",
     )?;
-    let to = p::ROOM.text(input);
+    let mut to = p::ROOM.text(input);
     if restart_result && to.is_some() {
         return Err("the restart result uses the acknowledgment's destination: omit room".into());
     }
@@ -367,9 +385,22 @@ async fn answer(hub: &Hub, input: &Value, restart_result: bool) -> Result<String
     if restart_result && id_given {
         return Err("the restart result is posted once by itself: omit id".into());
     }
-    if id_given {
+    let bound = if id_given {
         let reference = format!("{relay}:{room}/{message}");
-        super::timers::answer_id(&hub.store, occurrence.unwrap_or_default(), &reference).await?;
+        super::timers::answer_id(&hub.store, occurrence.unwrap_or_default(), &reference).await?
+    } else {
+        None
+    };
+    // A promise's follow-up belongs in the room the promise was made in: refused before anything
+    // is stored, so a wrong room cannot use up the occurrence. Slack posts every answer in the
+    // request's thread and refuses other rooms itself.
+    if let Some(bound) = bound.as_deref().filter(|_| relay != "slack") {
+        if to.is_some_and(|to| to != bound) {
+            return Err(format!(
+                "room: the follow-up this id names goes to {bound}, where it was promised; nothing posted"
+            ));
+        }
+        to = Some(bound);
     }
     let named = p::ATTACH.list(input);
     let files = if named.is_empty() {

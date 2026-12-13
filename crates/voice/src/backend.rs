@@ -90,10 +90,13 @@ pub(crate) async fn step<H: VoiceHost>(
     delegation: String,
     body: Value,
 ) -> StepDone {
-    let result = match Endpoint::parse(&settings.api_base) {
-        Err(e) => Err(e),
-        Ok(endpoint) => {
-            let (header, value) = settings.provider.auth(key);
+    let result = match (
+        Endpoint::parse(&settings.api_base),
+        settings.provider.auth(key),
+    ) {
+        (Err(e), _) => Err(e),
+        (_, None) => Err("this voice provider has no Responses API backend".into()),
+        (Ok(endpoint), Some((header, value))) => {
             match host
                 .post_json(
                     &endpoint.url("/v1/responses"),

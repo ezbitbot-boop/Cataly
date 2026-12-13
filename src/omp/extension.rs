@@ -12,6 +12,8 @@ use std::sync::LazyLock;
 
 /// The bridge source as written in the repository.
 const SOURCE: &str = include_str!("../../extension/cataly.ts");
+const WORKER_MEMORY: &str = include_str!("../../extension/worker-memory.ts");
+const WORKER_MEMORY_FILE: &str = "cataly-worker-memory-v1.ts";
 /// The version line of the source, filled in by [`file`] (IR req. 6).
 const VERSION_LINE: &str = "const VERSION = \"0.0.0-source\";";
 /// The link's file name in OMP's extension folder.
@@ -27,6 +29,23 @@ pub(crate) fn file() -> &'static str {
         )
     });
     &FILE
+}
+
+/// Kept out of OMP's auto-discovery path and outside the standalone bridge. The bridge loads
+/// this file only after the authenticated hub enrolls the live session.
+pub(crate) fn worker_memory_module(root: &Path) -> PathBuf {
+    root.join(WORKER_MEMORY_FILE)
+}
+
+pub(crate) fn prepare_worker_memory_module(
+    root: &Path,
+) -> Result<PathBuf, crate::sys::fs::FsError> {
+    let path = worker_memory_module(root);
+    if crate::sys::fs::read_private(&path, 64 * 1024)?.as_deref() != Some(WORKER_MEMORY.as_bytes())
+    {
+        crate::sys::fs::write_atomic(&path, WORKER_MEMORY.as_bytes())?;
+    }
+    Ok(path)
 }
 
 /// OMP's agent directory, resolved as OMP resolves it: `PI_CODING_AGENT_DIR` when set, else

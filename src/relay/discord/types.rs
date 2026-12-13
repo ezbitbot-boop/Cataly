@@ -5,6 +5,7 @@
 use serde_json::Value;
 
 use super::Snowflake;
+use super::tap::{OwnerVoiceCommand, VoiceCommand};
 use crate::relay::{Inbound, superkit::Command};
 
 /// Discord's voice-message flag (bit 13).
@@ -85,6 +86,46 @@ pub(crate) fn gate(raw: &Value, owner: Snowflake) -> Gate {
         }
         _ => Gate::NoContent,
     }
+}
+
+/// Classifies command text after the normal owner gate. History and edited content can be
+/// recognized and skipped, but never carry an action.
+pub(super) fn voice_command(
+    raw: &Value,
+    owner: Snowflake,
+    live: bool,
+) -> Option<OwnerVoiceCommand> {
+    let content = text_of(raw, "content")?;
+    let cmd = match content.trim() {
+        "/voice start" => VoiceCommand::Start { work: false },
+        "/voice start work" => VoiceCommand::Start { work: true },
+        "/voice stop" => VoiceCommand::Stop,
+        _ => return None,
+    };
+    let (message, room) = ids(raw)?;
+    let guild = id_of(raw.get("guild_id"));
+    let clean = |key| raw.get(key).is_none_or(Value::is_null);
+    let empty = |key| {
+        raw.get(key)
+            .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
+    };
+    let action = (live
+        && guild.is_some()
+        && content == content.trim()
+        && raw["type"].as_u64() == Some(0)
+        && clean("edited_timestamp")
+        && clean("message_reference")
+        && clean("referenced_message")
+        && empty("attachments")
+        && empty("message_snapshots"))
+    .then_some(cmd);
+    Some(OwnerVoiceCommand {
+        guild,
+        room,
+        owner,
+        message,
+        action,
+    })
 }
 
 /// A CDN URL without its expiring signature parameters (`ex`, `is`, `hm`).
@@ -426,6 +467,30 @@ mod tests {
         assert_eq!(gate(&msg(&json!({"content": "  "})), owner()), Gate::Pass);
         let no_content = json!({"id": "100", "channel_id": "7", "type": 0, "author": {"id": "42"}});
         assert_eq!(gate(&no_content, owner()), Gate::NoContent);
+    }
+
+    #[test]
+    fn voice_control_is_exact_and_needs_live_guild_provenance() {
+        let live = msg(&json!({"guild_id": "8", "content": "/voice start work"}));
+        assert_eq!(
+            voice_command(&live, owner(), true).unwrap().action,
+            Some(VoiceCommand::Start { work: true })
+        );
+        assert_eq!(voice_command(&live, owner(), false).unwrap().action, None);
+        for (key, value) in [
+            ("edited_timestamp", json!("2026-01-01T00:00:01Z")),
+            ("guild_id", Value::Null),
+            ("content", json!(" /voice start work")),
+            ("message_reference", json!({"message_id": "3"})),
+            ("attachments", json!([{"filename": "other"}])),
+        ] {
+            let mut not_a_control = live.clone();
+            not_a_control[key] = value;
+            assert_eq!(
+                voice_command(&not_a_control, owner(), true).unwrap().action,
+                None
+            );
+        }
     }
 
     #[test]

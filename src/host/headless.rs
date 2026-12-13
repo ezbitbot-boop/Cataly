@@ -588,7 +588,7 @@ impl Headless {
         };
         // The pins come from the very overlay bytes the worker gets.
         let overlay_bytes = read(&overlay)?;
-        let pins = crate::omp::launch::pins(&overlay_bytes).ok_or_else(|| {
+        let pins = crate::omp::launch::pins(&overlay, &overlay_bytes).ok_or_else(|| {
             refused(format!(
                 "{}: not a complete hosted overlay",
                 overlay.display()
@@ -2705,11 +2705,14 @@ mod tests {
 
     #[test]
     fn worker_env_ends_with_the_policy_pins() {
+        use crate::config::session::MemoryBackend;
         use crate::omp::tools::{Eval, Role as ToolRole};
         for (eval, value) in [(Eval::Deny, "0"), (Eval::Ask, "1"), (Eval::On, "1")] {
             for role in [ToolRole::Lead, ToolRole::Lane] {
-                let overlay = crate::omp::launch::overlay(None, role, eval);
-                let pins = crate::omp::launch::pins(overlay.to_string().as_bytes()).unwrap();
+                let overlay =
+                    crate::omp::launch::overlay(None, role, eval, MemoryBackend::default());
+                let path = crate::omp::launch::overlay_path(Path::new("/state"), role);
+                let pins = crate::omp::launch::pins(&path, overlay.to_string().as_bytes()).unwrap();
                 let env = worker_env("PI_PY=1", pins);
                 let tail: Vec<(&str, &str)> = env[env.len() - 2..]
                     .iter()

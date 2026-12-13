@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::Lanes;
@@ -36,6 +37,50 @@ pub(super) struct Prepared {
     pub(super) dirty: Option<bool>,
     /// `linux-box (Linux x64)`.
     pub(super) machine: String,
+    pub(super) memory_origin: Option<MemoryOrigin>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub(crate) struct MemoryOrigin {
+    pub(crate) project: String,
+    pub(crate) local_cwd: String,
+    destination: String,
+    port: u16,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MemorySource {
+    pub(crate) origin: MemoryOrigin,
+    pub(crate) cwd: String,
+    pub(crate) lane: String,
+    pub(crate) opened_ms: i64,
+}
+
+/// Memory sync only pairs checkout roots. The remote worktree starts at a root even if the
+/// requested local lane directory was a subdirectory, so those opens must not enroll.
+pub(crate) async fn checkout_root(cwd: &Path, project: &str) -> Option<String> {
+    let here = Place::Local;
+    let budget = Duration::from_secs(2);
+    let (ok, root) = git(&here, cwd, &["rev-parse", "--show-toplevel"], budget)
+        .await
+        .ok()?;
+    let actual = std::fs::canonicalize(cwd).ok()?;
+    if !ok || std::fs::canonicalize(root.trim()).ok()? != actual {
+        return None;
+    }
+    let (ok, urls) = git(
+        &here,
+        cwd,
+        &["config", "--local", "--get-all", "remote.origin.url"],
+        budget,
+    )
+    .await
+    .ok()?;
+    let url = urls.trim();
+    if !ok || url != project {
+        return None;
+    }
+    actual.into_os_string().into_string().ok()
 }
 
 impl Prepared {
@@ -283,12 +328,101 @@ impl<R: Runtime> Lanes<R> {
         run(argv.map(str::to_string).to_vec(), clone.clone(), STEP).await?;
         let cwd = stat(&link, &lane).await?.1.unwrap_or_else(|| text(&lane));
         let machine = format!("{worker} ({} {})", capital(&link.hello.os), link.hello.arch);
+        let config = self.cfg();
+        let settings = config
+            .lead
+            .as_ref()
+            .filter(|lead| lead.worker_memory)
+            .and_then(|_| config.workers.get(worker))
+            .filter(|w| w.memory_sync && w.memory_repos.contains(&url));
+        let memory_origin = match settings {
+            Some(w) => checkout_root(&checkout.cwd, &url)
+                .await
+                .map(|local_cwd| MemoryOrigin {
+                    project: url,
+                    local_cwd,
+                    destination: w.destination.clone(),
+                    port: w.port,
+                }),
+            None => None,
+        };
         Ok(Prepared {
             cwd,
             commit,
             dirty: ok.then(|| !status.trim().is_empty()),
             machine,
+            memory_origin,
         })
+    }
+
+    pub(crate) async fn memory_source(&self, handle: &str, worker: &str) -> Option<MemorySource> {
+        let key = self.key_of(handle).await?;
+        let (rec, _) = self.load(&key).await.ok()?;
+        if !rec.open()
+            || rec.handle.as_deref() != Some(handle)
+            || rec.worker.as_deref() != Some(worker)
+            || rec.look_only
+        {
+            return None;
+        }
+        let origin = rec.memory_origin?;
+        let config = self.cfg();
+        if !config.lead.as_ref().is_some_and(|lead| lead.worker_memory) {
+            return None;
+        }
+        let w = config.workers.get(worker)?;
+        if !w.memory_sync
+            || !w.memory_repos.contains(&origin.project)
+            || w.destination != origin.destination
+            || w.port != origin.port
+        {
+            return None;
+        }
+        Some(MemorySource {
+            origin,
+            cwd: rec.cwd,
+            lane: key,
+            opened_ms: rec.opened_ms,
+        })
+    }
+
+    pub(crate) async fn idle_memory_source(
+        &self,
+        source: &MemorySource,
+        handle: &str,
+        worker: &str,
+        session: &str,
+    ) -> Option<u64> {
+        if self.memory_source(handle, worker).await.as_ref() != Some(source) {
+            return None;
+        }
+        let (rec, _) = self.load(&source.lane).await.ok()?;
+        if rec.state != State::Running
+            || rec.lost.is_some()
+            || rec.intent.is_some()
+            || rec.pending_reopen.is_some()
+            || rec.session_id.as_deref() != Some(session)
+            || self.mailbox(&source.lane).unconfirmed().await
+        {
+            return None;
+        }
+        let live = self.session(&source.lane)?;
+        if !live.snapshot().idle_for_memory() {
+            let mut states = live.states();
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                states.wait_for(|s| s.idle_for_memory() || s.stop.is_some()),
+            )
+            .await
+            .ok()?
+            .ok()?;
+        }
+        let snap = live.snapshot();
+        (live.alive()
+            && snap.handle == handle
+            && snap.session_id.as_deref() == Some(session)
+            && snap.idle_for_memory())
+        .then_some(snap.last_event)
     }
 
     /// Whether OMP on `worker` shows the session's lease free; `None` when unknown.

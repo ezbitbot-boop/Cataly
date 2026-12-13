@@ -101,6 +101,9 @@ impl<R: Runtime> Lanes<R> {
                 let prepared = self.prepare_checkout(checkout, &rec.key, &worker).await?;
                 rec.cwd.clone_from(&prepared.cwd);
                 rec.worktrees.push(prepared.cwd.clone());
+                if !rec.look_only {
+                    rec.memory_origin.clone_from(&prepared.memory_origin);
+                }
                 Some(prepared.note())
             }
             (Some(checkout), None) => {

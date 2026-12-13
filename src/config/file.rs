@@ -234,6 +234,17 @@ fn append_setting(text: &str, section: &str, key: &str, rendered: &str) -> Strin
     out
 }
 
+/// Pin the executable without duplicating an inline, dotted or quoted OMP table.
+pub(crate) fn set_omp_path(text: &str, path: &str) -> Result<String, String> {
+    let document = source::document(text)?;
+    let rendered = toml_string(path);
+    let Some(omp) = document.get_ref().get("omp") else {
+        return Ok(append_setting(text, "omp", "path", &rendered));
+    };
+    let settings = omp.get_ref().as_table().ok_or("[omp] must be a table")?;
+    source::set_table_setting(text, settings, omp.span(), "path", &rendered, "path")
+}
+
 /// Writes a setting to the existing `[workers.NAME]`, including a legacy capacity key.
 pub(crate) fn set_worker_setting(
     text: &str,
@@ -528,6 +539,21 @@ mod tests {
             assert_eq!(remaining.workers["other"], configured.workers["other"]);
             assert_eq!(remaining.hub.log_level, configured.hub.log_level);
             assert_eq!(remove_worker_section(&removed, "box.dev").unwrap(), removed);
+        }
+    }
+
+    #[test]
+    fn pinning_omp_keeps_inline_dotted_and_quoted_settings() {
+        for text in [
+            "omp = { path = 'omp' } # keep\n",
+            "omp.path = 'omp' # keep\n",
+            "['omp']\r\n'path' = 'omp' # keep\r\n",
+        ] {
+            let path = r"C:\Program Files\omp.exe";
+            assert_eq!(
+                set_omp_path(text, path).unwrap(),
+                text.replace("= 'omp'", &format!("= {}", toml_string(path)))
+            );
         }
     }
 

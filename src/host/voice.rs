@@ -8,7 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cataly_voice::{
-    Day, Io, LedgerError, Passed, Posted, Reply, StatusPart, StatusRead, VoiceHost,
+    CodexConnection, Day, Io, LedgerError, Passed, Posted, Provider, Reply, StatusPart, StatusRead,
+    VoiceHost,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -27,12 +28,23 @@ use crate::sys::now_ms;
 use hyper::Method;
 use hyper::header::{HeaderName, HeaderValue};
 
+mod codex;
+#[cfg(test)]
+mod result_tests;
+
 /// Ledger rows, one per day in the configured zone (VOICE req. 81).
 const DAY: &str = "voice_day";
 /// The hold (VOICE req. 83), one record.
 const HOLD: &str = "voice_hold";
 /// Lead replies waiting to be spoken (VOICE-17), ids in arrival order.
 const REPLY: &str = "voice_reply";
+/// Only positive proof that no part was created allows another manual result attempt.
+const CODEX_RESULT: &str = "voice_codex_result";
+const RESULT_ATTEMPTED: &str = "{}";
+const RESULT_RETRYABLE: &str = r#"{"retryable":true}"#;
+const RESULT_ALREADY_ATTEMPTED: &str =
+    "a result was already attempted; check the original text channel";
+pub(crate) const CODEX_REQUEST: &str = "v-codex:";
 /// Proof of receipt must arrive within this long (VOICE req. 75).
 const RECEIPT_WITHIN: Duration = Duration::from_secs(10);
 /// How often the receipt is looked at while waiting.
@@ -73,6 +85,58 @@ struct HoldDoc {
 /// The Discord client for the current config.
 pub(crate) type RestNow = Arc<dyn Fn() -> Result<Arc<Rest>, String> + Send + Sync>;
 
+/// Unforgeable, single-use authority for one private Discord call. A detached provider callback
+/// holds this instance, never whichever call the hub happens to be running later.
+pub(crate) struct CodexCall {
+    config: watch::Receiver<Arc<Config>>,
+    started: Arc<Config>,
+    pub(crate) work: bool,
+    stop: watch::Sender<bool>,
+    prefix: String,
+}
+
+impl CodexCall {
+    pub(crate) fn new(
+        config: watch::Receiver<Arc<Config>>,
+        started: Arc<Config>,
+        work: bool,
+    ) -> Self {
+        Self {
+            config,
+            started,
+            work,
+            stop: watch::channel(false).0,
+            prefix: super::random_hex(8),
+        }
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        !*self.stop.borrow() && self.started_from(&self.config.borrow())
+    }
+
+    pub(crate) fn started_from(&self, config: &Arc<Config>) -> bool {
+        Arc::ptr_eq(&self.started, config)
+    }
+
+    pub(crate) fn revoke(&self) {
+        self.stop.send_replace(true);
+    }
+
+    pub(crate) async fn revoked(&self) {
+        let mut stop = self.stop.subscribe();
+        let mut config = self.config.clone();
+        tokio::select! {
+            _ = stop.wait_for(|stop| *stop) => {}
+            _ = config.wait_for(|config| !self.started_from(config)) => {}
+        }
+    }
+
+    fn request_id(&self, delegation: &str) -> String {
+        let digest = super::inbox::digest("codex-voice-work", delegation);
+        format!("{CODEX_REQUEST}{}{}", self.prefix, &digest[..32])
+    }
+}
+
 /// What `VoiceHost` needs from the hub.
 pub(crate) struct HubVoice<R: Runtime> {
     pub(crate) store: Store,
@@ -81,7 +145,8 @@ pub(crate) struct HubVoice<R: Runtime> {
     pub(crate) config: watch::Receiver<Arc<Config>>,
     pub(crate) rest: RestNow,
     /// Frames for the Gateway connection.
-    pub(crate) ops: mpsc::Sender<Value>,
+    pub(crate) ops: mpsc::Sender<crate::relay::discord::gateway::QueuedOp>,
+    pub(crate) codex_call: Option<Arc<CodexCall>>,
 }
 
 /// Today's date in `zone`, `YYYY-MM-DD`.
@@ -97,6 +162,189 @@ fn today(zone: &str) -> Result<String, LedgerError> {
 
 fn ledger_error(e: impl std::fmt::Display) -> LedgerError {
     LedgerError(e.to_string())
+}
+
+impl<R: Runtime> HubVoice<R> {
+    pub(crate) fn with_codex_call(&self, call: Arc<CodexCall>) -> Self {
+        Self {
+            codex_call: Some(call),
+            store: self.store.clone(),
+            lead: Arc::clone(&self.lead),
+            lanes: Arc::clone(&self.lanes),
+            config: self.config.clone(),
+            rest: Arc::clone(&self.rest),
+            ops: self.ops.clone(),
+        }
+    }
+
+    /// Deliver a Lead-authored Codex work response to its original watched text room, not to the
+    /// voice playback queue. The inbox receipt proves provenance but grants no written authority.
+    pub(crate) async fn post_codex_result(
+        &self,
+        request: &str,
+        subject: &str,
+        text: &str,
+    ) -> Result<(), String> {
+        CodexResult {
+            store: &self.store,
+            config: &self.config,
+            rest: &self.rest,
+        }
+        .post(request, subject, text)
+        .await
+    }
+}
+
+struct CodexResult<'a> {
+    store: &'a Store,
+    config: &'a watch::Receiver<Arc<Config>>,
+    rest: &'a RestNow,
+}
+
+impl CodexResult<'_> {
+    async fn post(&self, request: &str, subject: &str, text: &str) -> Result<(), String> {
+        if !request
+            .strip_prefix(CODEX_REQUEST)
+            .is_some_and(|tag| tag.len() == 48 && tag.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err("invalid Codex voice request ID".into());
+        }
+        let text = text.trim();
+        let subject = subject.trim();
+        if text.is_empty() || text.len() > REPLY_TEXT_MAX || subject.chars().count() > SUBJECT_MAX {
+            return Err("a Codex voice result is empty or too long".into());
+        }
+        let (guild, owner, room) = self.route(request).await?;
+        let id = request.to_string();
+        let revision = match self.store.read(move |r| r.coord(CODEX_RESULT, &id)).await {
+            Ok(None) => 0,
+            Ok(Some(d)) if d.body == RESULT_RETRYABLE => d.version,
+            Ok(Some(_)) => return Err(RESULT_ALREADY_ATTEMPTED.into()),
+            Err(e) => return Err(e.to_string()),
+        };
+
+        let config = Arc::clone(&self.config.borrow());
+        let crate::config::voice::VoiceConfig::On(on) = &config.voice else {
+            return Err("the original Codex voice result route is no longer configured".into());
+        };
+        if on.settings.provider != Provider::Codex
+            || config.discord.guild != Some(guild)
+            || config.discord.owner != Some(owner)
+            || !config.discord.channels.contains(&room)
+            || Snowflake::parse(&on.settings.text_channel.to_string()) != Some(room)
+        {
+            return Err("the original Codex voice result route is no longer configured".into());
+        }
+        let content = if subject.is_empty() {
+            format!("[Voice work result]\n{text}")
+        } else {
+            format!("[Voice work result] {subject}\n{text}")
+        };
+        let prepared =
+            Rest::prepare_post_text(&crate::sys::secrets::mask(&content), &config.outgoing)?;
+        let rest = (self.rest)()?;
+        let channel = rest.channel(room).await.map_err(|e| e.to_string())?;
+        if channel.get("type").and_then(Value::as_u64) != Some(0)
+            || channel
+                .get("guild_id")
+                .and_then(Value::as_str)
+                .and_then(Snowflake::parse)
+                != Some(guild)
+        {
+            return Err("the original Codex voice result route is not a guild text channel".into());
+        }
+        let changed = "configuration changed before the Codex voice result was posted";
+        if !Arc::ptr_eq(&config, &self.config.borrow()) {
+            return Err(changed.into());
+        }
+        let CoordDone::Saved(reserved) = self.mark(request, RESULT_ATTEMPTED, revision).await?
+        else {
+            return Err(RESULT_ALREADY_ATTEMPTED.into());
+        };
+
+        let mut config_rx = self.config.clone();
+        let mut posting = false;
+        let posted = tokio::select! {
+            biased;
+            _ = config_rx.wait_for(|current| !Arc::ptr_eq(&config, current)) => None,
+            posted = async {
+                posting = true;
+                rest.post_prepared_once(room, prepared, request).await
+            } => Some(posted),
+        };
+        let why = match posted {
+            Some(posted) => match posted.outcome {
+                Sent::Confirmed => return Ok(()),
+                Sent::Rejected(why) if posted.ids.is_empty() => why,
+                Sent::Rejected(why) => {
+                    return Err(format!(
+                        "some parts were posted: {why}; check the original text channel"
+                    ));
+                }
+                Sent::Uncertain(why) => {
+                    return Err(format!("uncertain: {why}; check the original text channel"));
+                }
+            },
+            None if posting => {
+                return Err(
+                    "configuration changed during posting; check the original text channel".into(),
+                );
+            }
+            None => changed.into(),
+        };
+        // Only this attempt may release its reservation. Unknown and partial sends stay blocked,
+        // including after restart; the existing empty document still means attempted.
+        match self.mark(request, RESULT_RETRYABLE, reserved).await {
+            Ok(CoordDone::Saved(_)) => Err(why),
+            _ => Err(format!("{why}; result reservation could not be cleared")),
+        }
+    }
+
+    async fn mark(&self, request: &str, doc: &str, revision: i64) -> Result<CoordDone, String> {
+        self.store
+            .coord(CoordWrite::Put {
+                kind: CODEX_RESULT.into(),
+                id: request.into(),
+                doc: doc.into(),
+                expect: Some(revision),
+            })
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn route(&self, request: &str) -> Result<(Snowflake, Snowflake, Snowflake), String> {
+        let request_id = request.to_string();
+        self.store
+            .read(move |r| {
+                let row = match r
+                    .receipt(super::inbox::LEAD, &request_id)?
+                    .and_then(|r| r.inbox_id)
+                {
+                    Some(id) => r.inbox_row(id)?,
+                    None => None,
+                };
+                Ok(row.and_then(|row| {
+                    if row.sender != "voice" || !row.owner || row.identity.is_some() {
+                        return None;
+                    }
+                    let (route, body) = row.text.split_once('\n')?;
+                    if !body.starts_with(&format!("[voice request {request_id}] [high risk] ")) {
+                        return None;
+                    }
+                    let mut parts = route
+                        .strip_prefix("[Codex voice route ")?
+                        .strip_suffix(']')?
+                        .split(':');
+                    let guild = Snowflake::parse(parts.next()?)?;
+                    let owner = Snowflake::parse(parts.next()?)?;
+                    let room = Snowflake::parse(parts.next()?)?;
+                    parts.next().is_none().then_some((guild, owner, room))
+                }))
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "no matching spoken Codex work request was admitted".into())
+    }
 }
 
 impl<R: Runtime> HubVoice<R> {
@@ -281,6 +529,100 @@ impl<R: Runtime> HubVoice<R> {
 }
 
 impl<R: Runtime> VoiceHost for HubVoice<R> {
+    async fn open_codex(
+        &self,
+        offer: &str,
+        voice: &str,
+        instructions: &str,
+    ) -> Result<CodexConnection, String> {
+        let call = self
+            .codex_call
+            .as_ref()
+            .filter(|c| c.active())
+            .ok_or("the private voice call is no longer authorized")?;
+        let mode = if call.work {
+            "Work mode is enabled. Hand off only an explicit work instruction from the live owner."
+        } else {
+            "This is a conversation-only call. Do not hand off work."
+        };
+        let instructions = format!("{instructions}\n{mode}");
+        tokio::select! {
+            biased;
+            () = call.revoked() => Err("the private voice call is no longer authorized".into()),
+            result = codex::connect(offer, voice, &instructions) => {
+                if call.active() {
+                    result
+                } else {
+                    Err("the private voice call is no longer authorized".into())
+                }
+            },
+        }
+    }
+
+    async fn pass_codex_work(&self, request_id: &str, text: &str) -> Passed {
+        let Some(call) = self.codex_call.as_ref().filter(|c| c.work && c.active()) else {
+            return Passed::Refused("work mode is not active for this private voice call".into());
+        };
+        let text = text.trim();
+        if request_id.is_empty() || request_id.len() > 256 || text.is_empty() || text.len() > 8192 {
+            return Passed::Refused("the voice work request is empty or too long".into());
+        }
+        let request_id = call.request_id(request_id);
+        let crate::config::voice::VoiceConfig::On(on) = &call.started.voice else {
+            return Passed::Refused("the private voice call is no longer authorized".into());
+        };
+        let text = format!(
+            "[Codex voice route {}:{}:{}]\n{}",
+            on.settings.guild,
+            on.settings.owner,
+            on.settings.text_channel,
+            cataly_voice::lead_request(&request_id, text, true),
+        );
+        tokio::select! {
+            biased;
+            // The inbox may already have committed the request. Never claim it was not sent or
+            // retry it just because the call lost consent before the delivery receipt arrived.
+            () = call.revoked() => Passed::Unproven,
+            result = self.pass_to_lead(&request_id, &text) => result,
+        }
+    }
+
+    async fn codex_status(&self) -> Result<String, String> {
+        let call = self
+            .codex_call
+            .as_ref()
+            .filter(|c| c.active())
+            .ok_or("the private voice call is no longer authorized")?;
+        let status = async {
+            let view = self.lead.view().await;
+            let lead = match &view.session {
+                Some(s) => format!("{:?}", s.status).to_lowercase(),
+                None => format!("{:?}", view.phase).to_lowercase(),
+            };
+            let counts = self.lanes.ops_counts().await;
+            if !call.active() {
+                return Err("the private voice call is no longer authorized".into());
+            }
+            // Status lines include arbitrary outcomes and start notes. Return only fixed states
+            // and counts to the voice provider, not titles, reports, paths or approval content.
+            if counts.work_error.is_some() {
+                Ok(format!(
+                    "Cataly: {lead}. Work session counts are unavailable."
+                ))
+            } else {
+                Ok(format!(
+                    "Cataly: {lead}. Work sessions: {} running, {} waiting.",
+                    counts.running, counts.waiting
+                ))
+            }
+        };
+        tokio::select! {
+            biased;
+            () = call.revoked() => Err("the private voice call is no longer authorized".into()),
+            result = status => result,
+        }
+    }
+
     async fn connect(&self, tls: bool, host: &str, port: u16) -> Result<Box<dyn Io>, String> {
         let io = http::connect(tls, host, port).await?;
         Ok(Box::new(io))
@@ -342,7 +684,21 @@ impl<R: Runtime> VoiceHost for HubVoice<R> {
             "self_mute": false,
             "self_deaf": false,
         }});
-        match tokio::time::timeout(Duration::from_secs(3), self.ops.send(op)).await {
+        let revoked: Option<futures_util::future::BoxFuture<'static, ()>> = channel
+            .and_then(|_| self.codex_call.clone())
+            .map(|call| Box::pin(async move { call.revoked().await }) as _);
+        let op = crate::relay::discord::gateway::QueuedOp { frame: op, revoked };
+        let send = tokio::time::timeout(Duration::from_secs(3), self.ops.send(op));
+        let outcome = if let (Some(call), Some(_)) = (&self.codex_call, channel) {
+            tokio::select! {
+                biased;
+                () = call.revoked() => return Err("the private voice call is no longer authorized".into()),
+                result = send => result,
+            }
+        } else {
+            send.await
+        };
+        match outcome {
             Ok(Ok(())) => Ok(()),
             Ok(Err(_)) => Err("the Gateway connection is gone".into()),
             Err(_) => Err("the Gateway queue stayed full for 3 s".into()),
@@ -355,6 +711,9 @@ impl<R: Runtime> VoiceHost for HubVoice<R> {
             Err(why) => return Passed::Refused(why),
         };
         let sent = Instant::now();
+        if self.codex_call.as_ref().is_some_and(|call| !call.active()) {
+            return Passed::Refused("the private voice call is no longer authorized".into());
+        }
         // Spoken live in this hub run and never resent, so it takes the early wake (decision 15).
         let receipt = self
             .lead

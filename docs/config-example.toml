@@ -18,11 +18,13 @@ path = "omp"                            # or an absolute path to the OMP executa
 [sessions]
 cap = 6                                 # live OMP sessions at most, all roles (1-32)
 superkit_auto_update = true             # fetch and install verified Superkit releases
+# memory_backend = "mnemopi"             # opt in; unset or "omp" keeps OMP settings, "off" disables memory
 credentials = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]   # passed from the hub's environment to OMP
 
 # Cataly's chat session, on a configured model.
 [cataly]
 model = "anthropic/claude-sonnet-4-5"   # provider/id
+# worker_memory = true                 # opt in to a private lexical worker-memory store for chat
 thinking = "medium"
 cwd = "/home/owner/work"
 autostart = true
@@ -36,6 +38,19 @@ guild = "100000000000000001"            # your server
 owner = "100000000000000002"            # your user ID
 channels = ["100000000000000003"]       # watched channels; the only one is also Cataly's home
 remote_approvals = false
+
+# Optional Discord voice using the hub user's ChatGPT sign-in (`codex login`).
+# Use `cataly setup --voice on --voice-provider codex`, or uncomment and set the channel IDs here.
+# The owner starts in the configured text channel: `/voice start` for chat and briefings,
+# `/voice start work` to send explicit spoken instructions to Cataly. Results are text only.
+# [voice]
+# enabled = true
+# provider = "codex"                     # WebRTC only; no API key, model or USD pricing settings
+# voice_channel = "100000000000000020"
+# text_channel = "100000000000000003"
+# voice = "cove"
+# daily_minutes = 30
+# total_minutes = 0                       # no total cap
 
 # Phone calls: Cataly phones you when a blocking question goes unanswered (docs/phone.md).
 # The keys are in secrets/twilio and secrets/phone-key, next to this file. Numbers are examples.

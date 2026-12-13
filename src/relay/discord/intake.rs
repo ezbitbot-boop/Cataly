@@ -95,11 +95,11 @@ impl Relay for DiscordRelay {
     const REPEATABLE: bool = true;
     const LIVE_ONCE: bool = true;
 
-    fn parts(&self, answer: &str) -> Result<Vec<String>, String> {
+    fn parts(&self, answer: &str) -> Result<Vec<text::SplitPart>, String> {
         let answer = answer.trim();
         text::check(answer, &self.checks)
             .map_err(|e| format!("refused by the outgoing text checks: {e}"))?;
-        text::split(&text::render_tables(answer), DISCORD_LIMIT)
+        text::split_parts(&text::render_tables(answer), DISCORD_LIMIT)
             .ok_or_else(|| "empty answer".into())
     }
 
@@ -460,20 +460,43 @@ pub(crate) struct Intake<T: Runtime> {
     pub(super) events: Events,
     /// Voice's tap and whether the config wanted it at start.
     tap: (Option<Arc<Tap>>, bool),
+    /// An aborted Gateway must not report READY or a command after its final Down.
+    tap_retired: Mutex<bool>,
 }
 
 /// A task aborted when its handle is dropped.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+struct AbortOnDrop<'a>(
+    tokio::task::JoinHandle<()>,
+    Option<(&'a Tap, &'a Mutex<bool>)>,
+);
 
-impl Drop for AbortOnDrop {
+impl Drop for AbortOnDrop<'_> {
     fn drop(&mut self) {
         self.0.abort();
+        // Cancelling Gateway::run bypasses its normal link-down callback.
+        if let Some((tap, retired)) = self.1 {
+            let mut retired = retired.lock().unwrap_or_else(PoisonError::into_inner);
+            *retired = true;
+            (tap.seen)(Seen::Down);
+        }
     }
 }
 
 impl<T: Runtime> Intake<T> {
     fn active_tap(&self) -> Option<&Tap> {
         self.tap.0.as_deref().filter(|_| self.tap.1)
+    }
+
+    fn tap_seen(&self, seen: Seen<'_>) {
+        if let Some(tap) = self.active_tap() {
+            let retired = self
+                .tap_retired
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !*retired {
+                (tap.seen)(seen);
+            }
+        }
     }
 }
 
@@ -551,6 +574,7 @@ impl<T: Runtime> Intake<T> {
         let intake = Arc::new(Self {
             token_intents: (token, gateway::intents(settings.follow_threads, voice)),
             tap: (env.tap.clone(), voice),
+            tap_retired: Mutex::new(false),
             events: Arc::clone(&env.events),
             settings: Mutex::new(settings),
             language: config.hub.language,
@@ -790,6 +814,7 @@ impl<T: Runtime> Intake<T> {
         mut config: watch::Receiver<Arc<Config>>,
     ) -> Stop {
         let _cards = self.cards.running();
+        let _notices = self.pipeline.promise_notices();
         let mut presence = (self.settings().presence == crate::config::Presence::Auto)
             .then(|| Presence::new(self.lead.state(), config.borrow().hub.language));
         let gateway = Gateway {
@@ -805,10 +830,13 @@ impl<T: Runtime> Intake<T> {
         let _connection = {
             let me = Arc::clone(&self);
             let stop = shutdown.clone();
-            AbortOnDrop(tokio::spawn(async move {
-                let end = gateway.run(&me, stop).await;
-                let _ = fatal_tx.send(end);
-            }))
+            AbortOnDrop(
+                tokio::spawn(async move {
+                    let end = gateway.run(&me, stop).await;
+                    let _ = fatal_tx.send(end);
+                }),
+                self.active_tap().map(|tap| (tap, &self.tap_retired)),
+            )
         };
         self.shared.set(|h| h.state = "connecting".into());
         let mut events = self.lead.follow();
@@ -1256,6 +1284,7 @@ impl<T: Runtime> Intake<T> {
             scope.listed.remove(&channel);
             scope.threads.retain(|_, parent| *parent != channel);
         }
+        self.tap_seen(Seen::Unlisted(channel));
         let need = e
             .missing_permission()
             .unwrap_or("View Channel and Read Message History");
@@ -1285,7 +1314,32 @@ impl<T: Runtime> Intake<T> {
         let Some((message, _)) = types::ids(raw) else {
             return true;
         };
-        let gate = types::gate(raw, self.owner);
+        let mut gate = types::gate(raw, self.owner);
+        if gate == Gate::Owner
+            && let Some(tap) = &self.tap.0
+            && let Some(mut command) = types::voice_command(raw, self.owner, read_at.is_some())
+        {
+            let retired = self
+                .tap_retired
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let listed = command.action.is_some()
+                && !*retired
+                && parent.is_none()
+                && self.tap.1
+                && self.rooms_only(&self.jobs.ctx().config.borrow().discord)
+                && self
+                    .scope()
+                    .listed
+                    .get(&room)
+                    .is_some_and(|l| l.kind == 0 && l.guild == command.guild);
+            if !listed {
+                command.action = None;
+            }
+            if (tap.command)(command) {
+                gate = Gate::Pass;
+            }
+        }
         match gate {
             Gate::Pass => {
                 if read_at.is_some() && self.scope().catching_up.contains_key(&room) {
@@ -1809,8 +1863,8 @@ impl<T: Runtime> Handler for Arc<Intake<T>> {
             h.reason = None;
         });
         log::info("Discord Gateway ready", &[("resumed", &resumed)]);
-        if let (Some(tap), Ok(bot)) = (self.active_tap(), self.bot.to_string().parse::<u64>()) {
-            (tap.seen)(Seen::Up { bot, resumed });
+        if let Ok(bot) = self.bot.to_string().parse::<u64>() {
+            self.tap_seen(Seen::Up { bot, resumed });
         }
         self.wake.notify_one();
     }
@@ -1834,9 +1888,7 @@ impl<T: Runtime> Handler for Arc<Intake<T>> {
                 }
             }
             kind if DISPATCHES.contains(&kind) => {
-                if let Some(tap) = self.active_tap() {
-                    (tap.seen)(Seen::Dispatch(kind, &data));
-                }
+                self.tap_seen(Seen::Dispatch(kind, &data));
             }
             // Edits and deletions are never delivered (DISC-IN req. 15).
             _ => {}
@@ -1846,9 +1898,7 @@ impl<T: Runtime> Handler for Arc<Intake<T>> {
     fn link(&self, down: Option<&str>) {
         if down.is_some() {
             self.threadless.down();
-        }
-        if let (Some(tap), Some(_)) = (self.active_tap(), down) {
-            (tap.seen)(Seen::Down);
+            self.tap_seen(Seen::Down);
         }
         self.shared.set(|h| match down {
             Some(why) => {

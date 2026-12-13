@@ -12,6 +12,23 @@ use toml::Value;
 
 use super::{ConfigError, Section};
 
+pub(crate) const CODEX_VOICE: &str = "cove";
+pub(crate) const API_ONLY: &[&str] = &[
+    "speech_model",
+    "backend_model",
+    "summary_model",
+    "backend_prices",
+    "summary_prices",
+    "live_prices",
+    "search_price",
+    "speech_price_per_minute",
+    "reasoning_effort",
+    "delegation",
+    "spending_cap_usd",
+    "api_base",
+    "key_file",
+];
+
 /// What `[voice]` says.
 #[derive(Debug, Clone, Default)]
 pub(crate) enum VoiceConfig {
@@ -235,14 +252,17 @@ fn enabled(
     };
     let voice_channel = snowflake(errors, v, "voice_channel");
     let text_channel = snowflake(errors, v, "text_channel");
-    let gemini = match v.string(errors, "provider") {
-        None | Some("openai") => false,
-        Some("gemini") => true,
+    let provider_name = match v.string(errors, "provider") {
+        None | Some("openai") => "openai",
+        Some("gemini") => "gemini",
+        Some("codex") => "codex",
         Some(_) => {
-            errors.push(v.error("provider", "expected openai or gemini"));
-            false
+            errors.push(v.error("provider", "expected openai, gemini or codex"));
+            "openai"
         }
     };
+    let gemini = provider_name == "gemini";
+    let codex = provider_name == "codex";
     // Keys only the other provider takes are refused, not ignored.
     let only = |errors: &mut Vec<ConfigError>, v: &Section<'_>, keys: &[&str], who: &str| {
         for key in keys {
@@ -251,19 +271,45 @@ fn enabled(
             }
         }
     };
-    let speech_model = model(errors, v, "speech_model");
-    let summary_model = model(errors, v, "summary_model");
-    let voice = name(errors, v, "voice");
-    let summary_prices = prices(errors, v, "summary_prices");
-    let search_price = number(
-        errors,
-        v,
-        "search_price",
-        valid_price,
-        "expected a price in USD (0 or more)",
-    );
-    let search_price = required(search_price, errors, v, "search_price");
-    let provider = if gemini {
+    let (speech_model, summary_model, voice, summary_prices, search_price) = if codex {
+        for &key in API_ONLY {
+            if v.table.contains_key(key) {
+                errors.push(v.error(key, "not used with provider = \"codex\""));
+            }
+        }
+        let voice = v.string(errors, "voice").unwrap_or(CODEX_VOICE).to_string();
+        if !matches!(
+            voice.as_str(),
+            "arbor" | "breeze" | "cove" | "ember" | "juniper" | "maple" | "sol" | "spruce" | "vale"
+        ) {
+            errors.push(v.error("voice", "not a Codex subscription voice"));
+        }
+        (
+            Some(String::new()),
+            Some(String::new()),
+            Some(voice),
+            Some(cataly_voice::Prices::default()),
+            Some(0.0),
+        )
+    } else {
+        let search_price = number(
+            errors,
+            v,
+            "search_price",
+            valid_price,
+            "expected a price in USD (0 or more)",
+        );
+        (
+            model(errors, v, "speech_model"),
+            model(errors, v, "summary_model"),
+            name(errors, v, "voice"),
+            prices(errors, v, "summary_prices"),
+            required(search_price, errors, v, "search_price"),
+        )
+    };
+    let provider = if codex {
+        Some(Provider::Codex)
+    } else if gemini {
         only(
             errors,
             v,
@@ -335,14 +381,18 @@ fn enabled(
         .integer(errors, "total_minutes", 0, i64::from(u32::MAX))
         .and_then(|m| u64::try_from(m).ok())
         .map_or(Duration::ZERO, Duration::from_mins);
-    let spending = number(
-        errors,
-        v,
-        "spending_cap_usd",
-        |x| x.is_finite() && x > 0.0,
-        "expected USD above 0",
-    )
-    .unwrap_or(defaults::SPENDING_CAP_USD);
+    let spending = if codex {
+        0.0
+    } else {
+        number(
+            errors,
+            v,
+            "spending_cap_usd",
+            |x| x.is_finite() && x > 0.0,
+            "expected USD above 0",
+        )
+        .unwrap_or(defaults::SPENDING_CAP_USD)
+    };
     let idle = v
         .integer(errors, "idle_close_seconds", 1, 3600)
         .and_then(|s| u64::try_from(s).ok())
@@ -355,7 +405,7 @@ fn enabled(
         "expected dBFS strictly between -120 and 0",
     )
     .unwrap_or(defaults::WAKE_DBFS);
-    let speech_price = if gemini {
+    let speech_price = if gemini || codex {
         None
     } else {
         number(
@@ -367,6 +417,7 @@ fn enabled(
         )
     };
     let transport = match v.string(errors, "transport") {
+        None if codex => Transport::WebRtc,
         None => Transport::WebSocket,
         Some(t) => Transport::parse(t).unwrap_or_else(|| {
             errors.push(v.error("transport", "expected websocket or webrtc"));
@@ -376,19 +427,30 @@ fn enabled(
     if gemini && transport == Transport::WebRtc {
         errors.push(v.error("transport", "Gemini Live runs over websocket only"));
     }
-    let default_base = if gemini {
+    if codex && transport != Transport::WebRtc {
+        errors.push(v.error("transport", "Codex subscription voice requires webrtc"));
+    }
+    let default_base = if codex {
+        "https://chatgpt.com"
+    } else if gemini {
         defaults::GEMINI_API_BASE
     } else {
         defaults::API_BASE
     };
-    let api_base = v
-        .string(errors, "api_base")
-        .unwrap_or(default_base)
-        .to_string();
+    let api_base = if codex {
+        default_base
+    } else {
+        v.string(errors, "api_base").unwrap_or(default_base)
+    }
+    .to_string();
     if let Err(e) = cataly_voice::link::Endpoint::parse(&api_base) {
         errors.push(v.error("api_base", &e));
     }
-    let key_file = v.string(errors, "key_file").map(PathBuf::from);
+    let key_file = if codex {
+        None
+    } else {
+        v.string(errors, "key_file").map(PathBuf::from)
+    };
     if key_file.as_ref().is_some_and(|p| !p.is_absolute()) {
         errors.push(v.error("key_file", "must be an absolute path"));
     }
@@ -521,6 +583,46 @@ mod tests {
             }
         } else {
             assert_eq!(paths, vec!["voice.enabled"]);
+        }
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn codex_voice_uses_the_subscription_without_api_settings() {
+        let base = r#"
+[discord]
+guild = "100000000000000001"
+owner = "100000000000000002"
+channels = ["100000000000000004"]
+[voice]
+enabled = true
+provider = "codex"
+voice_channel = "100000000000000003"
+text_channel = "100000000000000004"
+daily_minutes = 12
+total_minutes = 40
+"#;
+        let VoiceConfig::On(on) = voice_of(base) else {
+            panic!("subscription voice with no key must be valid");
+        };
+        assert_eq!(on.settings.provider, cataly_voice::Provider::Codex);
+        assert_eq!(on.settings.voice, "cove");
+        assert_eq!(on.settings.transport, cataly_voice::Transport::WebRtc);
+        assert_eq!(on.settings.daily_cap.as_secs(), 720);
+        assert_eq!(on.settings.total_cap.as_secs(), 2_400);
+        assert!(on.key_file.is_none());
+        for (field, value) in [
+            ("key_file", "\"/private/key\""),
+            ("api_base", "\"https://example.test\""),
+            ("spending_cap_usd", "10"),
+            ("speech_model", "\"other\""),
+            ("transport", "\"websocket\""),
+        ] {
+            let VoiceConfig::Refused(errors) = voice_of(&format!("{base}{field} = {value}\n"))
+            else {
+                panic!("Codex voice accepted {field}");
+            };
+            assert!(errors.iter().any(|e| e.path == format!("voice.{field}")));
         }
     }
 

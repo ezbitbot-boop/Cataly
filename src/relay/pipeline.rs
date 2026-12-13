@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{Notify, RwLock, watch};
 
@@ -47,6 +47,9 @@ const OWED_UNITS: usize = 500;
 /// Lookups of an answer room that may fail per request before its answer stays in the request's
 /// room (DISC-OUT req. 25).
 const LOOKUP_TRIES: usize = 3;
+/// Outbox suffix prefix for follow-ups pinned to their audience. The platform message ID
+/// doesn't contain `~`, and `p` is outside the hex digest alphabet.
+const PROMISE_OUTBOX: &str = "~p";
 
 pub(super) fn superkit_notice(command: Command, language: Language) -> &'static str {
     let english = language == Language::English;
@@ -486,6 +489,14 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         }
     }
 
+    /// Delivers hub notices beside the answer loop, never through the lead's answer outbox.
+    pub(crate) fn promise_notices(&self) -> tokio::task::JoinSet<()> {
+        let mut task = tokio::task::JoinSet::new();
+        let core = Arc::clone(&self.core);
+        task.spawn(async move { core.promise_notices().await });
+        task
+    }
+
     /// The lead's answer to the owner message `message` in `room`, posted where its auto answer
     /// would go (or in `to`). The first is stored in the outbox like an auto answer, so it is posted
     /// once, in parts, and settles the owed reply; a later one is a follow-up posted at once. Named
@@ -508,13 +519,8 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         // Masked before it is split, stored or compared, as an automatic answer is.
         let masked = secrets::mask(&answer.text);
         let text: &str = &masked;
-        let mut parts = self.relay.parts(text)?;
-        let files = (!answer.files.is_empty()).then(|| {
-            parts.push(secrets::mask(&crate::lanes::attach::caption(&answer.files)).into_owned());
-            serde_json::to_string(&answer.files).unwrap_or_default()
-        });
-        let named = answer.to.as_deref();
-        let to = named.filter(|t| *t != room);
+        let (parts, files) = self.answer_parts(answer, text)?;
+        let to = answer.to.as_deref().filter(|t| *t != room);
         // A refused post never moves to the request's room on such a relay (Slack), so a room
         // the bot cannot post in would hold its answers for good: none is taken.
         if to.is_some() && !R::REFUSED_FALLBACK {
@@ -523,6 +529,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 R::NAME
             ));
         }
+        let named = self.core.named_answer_room(answer);
         if h.answer == "dropped" {
             return Err(format!("{tag} was deleted: nothing posted"));
         }
@@ -568,7 +575,10 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         // The same answer again (a retry after a timeout) posts nothing new, and only where it
         // went.
         if !first.is_empty()
-            && first.iter().map(|p| &p.text).eq(parts.iter())
+            && first
+                .iter()
+                .map(|p| &p.text)
+                .eq(parts.iter().map(|p| &p.text))
             && first.last().and_then(|p| p.files.as_ref()) == files.as_ref()
         {
             if let Some(named) = named {
@@ -605,12 +615,29 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         self.follow_up(h, &first, &parts, text, answer, files).await
     }
 
+    fn answer_parts(
+        &self,
+        answer: &LeadAnswer,
+        text: &str,
+    ) -> Result<(Vec<super::text::SplitPart>, Option<String>), String> {
+        let mut parts = self.relay.parts(text)?;
+        let files = (!answer.files.is_empty()).then(|| {
+            parts.push(
+                secrets::mask(&crate::lanes::attach::caption(&answer.files))
+                    .into_owned()
+                    .into(),
+            );
+            serde_json::to_string(&answer.files).unwrap_or_default()
+        });
+        Ok((parts, files))
+    }
+
     /// The first answer: stored in the outbox and posted now, so the owed reply is settled before
     /// the lead's turn goes on; what is not posted now is retried like an auto answer.
     async fn first_answer(
         self: &Arc<Self>,
         h: HandoffRow,
-        parts: Vec<String>,
+        parts: Vec<super::text::SplitPart>,
         text: &str,
         to: Option<&str>,
         files: Option<String>,
@@ -630,7 +657,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         self: &Arc<Self>,
         h: HandoffRow,
         first: &[PartRow],
-        parts: &[String],
+        parts: &[super::text::SplitPart],
         text: &str,
         answer: &LeadAnswer,
         files: Option<String>,
@@ -680,6 +707,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         part: &PartRow,
         target: &mut Target,
     ) -> Result<Option<PartOutcome>, String> {
+        let may_move = !source.contains(PROMISE_OUTBOX);
         let duplicate_safe = R::REPEATABLE
             && part.attempted_ms.is_some_and(|at| {
                 (0..crate::relay::discord::NONCE_RETRY_MS).contains(&(now_ms() - at))
@@ -744,7 +772,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 }
                 // The room bound to the request takes no posts at all (gone, locked, no access):
                 // this part and the rest go to the request's room, this part as the reply.
-                PartOutcome::Closed(why) if bound => {
+                PartOutcome::Closed(why) if bound && may_move => {
                     log::warn(
                         "answer room closed; the rest of the answer goes to the request's room",
                         &[
@@ -763,7 +791,9 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 }
                 // Nothing was created there and nothing is in doubt: the first part goes as the
                 // linked reply in the request's room after all, with the same nonce.
-                PartOutcome::Rejected(why) if bound && part.idx == 0 && R::REFUSED_FALLBACK => {
+                PartOutcome::Rejected(why)
+                    if bound && may_move && part.idx == 0 && R::REFUSED_FALLBACK =>
+                {
                     log::warn(
                         "answer room refused the answer; replying in the request's room",
                         &[("message", &h.message), ("reason", &why)],
@@ -1599,7 +1629,7 @@ impl<T: Runtime> Core<T> {
                 .parts(text)?
                 .into_iter()
                 .enumerate()
-                .map(|(i, part)| (self.relay.nonce(&row.room, &source, i), part))
+                .map(|(i, part)| (self.relay.nonce(&row.room, &source, i), part.text))
                 .collect())
         };
         let accepted = render(superkit_notice(command, language));
@@ -1757,7 +1787,11 @@ impl<T: Runtime> Core<T> {
         };
         let Some(first) = parts.first() else { return };
         let nonce = self.relay.nonce(room, &format!("{message}~{command}"), 0);
-        match self.relay.post(room, Some(message), first, &nonce).await {
+        match self
+            .relay
+            .post(room, Some(message), &first.text, &nonce)
+            .await
+        {
             PartOutcome::Posted { .. } | PartOutcome::SourceGone => {}
             outcome => log::warn(
                 "control reply not posted",
@@ -2516,7 +2550,7 @@ impl<T: Runtime> Core<T> {
     async fn store_first_answer(
         &self,
         h: HandoffRow,
-        parts: Vec<String>,
+        parts: Vec<super::text::SplitPart>,
         text: &str,
         to: Option<&str>,
         files: Option<String>,
@@ -2531,7 +2565,13 @@ impl<T: Runtime> Core<T> {
         let parts = parts
             .into_iter()
             .enumerate()
-            .map(|(i, p)| (self.relay.nonce(&h.room, &h.message, i), p))
+            .map(|(i, p)| {
+                (
+                    self.relay.nonce(&h.room, &h.message, i),
+                    p.text,
+                    p.newline_after,
+                )
+            })
             .collect();
         self.stored_now(&h.message);
         self.store
@@ -2589,7 +2629,7 @@ impl<T: Runtime> Core<T> {
         &self,
         h: HandoffRow,
         first: &[PartRow],
-        parts: &[String],
+        parts: &[super::text::SplitPart],
         text: &str,
         answer: &LeadAnswer,
         files: Option<String>,
@@ -2605,14 +2645,24 @@ impl<T: Runtime> Core<T> {
                 |occurrence| format!("\u{0}occurrence\u{0}{occurrence}"),
             );
             let digest = ring::digest::digest(&ring::digest::SHA256, said.as_bytes());
+            let audience = if answer
+                .occurrence
+                .as_deref()
+                .is_some_and(|o| o.starts_with("promise:"))
+            {
+                PROMISE_OUTBOX
+            } else {
+                "~"
+            };
             format!(
-                "~{}",
+                "{audience}{}",
                 crate::sys::hex(digest.as_ref().get(..6).unwrap_or_default())
             )
         };
         let source = format!("{}{suffix}", h.message);
         let stored = self.parts_of(&h.room, &source).await?;
-        let dest = match (last_tried(&stored), answer.to.as_deref()) {
+        let named = self.named_answer_room(answer);
+        let dest = match (last_tried(&stored), named) {
             (Some(part), named) => {
                 // The same follow-up again goes only where it went.
                 let went = placed(part, &h.room).map(str::to_string);
@@ -2631,7 +2681,13 @@ impl<T: Runtime> Core<T> {
             let parts = parts
                 .iter()
                 .enumerate()
-                .map(|(i, p)| (self.relay.nonce(&h.room, &source, i), p.clone()))
+                .map(|(i, p)| {
+                    (
+                        self.relay.nonce(&h.room, &source, i),
+                        p.text.clone(),
+                        p.newline_after,
+                    )
+                })
                 .collect();
             self.store
                 .relay(RelayWrite::Outbox {
@@ -2666,6 +2722,12 @@ impl<T: Runtime> Core<T> {
             ..h
         };
         Ok(FollowUp::Stored(posting, source))
+    }
+
+    /// Repeating a Slack request's channel in `room` is not a destination override. The answer
+    /// still belongs to the request's thread; an actual override was rejected at intake.
+    fn named_answer_room<'a>(&self, answer: &'a LeadAnswer) -> Option<&'a str> {
+        answer.to.as_deref().filter(|_| self.name != "slack")
     }
 
     /// What came of the follow-up `source` to `posting` once its parts were tried; `settles` when
@@ -2759,7 +2821,13 @@ impl<T: Runtime> Core<T> {
                     let parts = parts
                         .into_iter()
                         .enumerate()
-                        .map(|(i, p)| (self.relay.nonce(&h.room, &h.message, i), p))
+                        .map(|(i, p)| {
+                            (
+                                self.relay.nonce(&h.room, &h.message, i),
+                                p.text,
+                                p.newline_after,
+                            )
+                        })
                         .collect();
                     self.stored_now(&h.message);
                     self.store
@@ -2891,13 +2959,17 @@ impl<T: Runtime> Core<T> {
                 text,
             )
             .await;
-            let parts: Vec<(String, String)> = (start..)
+            let parts = (start..)
                 .zip(split)
                 .map(|(idx, p)| {
                     let idx = usize::try_from(idx).unwrap_or(usize::MAX);
-                    (self.relay.nonce(&h.room, &h.message, idx), p)
+                    (
+                        self.relay.nonce(&h.room, &h.message, idx),
+                        p.text,
+                        p.newline_after,
+                    )
                 })
-                .collect();
+                .collect::<Vec<_>>();
             let count = i64::try_from(parts.len()).unwrap_or(i64::MAX);
             self.store
                 .relay(RelayWrite::Continue {
@@ -3186,6 +3258,60 @@ impl<T: Runtime> Core<T> {
                 ],
             );
         }
+    }
+
+    async fn promise_notices(&self) {
+        while !*self.stop.borrow() {
+            if let Err(error) = self.post_promise_notices().await {
+                log::warn(
+                    "promise notices not read",
+                    &[("relay", &self.name), ("error", &error)],
+                );
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    }
+
+    async fn post_promise_notices(&self) -> Result<(), crate::store::StoreError> {
+        let relay = self.name;
+        let notices = self
+            .store
+            .read(move |r| r.promise_notices(relay, 16))
+            .await?;
+        for notice in notices {
+            let _try = self.tries.read().await;
+            if *self.stop.borrow() {
+                break;
+            }
+            // Claim durably before sending. Slack and Telegram cannot safely retry an
+            // ambiguous send, so no relay replays the notice after a failed or lost attempt.
+            let claim = self
+                .store
+                .relay(RelayWrite::TakePromiseNotice {
+                    relay: relay.into(),
+                    id: notice.id,
+                })
+                .await?;
+            if claim != RelayDone::PromiseNoticeTaken(true) {
+                continue;
+            }
+            let nonce = self.relay.nonce(
+                &notice.destination,
+                &format!("promise-registration/{}", notice.id),
+                0,
+            );
+            let outcome = self
+                .relay
+                .post(&notice.destination, None, &notice.text, &nonce)
+                .await;
+            if !matches!(outcome, PartOutcome::Posted { .. }) {
+                log::warn(
+                    "promise registration notice not posted",
+                    &[("relay", &relay), ("receipt", &notice.id)],
+                );
+            }
+        }
+        Ok(())
     }
 
     /// A follow-up has no hand-off of its own; retain the uncertain answer or end that

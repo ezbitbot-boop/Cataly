@@ -11,11 +11,14 @@
 //!
 //! Config selects the provider and transport; no other is ever started.
 
+mod codex;
+pub(crate) use codex::INSTRUCTIONS as CODEX_INSTRUCTIONS;
 mod gemini;
 mod rtc;
 mod ws;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -63,6 +66,7 @@ pub struct Link {
     tx: mpsc::Sender<Out>,
     rx: mpsc::Receiver<LinkEvent>,
     task: JoinHandle<()>,
+    busy: Arc<AtomicBool>,
 }
 
 impl Link {
@@ -73,6 +77,7 @@ impl Link {
             tx,
             rx,
             task: tokio::spawn(async {}),
+            busy: Arc::new(AtomicBool::new(false)),
         };
         (link, out_rx, in_tx)
     }
@@ -85,6 +90,10 @@ impl Link {
     /// Queues input audio; false when the link is gone or stuck.
     pub(crate) fn audio(&self, pcm: Vec<u8>) -> bool {
         self.tx.try_send(Out::Audio(pcm)).is_ok()
+    }
+
+    pub(crate) fn pending_work(&self) -> bool {
+        self.busy.load(Ordering::Acquire)
     }
 
     /// The next provider event; `Closed` once the link ended.
@@ -198,6 +207,10 @@ pub(crate) async fn open<H: VoiceHost>(
         }
         (Provider::Gemini { .. }, Transport::WebRtc) => {
             Err("Gemini Live runs over WebSocket only".into())
+        }
+        (Provider::Codex, Transport::WebRtc) => WebRtc::open_codex(host, endpoint, session).await,
+        (Provider::Codex, Transport::WebSocket) => {
+            Err("Codex subscription voice requires WebRTC".into())
         }
     }
 }

@@ -7,7 +7,8 @@
 //! The ops ([`OPS`]) use the same owner action as the other control surfaces, so there is no
 //! second implementation. An op that ends the hub or the lead (an update, a restart) waits for the
 //! lead's reply to that message to be posted and the lead to be idle, so nothing is left in doubt;
-//! only one hub-ending op waits at a time, and a restart or a reset runs once per owner message.
+//! only one hub-ending op waits at a time. A restart runs once per owner message, a reset once
+//! per named account in that message.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -687,17 +688,50 @@ async fn worker_add(input: &Value) -> Result<String, String> {
     child(&argv).await
 }
 
-/// `omp.reset`: without `reset`, lists the saved resets; with one, spends it, once per owner
-/// message. Only the owner's word spends (DESIGN 9.2): rule 0 keeps it out of every shell.
+/// OMP accepts provider aliases and compares decimal IDs as JavaScript numbers. A moving
+/// selector like `active` cannot identify an account across retries.
+fn reset_target(raw: &str) -> Result<String, String> {
+    const INVALID: &str = "reset: use the listed <provider>/<numeric credential id>, not active";
+    let (provider, id) = raw.split_once('/').ok_or(INVALID)?;
+    let provider = match provider.trim().to_ascii_lowercase().as_str() {
+        "codex" | "openai-codex" => "openai-codex",
+        "claude" | "anthropic" => "anthropic",
+        _ => return Err(INVALID.into()),
+    };
+    let id = id.trim();
+    if !id.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(INVALID.into());
+    }
+    let id = id.parse::<u64>().map_err(|_| INVALID)?;
+    if id > (1 << 53) - 1 {
+        return Err(INVALID.into());
+    }
+    Ok(format!("{provider}/{id}"))
+}
+
+/// The lead resolves the accounts the owner named. Claim each before starting OMP, even
+/// if its answer is later lost. Listing never claims a reset (DESIGN 9.2).
 async fn reset(hub: &Hub, word: &Word, input: &Value) -> Result<String, String> {
     let config = hub.config();
     let omp = crate::omp::resolve(&config.omp.path)
         .ok_or_else(|| format!("OMP ('{}') is not found", config.omp.path))?;
     let mut argv = vec![omp.display().to_string(), "usage".into(), "reset".into()];
-    if let Some(target) = p::RESET.text(input) {
-        once(&hub.store, word, "omp.reset").await?;
-        argv.push(target.into());
+    if p::RESET.raw(input).is_none() {
+        return child(&argv).await;
     }
+    let target = reset_target(p::RESET.some(input)?)?;
+    let _guard = hub
+        .reset_in_progress
+        .try_lock()
+        .map_err(|_| "another reset is still running; wait for its result")?;
+    let claim = LeadWrite::ResetOnce {
+        owner: word.admission("omp.reset"),
+        target: target.clone(),
+    };
+    if let LeadDone::Refused(why) = hub.store.lead(claim).await.map_err(|e| e.to_string())? {
+        return Err(format!("{why}; each account runs once per owner message"));
+    }
+    argv.push(target);
     child(&argv).await
 }
 
@@ -913,6 +947,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reset_claims_survive_retries_upgrades_and_rollbacks() {
+        let (store, _writer, _dir) = open_temp("reset-claims");
+        for message in ["1", "2", "3"] {
+            hand(&store, message, crate::host::inbox::LEAD, "reset both").await;
+        }
+        let old = word(&store, &cite("discord:7/1")).await.unwrap();
+        let new = word(&store, &cite("discord:7/2")).await.unwrap();
+        let mut later = word(&store, &cite("discord:7/3")).await.unwrap();
+        let claim = |w: &Word, raw| {
+            store.lead(LeadWrite::ResetOnce {
+                owner: w.admission("omp.reset"),
+                target: reset_target(raw).unwrap(),
+            })
+        };
+        // Before the upgrade, the message was spent but its account is unknown.
+        once(&store, &old, "omp.reset").await.unwrap();
+        for target in ["codex/1", "codex/2"] {
+            assert!(matches!(
+                claim(&old, target).await.unwrap(),
+                LeadDone::Refused(_)
+            ));
+        }
+
+        let (a, b) = tokio::join!(claim(&new, " CODEX / 001 "), claim(&new, "openai-codex/1"));
+        assert!(matches!(
+            (a.unwrap(), b.unwrap()),
+            (LeadDone::Done, LeadDone::Refused(_)) | (LeadDone::Refused(_), LeadDone::Done)
+        ));
+        // The old reader must refuse the message, but new readers can admit other accounts.
+        assert!(once(&store, &new, "omp.reset").await.is_err());
+        assert_eq!(claim(&new, "codex/2").await.unwrap(), LeadDone::Done);
+        assert_eq!(claim(&new, "claude/1").await.unwrap(), LeadDone::Done);
+        assert!(matches!(
+            claim(&new, "Anthropic/01").await.unwrap(),
+            LeadDone::Refused(_)
+        ));
+        assert_eq!(claim(&later, "codex/1").await.unwrap(), LeadDone::Done);
+        later.admitted_ms = 0;
+        assert!(matches!(
+            claim(&later, "codex/2").await.unwrap(),
+            LeadDone::Refused(_)
+        ));
+    }
+
+    #[test]
+    fn resets_require_a_stable_listed_target() {
+        for invalid in [
+            "codex/active",
+            "claude/ACTIVE",
+            "other/1",
+            "codex/",
+            "codex/+1",
+            "codex/1/2",
+            "codex/9007199254740992",
+        ] {
+            assert!(reset_target(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[tokio::test]
     async fn restart_follow_up_requires_a_confirmed_acknowledgment_and_cancellation_wins() {
         let (store, _h, _dir) = open_temp("restart-follow-up");
         let relay = "discord".to_string();
@@ -937,7 +1031,7 @@ mod tests {
                 relay: relay.clone(),
                 room: room.clone(),
                 source: message.clone(),
-                parts: vec![("nonce".into(), "restart acknowledged".into())],
+                parts: vec![("nonce".into(), "restart acknowledged".into(), false)],
                 to: None,
                 files: None,
             })

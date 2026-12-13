@@ -212,6 +212,9 @@ pub(crate) struct Record {
     /// Ownership token for an explicitly empty worker workspace. Older records use a checkout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) empty_workspace: Option<String>,
+    /// Enrollment is fixed when this worktree is allocated; enabling sync does not enroll old lanes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) memory_origin: Option<super::remote::MemoryOrigin>,
     /// The first empty-workspace save consumed the owner's original admission.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) empty_owner_admitted: bool,

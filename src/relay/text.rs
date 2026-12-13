@@ -161,25 +161,44 @@ fn choose_cut(rest: &str, window: usize) -> usize {
     found.map_or(window, |i| half + i)
 }
 
+/// A relay message and whether its cut removed a line break from the answer.
+pub(crate) struct SplitPart {
+    pub(crate) text: String,
+    pub(crate) newline_after: bool,
+}
+
+impl From<String> for SplitPart {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            newline_after: false,
+        }
+    }
+}
+
+pub(crate) fn split(text: &str, limit: usize) -> Option<Vec<String>> {
+    split_parts(text, limit).map(|parts| parts.into_iter().map(|part| part.text).collect())
+}
+
 /// Splits `text` into parts of at most `limit` UTF-16 units (fence lines included). A part ending
 /// inside a code block is closed with a fence and the next part reopens it with the same language.
 /// Whitespace-only parts are dropped; `None` when nothing but whitespace remains. Text that fits in
 /// one part comes back unchanged.
-pub(crate) fn split(text: &str, limit: usize) -> Option<Vec<String>> {
+pub(crate) fn split_parts(text: &str, limit: usize) -> Option<Vec<SplitPart>> {
     if text.trim().is_empty() {
         return None;
     }
     if byte_index_for(text, limit) == text.len() {
-        return Some(vec![text.to_string()]);
+        return Some(vec![text.to_string().into()]);
     }
-    let mut parts = Vec::new();
+    let mut parts: Vec<SplitPart> = Vec::new();
     let mut prefix = String::new();
     let mut rest = text;
     while !rest.is_empty() {
         let fixed = utf16_len(&prefix);
         // Check only as far as the surviving text could fit in this part.
         if byte_index_for(rest, limit.saturating_sub(fixed)) == rest.len() {
-            parts.push(format!("{prefix}{rest}"));
+            parts.push(format!("{prefix}{rest}").into());
             break;
         }
         let budget = limit.saturating_sub(fixed + CLOSE.len()).max(1);
@@ -208,6 +227,13 @@ pub(crate) fn split(text: &str, limit: usize) -> Option<Vec<String>> {
             fence = scan(&part);
         }
         rest = rest.get(cut..).unwrap_or_default();
+        let newline_after = rest
+            .chars()
+            .take_while(|c| c.is_whitespace())
+            .any(|c| c == '\n')
+            || part
+                .get(part.trim_end().len()..)
+                .is_some_and(|tail| tail.contains('\n'));
         let mut part = part.trim_end().to_string();
         prefix.clear();
         if fence.open {
@@ -225,10 +251,15 @@ pub(crate) fn split(text: &str, limit: usize) -> Option<Vec<String>> {
             rest = rest.trim_start_matches('\n');
         }
         if !part.trim().is_empty() {
-            parts.push(part);
+            parts.push(SplitPart {
+                text: part,
+                newline_after,
+            });
+        } else if newline_after && let Some(previous) = parts.last_mut() {
+            previous.newline_after = true;
         }
     }
-    parts.retain(|p| !p.trim().is_empty());
+    parts.retain(|p| !p.text.trim().is_empty());
     (!parts.is_empty()).then_some(parts)
 }
 

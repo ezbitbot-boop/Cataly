@@ -142,37 +142,150 @@ fn tilde(text: &str, home: &str) -> String {
     out
 }
 
-/// [`mask`], then Basic credentials and "password/secret/token/api key = value" pairs, whose name
-/// stays visible (DISC-IN req. 56).
+/// [`mask`], then Basic credentials, "password/secret/token/api key = value" pairs, whose name
+/// stays visible (DISC-IN req. 56), and credentials in URLs and authorization headers. These rules
+/// read the same text and their spans are joined, so neither can hide a secret from the other.
 pub(crate) fn mask_all(text: &str) -> String {
-    static PAIRS: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
+    // Header syntax identifies even a short credential that looks like ordinary prose.
+    static AUTH: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r#"(?-u:\b)((?i-u:basic)[ \t]+|(?i-u:password|passwd|secret|token|api[ _-]?key)[ \t]*[:=][ \t]*)("[^"\n]*"|'[^'\n]*'|[^ \t\r\n,;]+)"#,
+            r"(?i-u:\bauthorization[ \t]*:[ \t]*(?:basic|bearer)[ \t]+)([a-zA-Z0-9._~+/-]+=*)",
         )
         .ok()
     });
     let masked = mask_shapes(text);
-    let out = match PAIRS.as_ref() {
-        Some(re) => re
-            .replace_all(&masked, |c: &regex::Captures<'_>| {
-                let name = c.get(1).map_or("", |m| m.as_str());
-                let value = c.get(2).map_or("", |m| m.as_str());
-                // "Basic" needs a credential-shaped word, so prose such as "basic idea" stays.
-                let credential = value.len() >= 12
-                    && value
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
-                    && value.bytes().any(|b| b.is_ascii_digit() || b == b'=');
-                if name.trim().eq_ignore_ascii_case("basic") && !credential {
-                    format!("{name}{value}")
-                } else {
-                    format!("{name}{MASK}")
-                }
-            })
-            .into_owned(),
-        None => masked.into_owned(),
-    };
+    let mut spans = pair_spans(&masked);
+    spans.extend(userinfo_spans(&masked));
+    if let Some(auth) = AUTH.as_ref() {
+        spans.extend(
+            auth.captures_iter(&masked)
+                .filter_map(|c| c.get(1).map(|m| (m.start(), m.end()))),
+        );
+    }
+    spans.sort_unstable();
+    let mut out = String::with_capacity(masked.len());
+    let mut copied = 0;
+    let mut spans = spans.into_iter().peekable();
+    while let Some((start, mut end)) = spans.next() {
+        while let Some(&(next, next_end)) = spans.peek() {
+            if next > end {
+                break;
+            }
+            end = end.max(next_end);
+            spans.next();
+        }
+        let start = start.max(copied);
+        out.push_str(masked.get(copied..start).unwrap_or_default());
+        out.push_str(MASK);
+        copied = copied.max(end);
+    }
+    out.push_str(masked.get(copied..).unwrap_or_default());
     mask_known(&out).into_owned()
+}
+
+/// The values of Basic credentials and "password/secret/token/api key = value" pairs in `text`.
+fn pair_spans(text: &str) -> Vec<(usize, usize)> {
+    static PAIRS: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?-u:\b)((?i-u:basic)[ \t]+|_{0,2}(?i-u:(?:[a-z][a-z0-9]*[_-])*(?:password|passwd|secret|token|api[ _-]?key))["'`*_]*[ \t]*[:=](?:(?:\*{1,2}|_{1,2})[ \t]+|[ \t]*))("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`+|[^ \t\r\n,;]+)"#,
+        )
+        .ok()
+    });
+    let mut spans = Vec::new();
+    let Some(re) = PAIRS.as_ref() else {
+        return spans;
+    };
+    let mut at = 0;
+    while let Some(c) = re.captures_at(text, at) {
+        let Some(value) = c.get(2) else { break };
+        let name = c.get(1).map_or("", |m| m.as_str());
+        let word = value.as_str();
+        at = value.end();
+        if name.trim().eq_ignore_ascii_case("basic") {
+            // Only Base64 belongs to the credential, not its Markdown or prose punctuation.
+            let body = word
+                .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '/' | '='))
+                .next()
+                .unwrap_or_default();
+            // The rest after the Base64, or all of a word that is no credential, is read again:
+            // it may start a pair of its own (`basic password: x`).
+            at = value.start();
+            if basic_credential(body) {
+                at += body.len();
+                spans.push((value.start(), at));
+            }
+            continue;
+        }
+        if word.starts_with('`') {
+            at += code_value_tail(text.get(at..).unwrap_or_default(), word.len());
+        }
+        spans.push((value.start(), at));
+    }
+    spans
+}
+
+/// HTTP(S) user information can be a token without a password. Other schemes may have a
+/// public login name (`ssh://git@host`), so mask those only when they carry a password.
+fn userinfo_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    for (at, _) in text.match_indices("://") {
+        let start = at + 3;
+        let scheme = text.get(..at).and_then(|t| t.chars().next_back());
+        if !scheme.is_some_and(|c| c.is_ascii_alphanumeric()) {
+            continue;
+        }
+        let rest = text.get(start..).unwrap_or_default();
+        let authority = rest
+            .find(|c: char| {
+                // A quote of `'` may sit in a user name; `"`, backticks and angle brackets cannot.
+                c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '`' | '<' | '>')
+            })
+            .unwrap_or(rest.len());
+        // The last `@` ends the user information, even past an unencoded one in the password.
+        let Some(end) = rest.get(..authority).and_then(|a| a.rfind('@')) else {
+            continue;
+        };
+        let scheme = text
+            .get(..at)
+            .and_then(|s| s.rsplit(|c: char| !c.is_ascii_alphabetic()).next())
+            .unwrap_or_default();
+        if scheme.eq_ignore_ascii_case("http")
+            || scheme.eq_ignore_ascii_case("https")
+            || rest.get(..end).is_some_and(|user| user.contains(':'))
+        {
+            spans.push((start, start + end));
+        }
+    }
+    spans
+}
+
+/// "Basic" needs a credential-shaped word, not prose such as "basic idea".
+fn basic_credential(word: &str) -> bool {
+    // Base64 has `=` only as padding at its end, so `password=x` is a pair, not a credential.
+    let core = word.trim_end_matches('=');
+    word.len() >= 12
+        && !core.contains('=')
+        && (core.len() < word.len() || core.bytes().any(|b| b.is_ascii_digit()))
+}
+
+/// Through the matching backtick run, or the end of the line for an unfinished quoted value.
+fn code_value_tail(tail: &str, width: usize) -> usize {
+    let line = tail.split('\n').next().unwrap_or_default();
+    let mut at = 0;
+    while let Some(start) = line.get(at..).and_then(|s| s.find('`')) {
+        at += start;
+        let run = line
+            .get(at..)
+            .unwrap_or_default()
+            .bytes()
+            .take_while(|b| *b == b'`')
+            .count();
+        at += run;
+        if run == width {
+            return at;
+        }
+    }
+    line.len()
 }
 
 /// The name of the first built-in shape found in `bytes`, never the matched text.
@@ -334,6 +447,90 @@ mod tests {
             "{shown}"
         );
         assert!(!mask_all("my password: Kx9-velvet-77 and Kx9-velvet-77").contains("velvet"));
+        let json = mask_all(r#"{"password": "hunter\"two\"x", 'token':'s3cr\'et', "user": "amy"}"#);
+        assert!(
+            !json.contains("hunter") && !json.contains("two") && !json.contains("s3cr"),
+            "{json}"
+        );
+        assert!(
+            json.contains(r#""password": [masked]"#) && json.contains("amy"),
+            "{json}"
+        );
+        assert_eq!(mask_all("password=abc next"), "password=[masked] next");
+        assert_eq!(
+            mask_all("**DB_PASSWORD** = ``sample`violet``; next"),
+            "**DB_PASSWORD** = [masked]; next"
+        );
+        assert_eq!(
+            mask_all(
+                "**Password:** `sample violet` and `Authorization: Basic ZXhhbXBsZTphYmMxMjM=`."
+            ),
+            "**Password:** [masked] and `Authorization: Basic [masked]`."
+        );
+        assert_eq!(mask_all("a `basic idea`"), "a `basic idea`");
+        assert_eq!(
+            mask_all("Authorization: Basic YTpi and proxy-authorization: bearer short.key"),
+            "Authorization: Basic [masked] and proxy-authorization: bearer [masked]"
+        );
+        assert_eq!(
+            mask_all("HTTP basic password: hunter2 here"),
+            "HTTP basic password: [masked] here"
+        );
+        assert_eq!(
+            mask_all("HTTP basic password=abc-hunter2 here"),
+            "HTTP basic password=[masked] here"
+        );
+        assert_eq!(
+            mask_all("Basic ZGVwbG95OnN5bnRoZXRpYzEyMzQ=)password=hunter2"),
+            "Basic [masked])password=[masked]"
+        );
+        for (text, shown) in [
+            (
+                "db at postgres://admin:s3cr3t-value@db.example:5432/app now",
+                "db at postgres://[masked]@db.example:5432/app now",
+            ),
+            (
+                "<https://u:p@ss@host.example/x>",
+                "<https://[masked]@host.example/x>",
+            ),
+            (
+                "check https://o'brien:violet77@api.example soon",
+                "check https://[masked]@api.example soon",
+            ),
+            (
+                "{'url':'https://db','password':'a@hunter2'}",
+                "{'url':'https://[masked]}",
+            ),
+            (
+                "check https://deploy:hunter2;token=abc@db.example soon",
+                "check https://[masked] soon",
+            ),
+            ("ssh://git@host.example/repo", "ssh://git@host.example/repo"),
+            (
+                "HTTPS://opaque@host.example",
+                "HTTPS://[masked]@host.example",
+            ),
+            ("https://host.example/a:b@c", "https://host.example/a:b@c"),
+            ("git@host.example:org/repo", "git@host.example:org/repo"),
+        ] {
+            assert_eq!(mask_all(text), shown, "{text}");
+        }
+        assert_eq!(
+            mask_all("__Password:__ sample-violet"),
+            "__Password:__ [masked]"
+        );
+        assert_eq!(
+            mask_all(
+                r#"`password` = "example private"; "refresh_token": "synthetic"; "user": "amy""#
+            ),
+            r#"`password` = [masked]; "refresh_token": [masked]; "user": "amy""#
+        );
+        assert_eq!(
+            mask_all(
+                r#"{"client_secret":"synthetic", "DB_PASSWORD":"synthetic", "secret_name":"visible"}"#
+            ),
+            r#"{"client_secret":[masked], "DB_PASSWORD":[masked], "secret_name":"visible"}"#
+        );
         let beside = format!("ghp_{} Kx9-velvet-77", "a1".repeat(18));
         assert_eq!(mask(&beside), "[masked] [masked]");
     }

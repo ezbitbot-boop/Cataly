@@ -16,7 +16,7 @@ use crate::store::lead::LeadWrite;
 /// Event kinds the lead hears (WS req. 3, A24, OJ req. 7, 52). A held room is told to the lead once
 /// (DESIGN 9.3, COORD-13), besides the reply the relay posts in the room; intake stops are the
 /// owner's to fix and stay with him.
-const TO_LEAD: [EventKind; 23] = [
+const TO_LEAD: [EventKind; 24] = [
     EventKind::ModelFallback,
     EventKind::ModelRestored,
     EventKind::ModelUnexpected,
@@ -29,6 +29,7 @@ const TO_LEAD: [EventKind; 23] = [
     EventKind::DecisionReplied,
     EventKind::PhoneEnded,
     EventKind::PhoneIntake,
+    EventKind::PromiseDue,
     EventKind::PrFeedback,
     EventKind::PrCheckFailed,
     EventKind::PrMerged,
@@ -259,6 +260,9 @@ fn text_of(e: &EventRecord, executable: &std::path::Path, files: Option<&ReportF
     {
         let _ = write!(text, "\nAnswer the owner with op answer on {on}, id {id}");
     }
+    if e.kind == EventKind::PromiseDue.name() {
+        promise_reply(&mut text, e.fields.as_deref());
+    }
     let body = proof.as_deref().or(e.body.as_deref());
     if let Some(body) = body.filter(|b| !b.trim().is_empty()) {
         if body.len() <= BODY_INLINE {
@@ -277,6 +281,23 @@ fn text_of(e: &EventRecord, executable: &std::path::Path, files: Option<&ReportF
         let _ = write!(text, "\n(body in {path})");
     }
     text
+}
+
+fn promise_reply(text: &mut String, fields: Option<&str>) {
+    let (Some(on), Some(room)) = (field(fields, "answers"), field(fields, "room")) else {
+        return;
+    };
+    // Slack routes answers to the request's thread itself and rejects room overrides.
+    let target = if on.starts_with("slack:") {
+        format!("{on} (omit room; Slack routes it to {room})")
+    } else {
+        format!("{on}, room {room}")
+    };
+    let id = field(fields, "id").map_or_else(String::new, |id| format!(", id {id}"));
+    let _ = write!(
+        text,
+        "\nPost the follow-up (or explain what changed) with op answer on {target}{id}. If the owner no longer needs it, use promise.end on {on}."
+    );
 }
 
 /// Follows the event stream and hands the lead's kinds to its inbox, once each, in order.
@@ -552,6 +573,31 @@ mod tests {
         );
         let plain = record(EventKind::TimerFired, Some(r#"{"answers":"","id":""}"#));
         assert!(!text_of(&plain, std::path::Path::new("cataly"), None).contains("Answer"));
+    }
+
+    #[test]
+    fn a_promise_names_an_answer_route_its_relay_accepts() {
+        for (on, room, target) in [
+            (
+                "slack:C1/100.001",
+                "C1:100.001",
+                "slack:C1/100.001 (omit room; Slack routes it to C1:100.001)",
+            ),
+            ("discord:1/2", "3", "discord:1/2, room 3"),
+        ] {
+            let id = "promise:1000:42:every:2000";
+            let fields = serde_json::json!({ "answers": on, "room": room, "id": id }).to_string();
+            let due = record(EventKind::PromiseDue, Some(&fields));
+            let text = text_of(&due, std::path::Path::new("cataly"), None);
+            assert!(
+                text.contains(&format!("op answer on {target}, id {id}.")),
+                "{text}"
+            );
+            let legacy_fields = serde_json::json!({ "answers": on, "room": room }).to_string();
+            let legacy = record(EventKind::PromiseDue, Some(&legacy_fields));
+            let text = text_of(&legacy, std::path::Path::new("cataly"), None);
+            assert!(text.contains(&format!("op answer on {target}.")), "{text}");
+        }
     }
 
     /// A turn's last words reach the lead marked as not posted, and why: its thread is the lead's,

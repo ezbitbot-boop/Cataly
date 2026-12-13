@@ -34,7 +34,7 @@ const WIND: Duration = Duration::from_secs(8);
 /// A running delegation silent this long is a stall (VOICE req. 67).
 const STALL: Duration = Duration::from_secs(120);
 /// Finished work keeps blocking idle close for this long.
-const AFTER_WORK: Duration = Duration::from_secs(10);
+pub(crate) const AFTER_WORK: Duration = Duration::from_secs(10);
 /// Pause rules for offers (VOICE req. 76, 78).
 const OWNER_QUIET: Duration = Duration::from_millis(1500);
 const OUTPUT_QUIET: Duration = Duration::from_millis(700);
@@ -243,6 +243,14 @@ pub(crate) fn config(settings: &Settings, greeting: Option<&str>) -> Value {
             ..
         } => gpt_live(settings, backend_model, reasoning_effort, greeting),
         Provider::Gemini { .. } => gemini_setup(settings),
+        Provider::Codex => json!({
+            "voice": settings.voice,
+            "wake_dbfs": settings.wake_dbfs,
+            "instructions": format!(
+                "{}\nOwner's conversational preferences, subordinate to the rules above:\n{}",
+                link::CODEX_INSTRUCTIONS, settings.preferences
+            ),
+        }),
     }
 }
 
@@ -414,6 +422,9 @@ impl<H: VoiceHost> Session<H> {
 
     /// The reply queue changed (a new lead reply arrived).
     pub(crate) fn set_replies(&mut self, replies: Vec<Reply>) {
+        if matches!(self.settings.provider, Provider::Codex) {
+            return;
+        }
         let offered = self.offer.as_ref().map(|o| o.reply);
         self.replies = replies.into();
         if let Some(id) = offered
@@ -527,6 +538,10 @@ impl<H: VoiceHost> Session<H> {
 
     /// A cap was reached: announce it and close 8 s later; only audio goes out meanwhile.
     pub(crate) fn wind_down(&mut self) {
+        if matches!(self.settings.provider, Provider::Codex) {
+            self.close("voice cap");
+            return;
+        }
         if self.state != State::Live {
             if self.state == State::Starting {
                 self.finish();
@@ -583,7 +598,8 @@ impl<H: VoiceHost> Session<H> {
 
     /// Whether anything blocks idle close (VOICE req. 67).
     pub(crate) fn busy(&self, now: Instant) -> bool {
-        self.tool_running
+        self.link.pending_work()
+            || self.tool_running
             || !self.queue.is_empty()
             || self.delegations.iter().any(|d| {
                 d.running()

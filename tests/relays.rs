@@ -1023,6 +1023,106 @@ fn a_long_slack_answer_and_its_later_turn_stay_in_the_request_thread() {
     long_answer_in_thread(0);
 }
 
+#[test]
+fn slack_follow_up_with_the_parent_named_still_confirms_in_its_thread() {
+    let slack = FakeSlack::start();
+    let mut hub = relay_hub(None, Some(&slack), "");
+    hub.tool_answers();
+    hub.start();
+    ready(&hub, &["slack"]);
+    lead_idle(&hub);
+    let root = slack.say(
+        GEN,
+        fake_slack::OWNER,
+        &format!("<@{}> check later", fake_slack::ACCOUNT),
+        None,
+    );
+    hub.until(WAIT, || {
+        (!requests(&hub, &format!("[slack {GEN}/{root}]")).is_empty()).then_some(())
+    });
+    let (mut lead, _) = support::LeadBridge::connect(&hub);
+    let message = format!("slack:{GEN}/{root}");
+    let (said, error) = lead.tool(&json!({
+        "op": "answer", "message": message, "text": "I've started the check."
+    }));
+    assert!(!error, "{said}");
+    let follow = "I'll report in 30 minutes.";
+    let (said, error) = lead.tool(&json!({
+        "op": "answer", "message": message, "room": GEN, "text": follow
+    }));
+    assert!(!error, "{said}");
+    let notice = |post: &fake_slack::Seen| {
+        post.body["text"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("약속이 등록되었습니다 · "))
+    };
+    let posts = slack.wait(WAIT, |f| {
+        let posts = f.calls("chat.postMessage");
+        posts.iter().any(notice).then_some(posts)
+    });
+    assert!(
+        posts
+            .iter()
+            .any(|p| p.body["text"] == follow && p.body["thread_ts"] == root)
+    );
+    let confirmations: Vec<_> = posts.iter().filter(|p| notice(p)).collect();
+    assert_eq!(confirmations.len(), 1, "{posts:?}");
+    assert_eq!(confirmations[0].body["thread_ts"], root);
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn slack_posts_one_promise_confirmation_in_the_final_answers_thread() {
+    let slack = FakeSlack::start();
+    let mut hub = relay_hub(None, Some(&slack), "");
+    let first = "I'll check in 30 minutes.";
+    let last = "If it finishes before then, I'll update you.";
+    let answer = format!("{first}\n{}\n{last}", "status ".repeat(700));
+    hub.fixture("omp", "answer.json", Some(&json!(answer).to_string()));
+    hub.start();
+    ready(&hub, &["slack"]);
+    lead_idle(&hub);
+    let root = slack.say(
+        GEN,
+        fake_slack::OWNER,
+        &format!("<@{}> check later", fake_slack::ACCOUNT),
+        None,
+    );
+    let notice = |post: &fake_slack::Seen| {
+        post.body["text"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("약속이 등록되었습니다 · "))
+    };
+    let posts = slack.wait(WAIT, |f| {
+        let posts = f.calls("chat.postMessage");
+        posts.iter().any(notice).then_some(posts)
+    });
+    let in_thread = slack_posts_in(&slack, GEN, &root);
+    assert!(in_thread.len() >= 3, "{in_thread:?}");
+    assert!(
+        in_thread[0].body["text"]
+            .as_str()
+            .unwrap()
+            .starts_with(first)
+    );
+    assert!(
+        in_thread[..in_thread.len() - 1]
+            .iter()
+            .any(|part| part.body["text"].as_str().unwrap().ends_with(last))
+    );
+    let registered: Vec<_> = posts.iter().filter(|post| notice(post)).collect();
+    assert_eq!(registered.len(), 1, "{posts:?}");
+    assert_eq!(registered[0].body["channel"], GEN);
+    assert_eq!(registered[0].body["thread_ts"], root);
+    assert!(
+        registered[0].body["text"]
+            .as_str()
+            .unwrap()
+            .contains(" / 작업 보고 또는 종료 시")
+    );
+    assert!(hub.stop().success());
+}
+
 /// A rate limit beyond the client's retry budget on the first part keeps the answer in the
 /// request's thread once Slack takes posts again.
 #[test]

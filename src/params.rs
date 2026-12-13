@@ -318,7 +318,7 @@ params! {
     /// Include closed, retired and inactive ones.
     ALL: "all", Type::Flag, "include closed and inactive ones", [Lead], false;
     /// A message's idempotency key.
-    ID: "id", Type::Text, "work.send: a stable message ID; answer: only the occurrence ID a timer.fired event names for that message (each occurrence's follow-up posts once); phone.cancel: the escalation", [Lead], false;
+    ID: "id", Type::Text, "work.send: a stable message ID; answer: only the occurrence ID a timer.fired or promise.due event names for that message (each occurrence's follow-up posts once); phone.cancel: the escalation", [Lead], false;
     WORKFLOW: "workflow", Type::Choice(crate::host::Workflow::NAMES), "work.open or work.send: one managed Superkit workflow for authorized work; omit for ordinary messages", [Lead], false;
     /// An inbox entry's number.
     INDEX: "index", Type::Int, "inbox.confirm: the entry's number as op inbox lists it", [Lead], false;
@@ -336,7 +336,7 @@ params! {
     MESSAGE: "message", Type::Text, "the owner's message as received (discord:<room>/<message>), or the announcing message ID; decision.open: an existing Discord message to link; decision.close: the original Discord owner message that settles it", [Lead], false;
     FOLLOW_UP: "follow_up", Type::Text, "hub.restart: the one check or report the owner asked for after restart", [Lead], false;
     /// Why.
-    REASON: "reason", Type::Text, "why; phone.call with urgent: what is lost by waiting", [Lead], false;
+    REASON: "reason", Type::Text, "why; phone.call with urgent: what is lost by waiting; timer.cancel: why a timer that answers an owner message goes while nothing was posted there since it was set", [Lead], false;
     /// A job, integration or worker name.
     NAME: "name", Type::Text, "a name: the job's, the timer's, the integration's, the worker's or (persona.set) Cataly's own", [Lead], false;
     /// When a one-shot timer fires.

@@ -179,6 +179,46 @@ impl Terminal {
         }
     }
 
+    fn choose_model(&self, models: &[String]) -> Result<String, Failure> {
+        const PAGE: usize = 10;
+        let mut start = 0;
+        loop {
+            for (i, model) in models.iter().enumerate().skip(start).take(PAGE) {
+                #[cfg(windows)]
+                if self.wizard.is_some() && std::env::var_os("CATALY_SETUP_MODEL_LIST").is_some() {
+                    out::wizard_frame('M', model).map_err(|e| Failure::Refused(e.to_string()))?;
+                }
+                out::line(&format!("{}. {model}", i + 1));
+            }
+            let prompt = if models.is_empty() {
+                "Enter a chat model (provider/id) or leave blank for panel only:"
+            } else if models.len() <= PAGE {
+                "Chat model: number or provider/id. Leave blank for panel only:"
+            } else {
+                "Chat model: number or provider/id. N/P: next/previous. Blank: panel only."
+            };
+            let answer = self
+                .ask(prompt)
+                .ok_or_else(|| Failure::Refused("Model selection cancelled.".into()))?;
+            if models.is_empty() || answer.is_empty() || model_selector(&answer) {
+                return Ok(answer);
+            }
+            if answer.eq_ignore_ascii_case("n") && start + PAGE < models.len() {
+                start += PAGE;
+            } else if answer.eq_ignore_ascii_case("p") && start > 0 {
+                start -= PAGE;
+            } else if let Ok(number) = answer.parse::<usize>()
+                && let Some(index) = number.checked_sub(1)
+                && (start..start + PAGE).contains(&index)
+                && let Some(model) = models.get(index)
+            {
+                return Ok(model.clone());
+            } else {
+                out::line("Choose a number shown on this page or enter provider/id.");
+            }
+        }
+    }
+
     /// One answer typed without echo. `None` also when echo cannot be turned off: then nothing is
     /// asked, so a token never shows on the screen.
     #[cfg(unix)]
@@ -571,7 +611,7 @@ pub(super) fn run_setup(
     } else {
         None
     };
-    let mut decided = decide(p, paths, &planned, text, discord, wizard)?;
+    let mut decided = decide(p, paths, &planned, text, discord, term.filter(|_| wizard))?;
     if let Some(what) = edited {
         decided.items.insert(0, Item::new("config", what, true));
     }
@@ -678,7 +718,7 @@ fn decide(
     planned: &Config,
     mut text: String,
     discord: Option<Discord>,
-    wizard: bool,
+    wizard: Option<&Terminal>,
 ) -> Result<Decided, Failure> {
     let mut items = Vec::new();
     let mut profile = Vec::new();
@@ -730,15 +770,22 @@ fn decide(
             true,
         ));
     }
-    let (mut text, voice) = if wizard {
-        // The first-run wizard only sets up text. Do not change an existing voice setup.
-        (text, None)
+    let text = lead(planned, text, &mut items, wizard)?;
+    let (text, voice) = if let Some(term) = wizard {
+        #[cfg(all(windows, feature = "voice"))]
+        {
+            super::setup_voice::wizard(term, paths, planned, text, discord.as_ref(), &mut items)?
+        }
+        #[cfg(not(all(windows, feature = "voice")))]
+        {
+            let _ = term;
+            (text, None)
+        }
     } else {
         super::setup_voice::decide(p, paths, planned, text, discord.as_ref(), &mut items)?
     };
-    text = lead(planned, text, &mut items)?;
     items.push(eval_item(planned));
-    let (text, home) = if wizard {
+    let (text, home) = if wizard.is_some() {
         // Opening the desktop wizard never creates a GitHub backup or changes one already set.
         (text, None)
     } else {
@@ -793,16 +840,50 @@ fn discord_channels(planned: &Config, d: &Discord) -> Item {
     )
 }
 
-/// Cataly's model: the flag, else the config's, else the one OMP starts with.
-fn lead(planned: &Config, mut text: String, items: &mut Vec<Item>) -> Result<String, Failure> {
+/// The flag or saved model wins. Only the desktop wizard asks when OMP has no default.
+fn lead(
+    planned: &Config,
+    mut text: String,
+    items: &mut Vec<Item>,
+    wizard: Option<&Terminal>,
+) -> Result<String, Failure> {
+    let setting = &planned.omp.path;
+    let omp = crate::omp::resolve(setting).filter(|path| wizard.is_none() || path.is_absolute());
+    #[cfg(windows)]
+    let omp = omp.or_else(|| {
+        // Get OMP can install it while Setup is open. Neither Setup nor an already-running
+        // hub inherits the resulting user PATH change.
+        if wizard.is_none() || !setting.eq_ignore_ascii_case("omp") {
+            return None;
+        }
+        let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+        let exe = local.join("omp").join("omp.exe");
+        (exe.is_absolute() && exe.is_file()).then_some(exe)
+    });
+    if wizard.is_some() {
+        if let Some(path) = &omp {
+            if !Path::new(setting).is_absolute() {
+                let path = path.display().to_string();
+                text = file::set_omp_path(&text, &path).map_err(Failure::Refused)?;
+                items.push(Item::new("omp", format!("OMP: {path}"), true));
+            }
+        } else {
+            items.push(Item::new(
+                "omp",
+                "OMP not found. Chat is unavailable.",
+                false,
+            ));
+        }
+    }
     if let Some(l) = &planned.lead {
         items.push(Item::new("Cataly", l.model.clone(), false));
         return Ok(text);
     }
-    let offered = crate::omp::resolve(&planned.omp.path)
-        .and_then(|omp| block_on(crate::omp::usage::default_model(&omp)));
-    match offered {
-        Some(model) => {
+    let offered = omp
+        .as_deref()
+        .and_then(|path| block_on(crate::omp::usage::default_model(path)));
+    match (offered, wizard, omp.as_deref()) {
+        (Some(model), _, _) => {
             text = file::set_lead_model(&text, &model, file::Thinking::Keep)
                 .map_err(Failure::Refused)?;
             items.push(Item::new(
@@ -811,7 +892,21 @@ fn lead(planned: &Config, mut text: String, items: &mut Vec<Item>) -> Result<Str
                 true,
             ));
         }
-        None => items.push(Item::new(
+        (None, Some(input), Some(path)) => {
+            let models = block_on(crate::omp::usage::chat_models(path));
+            let model = input.choose_model(&models)?;
+            if model.is_empty() {
+                items.push(Item::new(
+                    "Cataly",
+                    "Panel only. Messages will wait for a chat model.",
+                    false,
+                ));
+            } else {
+                text = set_value(&text, ("cataly", "model", "--model"), &model)?;
+                items.push(Item::new("Cataly", model, true));
+            }
+        }
+        (None, _, _) => items.push(Item::new(
             "Cataly",
             "none: OMP names no default model; messages wait until `cataly setup --model provider/id`",
             false,
@@ -1001,7 +1096,8 @@ fn service(
             if let Some(omp) = crate::omp::resolve(&planned.omp.path)
                 && !Path::new(&planned.omp.path).is_absolute()
             {
-                text = set_key(&text, "omp", "path", &omp.display().to_string());
+                text = file::set_omp_path(&text, &omp.display().to_string())
+                    .map_err(Failure::Refused)?;
             }
             items.push(Item::new(
                 "service",
@@ -1037,7 +1133,10 @@ fn service(
 fn print_summary(paths: &Paths, items: &[Item], creating: bool, pending: bool) {
     if out::wizard_active() {
         for item in items {
-            if matches!(item.what, "discord" | "channels") {
+            if matches!(
+                item.what,
+                "discord" | "channels" | "omp" | "Cataly" | "voice" | "voice cost" | "voice access"
+            ) {
                 out::line(&item.value);
             }
         }
@@ -1123,8 +1222,8 @@ fn apply(
             notes.extend(more.into_iter().map(|n| format!("  {n}")));
         }
         ServiceStep::Disable(layout) => {
-            if let Some(file) =
-                block_on(crate::sys::service::disable(layout)).map_err(Failure::Refused)?
+            if let Some(file) = block_on(super::install::disable_service(layout, paths))
+                .map_err(Failure::Refused)?
             {
                 notes.push(format!("service stopped and {} removed", file.display()));
             }
@@ -1256,5 +1355,78 @@ mod tests {
     #[test]
     fn a_new_file_with_a_setting_is_valid() {
         assert!(config::parse(&set_key(NEW_FILE, "hub", "log_level", "info")).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wizard_uses_the_number_shown_in_the_omp_catalog() {
+        let mut models: Vec<_> = [
+            "gpt-5.6-luna",
+            "gpt-6-astra",
+            "gpt-6-luna",
+            "gpt-6-sol",
+            "gpt-6.1-sol",
+            "gpt-6.1-terra",
+            "gpt-6.2-astra",
+            "gpt-6.2-sol",
+            "gpt-6.3-astra",
+        ]
+        .iter()
+        .map(|id| format!("openai-codex/{id}"))
+        .collect();
+        let pick = |models: &[String], answers: &[&str]| {
+            let (send, lines) = mpsc::channel();
+            for answer in answers {
+                send.send((*answer).to_owned()).unwrap();
+            }
+            drop(send);
+            Terminal { lines }.choose_model(models).ok()
+        };
+        assert_eq!(
+            pick(&models, &["0", "10", "9"]).as_deref(),
+            Some("openai-codex/gpt-6.3-astra")
+        );
+        assert_eq!(pick(&models, &[""]).as_deref(), Some(""));
+        assert_eq!(pick(&models, &["other/id"]).as_deref(), Some("other/id"));
+        models.extend(["p/ten".into(), "p/eleven".into()]);
+        assert_eq!(
+            pick(&models, &["11", "n", "11"]).as_deref(),
+            Some("p/eleven")
+        );
+        assert_eq!(pick(&models, &["N", "P", "10"]).as_deref(), Some("p/ten"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wizard_only_asks_for_a_missing_model_and_validates_the_choice() {
+        let choose = |text: &str, answer: Option<&str>| {
+            let (send, lines) = mpsc::channel();
+            if let Some(answer) = answer {
+                send.send(answer.to_string()).unwrap();
+            }
+            drop(send);
+            let planned = config::parse(text).unwrap();
+            lead(
+                &planned,
+                text.into(),
+                &mut Vec::new(),
+                Some(&Terminal { lines }),
+            )
+        };
+        // An executable with no modelRoles output, independent of the developer's profile.
+        let exe = crate::omp::resolve("true").unwrap();
+        let text = file::set_omp_path("", exe.to_str().unwrap()).unwrap();
+        assert!(matches!(choose(&text, None), Err(Failure::Refused(_))));
+        assert!(matches!(
+            choose(&text, Some("alias")),
+            Err(Failure::Usage(_))
+        ));
+        assert_eq!(choose(&text, Some("")).ok().as_ref(), Some(&text));
+        let chosen = choose(&text, Some("fake/primary")).ok().unwrap();
+        assert_eq!(
+            config::parse(&chosen).unwrap().lead.unwrap().model,
+            "fake/primary"
+        );
+        assert_eq!(choose(&chosen, None).ok(), Some(chosen));
     }
 }

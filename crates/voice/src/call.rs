@@ -91,16 +91,34 @@ pub async fn run<H: VoiceHost>(
     let (owner_tx, owner) = mpsc::channel(256);
     let (play, play_rx) = mpsc::channel(16);
     let discord = crate::discord::Voice::new(Arc::clone(&settings), Arc::clone(&host));
-    let connection = discord.run(gateway, presence_tx, owner_tx, play_rx, shutdown.clone());
-    let call = run_with_audio(
-        Arc::clone(&settings),
-        key,
-        host,
-        CallAudio { owner, play },
-        presence,
-        control,
-        shutdown,
-    );
+    let (leave, leaving) = watch::channel(false);
+    let mut discord_stop = shutdown.clone();
+    let connection = async {
+        let connection = discord.run(gateway, presence_tx, owner_tx, play_rx, leaving);
+        tokio::pin!(connection);
+        tokio::select! {
+            biased;
+            () = async { drop(discord_stop.wait_for(|stop| *stop).await); } => {
+                leave.send_replace(true);
+                connection.await
+            }
+            result = &mut connection => result,
+        }
+    };
+    let call = async {
+        let result = run_with_audio(
+            Arc::clone(&settings),
+            key,
+            host,
+            CallAudio { owner, play },
+            presence,
+            control,
+            shutdown,
+        )
+        .await;
+        leave.send_replace(true);
+        result
+    };
     // Both sides must finish cleanup; dropping either future can strand a Discord connection
     // or skip the provider close and accounting on a hub restart.
     let (connection, call) = tokio::join!(connection, call);
@@ -146,30 +164,11 @@ pub async fn run_with_audio<H: VoiceHost>(
         .held()
         .await
         .map_err(|e| format!("voice records: {}", e.0))?;
-    let mut core = Core {
-        caps: Caps {
-            daily: settings.daily_cap,
-            total: settings.total_cap,
-            spending_usd: settings.spending_cap_usd,
-        },
-        settings,
-        key,
-        host,
-        session: None,
-        playback: Playback::new(),
-        lead_in: LeadIn::default(),
-        loud_heard: Duration::ZERO,
-        present: false,
-        held,
-        today: None,
-        total: 0.0,
-        capped: false,
-        failed: None,
-        finishing: None,
-        tools_tx,
-    };
+    let mut core = Core::new(settings, key, host, held, tools_tx);
     let mut tick = interval(Duration::from_millis(20));
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let codex = matches!(core.settings.provider, Provider::Codex);
+    let mut present_once = false;
     let result = loop {
         tokio::select! {
             _ = shutdown.changed() => break Ok(()),
@@ -178,7 +177,14 @@ pub async fn run_with_audio<H: VoiceHost>(
                     break Err("the voice connection ended".into());
                 }
                 let now_present = *presence.borrow_and_update();
+                if codex && !now_present && present_once {
+                    break Ok(());
+                }
+                present_once |= now_present;
                 core.presence(now_present).await;
+                if codex && now_present && core.session.is_none() {
+                    break Ok(());
+                }
             }
             frame = audio.owner.recv() => {
                 let Some(frame) = frame else {
@@ -228,6 +234,9 @@ pub async fn run_with_audio<H: VoiceHost>(
                 }
             },
         }
+        if codex && present_once && core.session.is_none() {
+            break Ok(());
+        }
     };
     if let Some(s) = core.session.as_mut() {
         s.close(result.as_ref().err().map_or("shutdown", String::as_str));
@@ -244,6 +253,41 @@ async fn recv<H: VoiceHost>(session: &mut Option<Session<H>>) -> crate::link::Li
 }
 
 impl<H: VoiceHost> Core<H> {
+    fn new(
+        settings: Arc<Settings>,
+        key: String,
+        host: Arc<H>,
+        held: Option<String>,
+        tools_tx: mpsc::Sender<Done>,
+    ) -> Self {
+        Self {
+            caps: Caps {
+                daily: settings.daily_cap,
+                total: settings.total_cap,
+                spending_usd: if matches!(settings.provider, Provider::Codex) {
+                    f64::INFINITY
+                } else {
+                    settings.spending_cap_usd
+                },
+            },
+            settings,
+            key,
+            host,
+            session: None,
+            playback: Playback::new(),
+            lead_in: LeadIn::default(),
+            loud_heard: Duration::ZERO,
+            present: false,
+            held,
+            today: None,
+            total: 0.0,
+            capped: false,
+            failed: None,
+            finishing: None,
+            tools_tx,
+        }
+    }
+
     fn status(&self) -> VoiceStatus {
         let state = if let Some(s) = &self.session {
             s.state().name()
@@ -353,7 +397,11 @@ impl<H: VoiceHost> Core<H> {
         if !self.may_start().await {
             return;
         }
-        let replies = self.host.replies().await.unwrap_or_default();
+        let replies = if matches!(self.settings.provider, Provider::Codex) {
+            Vec::new()
+        } else {
+            self.host.replies().await.unwrap_or_default()
+        };
         let greeting = greet.then(|| crate::text::greeting(replies.len()));
         let lead_in = if greet {
             Vec::new()
@@ -397,6 +445,10 @@ impl<H: VoiceHost> Core<H> {
             s.fail(reason.to_string());
         }
         self.failed = Some(reason.to_string());
+        if matches!(self.settings.provider, Provider::Codex) {
+            let _ = self.host.post(self.settings.text_channel, reason).await;
+            return;
+        }
         if self.held.is_some() {
             return;
         }
@@ -483,7 +535,7 @@ impl<H: VoiceHost> Core<H> {
             return;
         };
         self.playback.clear();
-        if !session.eventful() {
+        if matches!(self.settings.provider, Provider::Codex) || !session.eventful() {
             return;
         }
         let blocked = if let Some(f) = &self.failed {
@@ -571,6 +623,7 @@ async fn summarize<H: VoiceHost>(
     let per_minute = match settings.provider {
         Provider::Gemini { .. } => Some(0.0),
         Provider::OpenAi { .. } => settings.speech_price_per_minute,
+        Provider::Codex => None,
     };
     if let (Some(rate), Ok((day, _))) = (per_minute, host.ledger(&settings.zone).await) {
         let estimate = day.speech_seconds / 60.0 * rate + day.spend_usd;
@@ -631,7 +684,10 @@ async fn summary_call<H: VoiceHost>(
             }),
         )
     };
-    let (header, value) = settings.provider.auth(key);
+    let (header, value) = settings
+        .provider
+        .auth(key)
+        .ok_or("this voice provider has no summary API")?;
     match host
         .post_json(
             &endpoint.url(&path),

@@ -23,6 +23,10 @@ pub(crate) struct WorkerSettings {
     pub(crate) tailscale: bool,
     /// Normalised Git origins (`github.com/owner/name`): placement evidence and doctor checks.
     pub(crate) repos: Vec<String>,
+    /// Allow new Git work sessions on this worker to export explicit project facts.
+    pub(crate) memory_sync: bool,
+    /// Exact trusted URLs. Placement names discard the transport, user and port.
+    pub(crate) memory_repos: Vec<String>,
     /// Remote lanes at once.
     pub(crate) lanes: u32,
     /// How often the hub checks the worker while no lane keeps it connected: `hello` and `status`
@@ -68,6 +72,20 @@ pub(crate) fn normalise_origin(url: &str) -> Option<String> {
     let host = parts.first()?.to_ascii_lowercase();
     let path = parts.get(1..)?.join("/");
     Some(format!("{host}/{path}"))
+}
+
+fn memory_repo(url: &str) -> bool {
+    let Some(remote) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("ssh://git@"))
+        .or_else(|| url.strip_prefix("git@"))
+    else {
+        return false;
+    };
+    !remote.contains('@')
+        && !url.contains(char::is_whitespace)
+        && (!url.starts_with("git@") || remote.contains(':'))
+        && normalise_origin(url).is_some()
 }
 
 pub(super) fn parse(
@@ -139,6 +157,17 @@ pub(super) fn parse(
         let check = s
             .duration(errors, "check", CHECK_MIN, super::DAY)
             .unwrap_or(CHECK);
+        let memory_sync = s.bool(errors, "memory_sync").unwrap_or(false);
+        let memory_repos = s.strings(errors, "memory_repos").unwrap_or_default();
+        if memory_sync && memory_repos.is_empty() {
+            errors.push(s.error("memory_repos", "memory_sync requires trusted Git origins"));
+        }
+        if memory_repos.iter().any(|url| !memory_repo(url)) {
+            errors.push(s.error(
+                "memory_repos",
+                "expected HTTPS or Git SSH URLs without secrets",
+            ));
+        }
         s.finish(errors);
         out.insert(
             name.clone(),
@@ -148,6 +177,8 @@ pub(super) fn parse(
                 name: display,
                 tailscale,
                 repos,
+                memory_sync,
+                memory_repos,
                 lanes,
                 check,
             },
@@ -158,6 +189,26 @@ pub(super) fn parse(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_requires_explicit_trusted_origins() {
+        let settings = "[workers.box]\ndestination = \"dev@box\"\nmemory_sync = true\n";
+        assert!(crate::config::parse(settings).is_err());
+        for bad in [
+            "github.com/a/b",
+            "https://token@github.com/a/b",
+            "file:///a/b",
+        ] {
+            assert!(!memory_repo(bad));
+        }
+        for good in [
+            "https://github.com/a/b",
+            "ssh://git@host:2222/a/b",
+            "git@host:a/b",
+        ] {
+            assert!(memory_repo(good));
+        }
+    }
 
     #[test]
     fn origins_normalise_from_every_url_form() {

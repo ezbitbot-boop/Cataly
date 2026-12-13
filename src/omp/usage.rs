@@ -491,6 +491,34 @@ pub(crate) async fn default_model(omp: &Path) -> Option<String> {
     parse_default_model(&bytes)
 }
 
+/// OMP's available chat models, in catalog order. A typed selector is still allowed
+/// when the catalog is unavailable or the owner has not signed in yet.
+pub(crate) async fn chat_models(omp: &Path) -> Vec<String> {
+    let Ok(bytes) = read_command(omp, &["models", "--json"], CONFIG_TIMEOUT).await else {
+        return Vec::new();
+    };
+    parse_chat_models(&bytes)
+}
+
+fn parse_chat_models(bytes: &[u8]) -> Vec<String> {
+    let Ok(catalog) = serde_json::from_slice::<Value>(bytes) else {
+        return Vec::new();
+    };
+    catalog
+        .get("models")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|m| m.get("kind").is_none_or(|kind| kind == "chat"))
+        .filter_map(|m| {
+            let provider = m.get("provider")?.as_str()?;
+            let id = m.get("id")?.as_str()?;
+            let selector = format!("{provider}/{id}");
+            super::transcript::model_selector(&selector).then_some(selector)
+        })
+        .collect()
+}
+
 /// Configured chat selectors from OMP on the chosen session's host, in its working directory.
 /// A missing or unreadable OMP setting still permits direct input.
 pub(crate) async fn model_suggestions(omp: &Path, place: &Place, cwd: &Path) -> Vec<String> {
@@ -1065,6 +1093,23 @@ pub(crate) mod tests {
         assert_eq!(lease.held, ["a"]);
         assert!(parse_lease(br#"{"held":[1],"unknown":[]}"#).is_err());
         assert!(parse_lease(br#"{"held":[]}"#).is_err());
+    }
+
+    #[test]
+    fn setup_catalog_keeps_chat_selectors_in_omp_order() {
+        let catalog = br#"{"models":[
+            {"provider":"openai-codex","id":"gpt-6.3-astra","kind":"chat"},
+            {"provider":"other","id":"embedding","kind":"embedding"},
+            {"provider":"other","id":"bad\nid"},
+            {"provider":"other"},
+            {"provider":"local","id":"org/model"}
+        ]}"#;
+        assert_eq!(
+            parse_chat_models(catalog),
+            ["openai-codex/gpt-6.3-astra", "local/org/model"]
+        );
+        assert_eq!(parse_chat_models(br#"{"models":[]}"#), Vec::<String>::new());
+        assert_eq!(parse_chat_models(b"invalid"), Vec::<String>::new());
     }
 
     #[test]

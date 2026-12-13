@@ -44,7 +44,13 @@ pub(crate) fn intents(follow_threads: bool, voice: bool) -> u64 {
 
 /// Frames other parts of the hub send on the connection (voice's op 4), sent only once READY or
 /// RESUMED arrived; one connection holds the receiver at a time.
-pub(crate) type Ops = std::sync::Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Value>>>;
+pub(crate) type Ops = std::sync::Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<QueuedOp>>>;
+
+pub(crate) struct QueuedOp {
+    pub(crate) frame: Value,
+    /// Only subscription joins carry revocation; leaves must survive teardown.
+    pub(crate) revoked: Option<futures_util::future::BoxFuture<'static, ()>>,
+}
 
 /// A WebSocket URL: `wss://host[:port][/path]`, or `ws://` for a loopback host only.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -419,11 +425,26 @@ impl Gateway {
                     }
                 }
                 op = next_op(ops.as_deref_mut()), if ready => {
-                    let Some(op) = op else {
+                    let Some(mut op) = op else {
                         ops = None;
                         continue;
                     };
-                    if let Err(e) = send(&mut ws, &op).await {
+                    if let Some(revoked) = &mut op.revoked {
+                        if futures_util::FutureExt::now_or_never(&mut *revoked).is_some() {
+                            continue;
+                        }
+                        tokio::select! {
+                            biased;
+                            () = revoked => {
+                                // A cancelled sink write may have buffered a join. Drop this
+                                // socket rather than flushing that frame during another send.
+                                return End::Resume("voice join revoked during send".into());
+                            }
+                            result = send(&mut ws, &op.frame) => {
+                                if let Err(e) = result { return End::Resume(e); }
+                            }
+                        }
+                    } else if let Err(e) = send(&mut ws, &op.frame).await {
                         return End::Resume(e);
                     }
                 }
@@ -551,7 +572,7 @@ async fn presence_changed(followed: Option<&mut watch::Receiver<Value>>) -> bool
 }
 
 /// The next queued op, or never when there is no queue.
-async fn next_op(ops: Option<&mut tokio::sync::mpsc::Receiver<Value>>) -> Option<Value> {
+async fn next_op(ops: Option<&mut tokio::sync::mpsc::Receiver<QueuedOp>>) -> Option<QueuedOp> {
     match ops {
         Some(rx) => rx.recv().await,
         None => std::future::pending().await,
@@ -687,6 +708,77 @@ mod tests {
             }
         });
         port
+    }
+
+    #[tokio::test]
+    async fn a_revoked_queued_join_is_not_sent_when_gateway_becomes_ready() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            send_test(
+                &mut ws,
+                json!({"op": 10, "d": {"heartbeat_interval": 1000}}),
+            )
+            .await;
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let event: Value = serde_json::from_str(&text).unwrap();
+                if event["op"] == 2 {
+                    send_test(
+                        &mut ws,
+                        json!({"op":0,"s":1,"t":"READY","d":{"session_id":"s",
+                        "resume_gateway_url":format!("ws://127.0.0.1:{port}")}}),
+                    )
+                    .await;
+                } else if event["op"] == 4 {
+                    return event;
+                }
+            }
+            panic!("no leave reached the Gateway");
+        });
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let (consent, mut revoked) = watch::channel(false);
+        tx.send(QueuedOp {
+            frame: json!({"op":4,"d":{"channel_id":"11"}}),
+            revoked: Some(Box::pin(async move {
+                drop(revoked.wait_for(|stop| *stop).await);
+            })),
+        })
+        .await
+        .unwrap();
+        consent.send_replace(true);
+        tx.send(QueuedOp {
+            frame: json!({"op":4,"d":{"channel_id":null}}),
+            revoked: None,
+        })
+        .await
+        .unwrap();
+        let gateway = Gateway {
+            url: WsUrl::parse(&format!("ws://127.0.0.1:{port}")).unwrap(),
+            token: "fixture".into(),
+            intents: intents(false, true),
+            ops: Some(Arc::new(tokio::sync::Mutex::new(rx))),
+            presence: None,
+            presence_gap: PRESENCE_GAP,
+        };
+        let (stop, shutdown) = watch::channel(false);
+        let client =
+            tokio::spawn(async move { gateway.run(&Arc::new(Seen::default()), shutdown).await });
+        let leave = timeout(Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(leave, json!({"op":4,"d":{"channel_id":null}}));
+        stop.send_replace(true);
+        let _ = client.await.unwrap();
+    }
+
+    async fn send_test(
+        ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        frame: Value,
+    ) {
+        ws.send(Message::text(frame.to_string())).await.unwrap();
     }
 
     /// Check 5 (part): op 7 resumes, op 9 false identifies again after 1-5 s, a missed ACK resumes,

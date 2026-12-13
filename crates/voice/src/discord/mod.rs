@@ -99,7 +99,8 @@ impl<H: VoiceHost> Voice<H> {
             .flatten()
             .min();
             tokio::select! {
-                _ = shutdown.changed() => break Ok(()),
+                biased;
+                () = async { drop(shutdown.wait_for(|stop| *stop).await); } => break Ok(()),
                 g = gateway.recv() => {
                     let Some(g) = g else { break Err("the Gateway feed ended".to_string()) };
                     if let Err(e) = self.on_gateway(g, &events_tx).await {

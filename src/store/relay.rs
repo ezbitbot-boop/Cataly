@@ -264,7 +264,7 @@ pub(crate) enum RelayWrite {
         relay: String,
         room: String,
         source: String,
-        parts: Vec<(String, String)>,
+        parts: Vec<(String, String, bool)>,
         to: Option<String>,
         files: Option<String>,
     },
@@ -277,7 +277,7 @@ pub(crate) enum RelayWrite {
         source: String,
         turn: i64,
         start: i64,
-        parts: Vec<(String, String)>,
+        parts: Vec<(String, String, bool)>,
     },
     /// Pins a pending part's destination and whether an attempt may already have taken effect.
     PartState {
@@ -297,6 +297,21 @@ pub(crate) enum RelayWrite {
         remote: String,
         linked: bool,
     },
+    /// One confirmed post was inspected for promises; its receipt remains usable for ordering.
+    #[cfg(test)]
+    PostRead { id: i64 },
+    /// One answer from [`Reads::pending_answers`](super::Reads::pending_answers) was read for
+    /// promises. Only while `anchor` is still its group's newest pending receipt and the group is
+    /// still eligible: writes the prepared `watches` (promise ID, document), queues `notice` when a
+    /// watch was written, and consumes every receipt of the group, all at once. Otherwise nothing.
+    PromiseRead {
+        anchor: super::promise::PostedPart,
+        watches: Vec<(String, String)>,
+        notice: Option<String>,
+        promised: bool,
+    },
+    /// Claims a queued promise notice of this relay before it is sent, so it is sent at most once.
+    TakePromiseNotice { relay: String, id: i64 },
     /// The answer of a hand-off: `abandoned`, `posted` (a follow-up answered a request let go), or
     /// `dropped` with its pending parts discarded.
     Answer {
@@ -339,6 +354,11 @@ pub(crate) enum RelayDone {
     Kept(bool),
     /// The queued command is finished, but its selected receipt could not be rendered.
     ControlUnpostable(String),
+    /// [`RelayWrite::PromiseRead`]: whether the answer's receipts were consumed (and the rest
+    /// written).
+    PromiseRead(bool),
+    /// [`RelayWrite::TakePromiseNotice`]: whether this call claimed the notice.
+    PromiseNoticeTaken(bool),
 }
 
 /// One stored earlier-conversation row.
@@ -500,6 +520,8 @@ fn reset(tx: &Transaction<'_>, relay: &str) -> rusqlite::Result<()> {
         "read_marks",
         "owed_replies",
         "outbox_parts",
+        "posted_parts",
+        "promise_notices",
         "open_questions",
         "relay_state",
     ] {
@@ -607,10 +629,32 @@ pub(super) fn write(
         | RelayWrite::Hold { .. }
         | RelayWrite::ReleaseDoubts { .. }
         | RelayWrite::Flag { .. } => write_queue(tx, change, now),
-        RelayWrite::ReadMark { .. }
-        | RelayWrite::Outbox { .. }
-        | RelayWrite::PartState { .. }
-        | RelayWrite::PartDone { .. } => write_replies(tx, change, now),
+        RelayWrite::ReadMark {
+            relay,
+            room,
+            message,
+        } => {
+            tx.execute(
+                "INSERT OR IGNORE INTO read_marks (relay, room, message, at_ms) VALUES (?1, ?2, ?3, ?4)",
+                params![relay, room, message, now],
+            )?;
+            settle(tx, relay, room, message, now).map(|()| RelayDone::Done)
+        }
+        RelayWrite::Outbox { .. } | RelayWrite::PartState { .. } | RelayWrite::PartDone { .. } => {
+            write_replies(tx, change, now)
+        }
+        #[cfg(test)]
+        RelayWrite::PostRead { id } => super::promise::mark_read(tx, *id).map(|()| RelayDone::Done),
+        RelayWrite::PromiseRead {
+            anchor,
+            watches,
+            notice,
+            promised,
+        } => super::promise::read_answer(tx, anchor, watches, notice.as_deref(), *promised, now)
+            .map(RelayDone::PromiseRead),
+        RelayWrite::TakePromiseNotice { relay, id } => {
+            super::promise::take_notice(tx, relay, *id).map(RelayDone::PromiseNoticeTaken)
+        }
         RelayWrite::Answer { .. } | RelayWrite::Question { .. } | RelayWrite::Continue { .. } => {
             write_marks(tx, change, now)
         }
@@ -791,7 +835,10 @@ fn write_superkit(
                     relay: relay.clone(),
                     room: room.clone(),
                     source: message.clone(),
-                    parts: parts.clone(),
+                    parts: parts
+                        .iter()
+                        .map(|(nonce, text)| (nonce.clone(), text.clone(), false))
+                        .collect(),
                     to: None,
                     files: None,
                 },
@@ -992,17 +1039,6 @@ fn write_replies(
     now: i64,
 ) -> rusqlite::Result<RelayDone> {
     match change {
-        RelayWrite::ReadMark {
-            relay,
-            room,
-            message,
-        } => {
-            tx.execute(
-                "INSERT OR IGNORE INTO read_marks (relay, room, message, at_ms) VALUES (?1, ?2, ?3, ?4)",
-                params![relay, room, message, now],
-            )?;
-            settle(tx, relay, room, message, now).map(|()| RelayDone::Done)
-        }
         RelayWrite::Outbox {
             relay,
             room,
@@ -1022,25 +1058,25 @@ fn write_replies(
                 |r| r.get(0),
             )?;
             if existing == 0 {
-                for (idx, (nonce, text)) in parts.iter().enumerate() {
-                    tx.execute(
-                        "INSERT INTO outbox_parts (relay, room, source, idx, text, nonce, destination, \
-                         state, created_ms, updated_ms, files) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?8, 'pending', ?7, ?7, ?9)",
-                        params![
-                            relay,
-                            room,
-                            source,
-                            i64::try_from(idx).unwrap_or(i64::MAX),
-                            text,
-                            nonce,
-                            now,
-                            // Only the first part: the rest follow it, so an untried later part
-                            // never names a room over one where an earlier part was pinned.
-                            to.as_ref().filter(|_| idx == 0),
-                            files.as_ref().filter(|_| idx + 1 == parts.len())
-                        ],
-                    )?;
+                let mut insert = tx.prepare_cached(
+                    "INSERT INTO outbox_parts (relay, room, source, idx, text, nonce, destination, \
+                     state, created_ms, updated_ms, files, newline_after) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?8, 'pending', ?7, ?7, ?9, ?10)",
+                )?;
+                for (idx, (nonce, text, newline_after)) in parts.iter().enumerate() {
+                    // Only the first part names a room. The rest follow the last attempted part.
+                    insert.execute(params![
+                        relay,
+                        room,
+                        source,
+                        i64::try_from(idx).unwrap_or(i64::MAX),
+                        text,
+                        nonce,
+                        now,
+                        to.as_ref().filter(|_| idx == 0),
+                        files.as_ref().filter(|_| idx + 1 == parts.len()),
+                        newline_after,
+                    ])?;
                 }
             }
             // A late answer to a request let go with nothing stored is its answer all the same.
@@ -1171,10 +1207,11 @@ fn write_marks(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite:
             if !open || last_turn.is_none_or(|t| t >= *turn) || last_idx != Some(start - 1) {
                 return Ok(RelayDone::Done);
             }
-            for (i, (nonce, text)) in parts.iter().enumerate() {
+            for (i, (nonce, text, newline_after)) in parts.iter().enumerate() {
                 tx.execute(
                     "INSERT INTO outbox_parts (relay, room, source, idx, text, nonce, state, turn, \
-                     created_ms, updated_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?8, ?8)",
+                     created_ms, updated_ms, newline_after) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?8, ?8, ?9)",
                     params![
                         relay,
                         room,
@@ -1183,7 +1220,8 @@ fn write_marks(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite:
                         text,
                         nonce,
                         turn,
-                        now
+                        now,
+                        newline_after,
                     ],
                 )?;
             }
@@ -1200,42 +1238,57 @@ fn write_marks(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite:
 
 /// Retention (DISC-IN req. 52, DISC-OUT req. 29, 34).
 pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
-    // The messages Cataly's timers name, read once per statement; a timer document that is not
-    // valid JSON names none.
-    const TIMED: &str = "WITH timed(ref) AS (SELECT CASE WHEN json_valid(doc) \
-         THEN json_extract(doc, '$.message') END FROM coord WHERE kind = ?2)";
+    // The requests named by live timers and promises, read once per statement. A timer stores
+    // the whole reference; a promise stores the original relay route in its anchor.
+    const WATCHED: &str = "WITH watched(ref) AS (SELECT CASE WHEN json_valid(doc) THEN \
+         CASE WHEN kind = ?2 THEN json_extract(doc, '$.message') ELSE \
+         json_extract(doc, '$.relay') || ':' || json_extract(doc, '$.room') || '/' || \
+         json_extract(doc, '$.message') END END FROM coord WHERE kind IN (?2, ?3))";
     let old = now - KEEP_MS;
     // A lane answers in its own thread, so a lane hand-off's answer stays 'waiting'. A hand-off
-    // one of Cataly's timers answers stays while the timer lasts, with its answer's parts (where
-    // the answer went), so the timer's follow-up can be posted there.
+    // a timer or promise answers stays while the watch lasts, with its answer's parts (where
+    // the answer went), so the follow-up can be posted there.
     tx.execute(
         &format!(
-            "{TIMED} DELETE FROM handoffs AS h WHERE h.updated_ms < ?1 AND h.state = 'delivered' \
-             AND (h.target <> ?3 OR h.answer NOT IN ('waiting', 'posting')) \
-             AND (h.target <> ?5 OR h.answer <> 'posting') \
+            "{WATCHED} DELETE FROM handoffs AS h WHERE h.updated_ms < ?1 AND h.state = 'delivered' \
+             AND (h.target <> ?4 OR h.answer NOT IN ('waiting', 'posting')) \
+             AND (h.target <> ?6 OR h.answer <> 'posting') \
              AND NOT EXISTS (SELECT 1 FROM arrival_queue q \
              WHERE q.relay = h.relay AND q.room = h.room AND q.message = h.message) \
              AND NOT EXISTS (SELECT 1 FROM outbox_parts p WHERE p.relay = h.relay AND p.room = h.room \
-                            AND p.source = h.message || ?4 AND p.state = 'pending') \
+                            AND p.source = h.message || ?5 AND p.state = 'pending') \
              AND EXISTS (SELECT 1 FROM positions p WHERE p.relay = h.relay AND p.room = h.room \
              AND p.position >= h.seq) \
              AND h.relay || ':' || h.room || '/' || h.message \
-             NOT IN (SELECT ref FROM timed WHERE ref IS NOT NULL)"
+             NOT IN (SELECT ref FROM watched WHERE ref IS NOT NULL)"
         ),
-        params![old, super::coord::TIMER, inbox::LEAD, RESTART_RESULT_SUFFIX, SUPERKIT_TARGET],
+        params![
+            old,
+            super::coord::TIMER,
+            super::coord::PROMISE,
+            inbox::LEAD,
+            RESTART_RESULT_SUFFIX,
+            SUPERKIT_TARGET
+        ],
     )?;
     tx.execute(
         &format!(
-            "{TIMED} DELETE FROM outbox_parts AS p WHERE p.updated_ms < ?1 AND NOT EXISTS \
+            "{WATCHED} DELETE FROM outbox_parts AS p WHERE p.updated_ms < ?1 AND NOT EXISTS \
              (SELECT 1 FROM outbox_parts o WHERE o.relay = p.relay AND o.room = p.room \
              AND o.source = p.source AND o.state = 'pending') AND NOT EXISTS (SELECT 1 FROM \
              restart_follow_ups f WHERE f.relay = p.relay AND f.room = p.room \
-             AND (p.source = f.message OR p.source = f.message || ?3)) \
+             AND (p.source = f.message OR p.source = f.message || ?4)) \
              AND p.relay || ':' || p.room || '/' || p.source \
-             NOT IN (SELECT ref FROM timed WHERE ref IS NOT NULL)"
+             NOT IN (SELECT ref FROM watched WHERE ref IS NOT NULL)"
         ),
-        params![old, super::coord::TIMER, RESTART_RESULT_SUFFIX],
+        params![
+            old,
+            super::coord::TIMER,
+            super::coord::PROMISE,
+            RESTART_RESULT_SUFFIX
+        ],
     )?;
+    super::promise::maintain(tx, old)?;
     tx.execute("DELETE FROM read_marks WHERE at_ms < ?1", [old])?;
     tx.execute(
         &format!(
@@ -1953,7 +2006,7 @@ mod tests {
                 relay: "discord".into(),
                 room: "c".into(),
                 source: "12".into(),
-                parts: vec![("n0".into(), "answer".into())],
+                parts: vec![("n0".into(), "answer".into(), false)],
                 to: None,
                 files: None,
             })
@@ -2004,7 +2057,10 @@ mod tests {
             relay: "discord".into(),
             room: "c".into(),
             source: "12".into(),
-            parts: vec![("n0".into(), "a".into()), ("n1".into(), "b".into())],
+            parts: vec![
+                ("n0".into(), "a".into(), false),
+                ("n1".into(), "b".into(), false),
+            ],
             to: None,
             files: None,
         })
@@ -2080,7 +2136,7 @@ mod tests {
             source: "12".into(),
             turn,
             start,
-            parts: vec![(format!("n{start}"), format!("turn {turn}"))],
+            parts: vec![(format!("n{start}"), format!("turn {turn}"), false)],
         };
         // Nothing before the answer is stored.
         r(later(1, 0)).await.unwrap();
@@ -2088,7 +2144,10 @@ mod tests {
             relay: "discord".into(),
             room: "c".into(),
             source: "12".into(),
-            parts: vec![("n0".into(), "a".into()), ("n1".into(), "b".into())],
+            parts: vec![
+                ("n0".into(), "a".into(), false),
+                ("n1".into(), "b".into(), false),
+            ],
             to: None,
             files: None,
         })

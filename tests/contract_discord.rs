@@ -79,6 +79,54 @@ fn reference(c: &support::discord::Seen) -> Option<String> {
         .map(str::to_string)
 }
 
+/// A working Discord relay can predate chat configuration. The queued messages must
+/// reach stock OMP exactly once without a fourth message or another executable probe.
+#[test]
+fn configuring_chat_drains_three_waiting_discord_messages() {
+    if !enabled() {
+        return;
+    }
+    let fake = FakeDiscord::start();
+    let model = FakeModel::start();
+    let mut hub = hub(&fake, &model, "");
+    let configured = std::fs::read_to_string(hub.config_path()).unwrap();
+    let (before, rest) = configured.split_once("[lead]").unwrap();
+    let (_, after) = rest.split_once("[discord]").unwrap();
+    hub.write_config(&format!("{before}[discord]{after}"));
+    hub.start();
+    hub.until(WAIT, || {
+        let s = hub.json(&["status", "--json"]);
+        (s["lead"].is_null()
+            && s["omp"]["meets_minimum"] == true
+            && hub.json(&["status", "discord", "--json"])["healthy"] == true)
+            .then_some(())
+    });
+    let first = 800_000_000_000_000_101;
+    let texts = ["queued-alpha", "queued-beta", "queued-gamma"];
+    for (offset, text) in (0..).zip(texts) {
+        fake.say(FakeDiscord::message(CH, first + offset, OWNER, text));
+    }
+    hub.until(WAIT, || {
+        (hub.json(&["chat", "status", "--json"])["waiting"] == 3).then_some(())
+    });
+    assert_eq!(model.seen(), Vec::<String>::new());
+    hub.write_config(&configured);
+    assert!(hub.cli(&["config", "reload"]).status.success());
+    let answers = fake.wait_creates(1, WAIT);
+    assert_eq!(reference(&answers[0]), Some((first + 2).to_string()));
+    assert_eq!(answers[0].body["content"], "ok");
+    let status = settled(&hub);
+    assert_eq!(status["counts"]["owed_settled"], 3, "{status}");
+    let chat = hub.json(&["chat", "status", "--json"]);
+    let file = chat["session"]["session_file"].as_str().unwrap();
+    let transcript = std::fs::read_to_string(file).unwrap();
+    for text in texts {
+        assert_eq!(transcript.matches(text).count(), 1, "{text}");
+    }
+    assert_eq!(fake.creates().len(), 1);
+    assert!(hub.stop().success());
+}
+
 /// Checks 1 and 2 with stock OMP, the end-to-end wake latency, RSS with Discord connected and the
 /// lead attached, and reconnect to catch-up complete.
 #[test]

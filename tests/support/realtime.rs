@@ -576,6 +576,36 @@ async fn websocket(stream: TcpStream, script: Arc<Script>, log: Arc<Mutex<Log>>)
     }
 }
 
+/// Answers the subscription's audio-only offer; the caller drives its separate WebSocket.
+pub async fn codex_answer(offer: &str) -> (String, tokio::task::JoinHandle<()>) {
+    assert!(
+        offer
+            .lines()
+            .all(|line| !line.starts_with("m=application "))
+    );
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let local = socket.local_addr().unwrap();
+    let mut rtc = Rtc::builder()
+        .set_ice_lite(true)
+        .clear_codecs()
+        .enable_opus(true, false)
+        .build(Instant::now());
+    rtc.add_local_candidate(Candidate::host(local, "udp").unwrap());
+    let offer = SdpOffer::from_sdp_string(offer).unwrap();
+    let answer = rtc.sdp_api().accept_offer(offer).unwrap().to_sdp_string();
+    let script = Script {
+        reply_ms: 240,
+        ..Script::default()
+    };
+    let log = Log {
+        input_bytes: vec![Vec::new()],
+        ..Log::default()
+    };
+    let mut fake = Fake::new(Arc::new(script), Arc::new(Mutex::new(log)), 0, Value::Null);
+    fake.opened(Instant::now());
+    (answer, tokio::spawn(rtc_loop(rtc, socket, local, fake)))
+}
+
 async fn rtc_loop(mut rtc: Rtc, socket: UdpSocket, local: SocketAddr, mut fake: Fake) {
     let mut buf = vec![0u8; 2000];
     let mut channel = None;

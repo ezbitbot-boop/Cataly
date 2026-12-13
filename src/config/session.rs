@@ -60,6 +60,8 @@ pub(crate) struct SessionSettings {
     pub(crate) cap: u32,
     /// Whether the gateway may fetch and install a managed Superkit release.
     pub(crate) superkit_auto_update: bool,
+    /// Memory backend for hosted sessions other than look-only work.
+    pub(crate) memory_backend: MemoryBackend,
     /// Environment variable names passed from the hub to OMP children (provider credentials).
     pub(crate) credentials: Vec<String>,
     /// Owner-approved extra flags, each `--name` or `--name=value`.
@@ -72,6 +74,18 @@ pub(crate) struct SessionSettings {
     pub(crate) tern: String,
     /// The Tern session new blocks open in; absent: the session shown (HOST req. 93).
     pub(crate) tern_session: Option<String>,
+}
+
+/// `[sessions] memory_backend`. Stock OMP has no layer for a caller-supplied fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum MemoryBackend {
+    /// Select Mnemopi in the launch overlay.
+    Mnemopi,
+    /// Disable memory in the launch overlay.
+    Off,
+    /// Leave backend selection to the OMP process and its own configuration.
+    #[default]
+    Omp,
 }
 
 /// Which runtime starts a session (DESIGN 4.1). New sessions take the config's; a stored session
@@ -107,6 +121,7 @@ impl Default for SessionSettings {
         Self {
             cap: DEFAULT_CAP,
             superkit_auto_update: true,
+            memory_backend: MemoryBackend::default(),
             credentials: Vec::new(),
             extra_flags: Vec::new(),
             spend_phrases: Vec::new(),
@@ -176,6 +191,8 @@ pub(crate) struct LeadSettings {
     pub(crate) instructions: Option<PathBuf>,
     /// Start the lead when the hub starts (default true).
     pub(crate) autostart: bool,
+    /// Select the lead's private lexical worker-memory sink (default false).
+    pub(crate) worker_memory: bool,
     /// How long the lead must be fully idle before the hub stops its OMP and keeps its session;
     /// `None` (`0s`) never.
     pub(crate) idle_sleep: Option<Duration>,
@@ -191,7 +208,14 @@ pub(crate) struct LeadSettings {
     /// Owner messages that stop the current turn of the room's session instead of reaching it,
     /// lowercased; empty (the default) turns the stop off.
     pub(crate) stop_words: Vec<String>,
+    /// Whether the Jev model decides which follow-ups an answer promises (`relay::promise`), with
+    /// [`PROMISE_JEV_KEY`] listed in `[sessions] credentials`; `false` (the default): the rules
+    /// alone, with no model call.
+    pub(crate) promise_jev: bool,
 }
+
+/// The environment variable holding the System One API key `[cataly] promise_jev` uses.
+pub(crate) const PROMISE_JEV_KEY: &str = "TYPESAFE_API_KEY";
 
 /// `[cataly] stop_words`: at most this many, each at most this many characters.
 const STOP_WORDS_MAX: usize = 16;
@@ -518,6 +542,7 @@ fn lead_section(
     errors: &mut Vec<ConfigError>,
     mut l: Section<'_>,
     warnings: &mut Vec<String>,
+    memory_backend: MemoryBackend,
 ) -> Option<LeadSettings> {
     let model = l.required_string(errors, "model").map(str::to_string);
     if let Some(m) = &model
@@ -545,12 +570,20 @@ fn lead_section(
         .filter(|v| !v.trim().is_empty())
         .map(str::to_string);
     let autostart = l.bool(errors, "autostart").unwrap_or(true);
+    let worker_memory = l.bool(errors, "worker_memory").unwrap_or(false);
+    if worker_memory && memory_backend != MemoryBackend::Mnemopi {
+        errors.push(l.error(
+            "worker_memory",
+            "requires [sessions] memory_backend = \"mnemopi\"",
+        ));
+    }
     let idle_sleep = idle_sleep(errors, &mut l);
     let answers = answers(errors, &mut l);
     let lane_threads = lane_threads(errors, &mut l, warnings);
     let categories = categories(errors, &mut l);
     let eval = eval(errors, &mut l);
     let stop_words = stop_words(errors, &mut l);
+    let promise_jev = l.bool(errors, "promise_jev").unwrap_or(false);
     l.finish(errors);
     let model = model.filter(|m| model_selector(m))?;
     Some(LeadSettings {
@@ -560,12 +593,14 @@ fn lead_section(
         session_id,
         instructions,
         autostart,
+        worker_memory,
         idle_sleep,
         answers,
         lane_threads,
         categories,
         eval,
         stop_words,
+        promise_jev,
     })
 }
 
@@ -578,6 +613,13 @@ pub(super) fn parse(
 ) {
     if let Some(mut s) = root.table(errors, "sessions") {
         sessions.superkit_auto_update = s.bool(errors, "superkit_auto_update").unwrap_or(true);
+        match s.string(errors, "memory_backend") {
+            None => {}
+            Some("mnemopi") => sessions.memory_backend = MemoryBackend::Mnemopi,
+            Some("off") => sessions.memory_backend = MemoryBackend::Off,
+            Some("omp") => sessions.memory_backend = MemoryBackend::Omp,
+            Some(_) => errors.push(s.error("memory_backend", "expected mnemopi, off or omp")),
+        }
         if let Some(cap) = s.integer(errors, "cap", 1, 32) {
             sessions.cap = u32::try_from(cap).unwrap_or(DEFAULT_CAP);
         }
@@ -610,13 +652,34 @@ pub(super) fn parse(
     if let Some(key) = root.aliased_key(errors, warnings, CATALY_SECTION)
         && let Some(l) = root.table(errors, key)
     {
-        *lead = lead_section(errors, l, warnings);
+        *lead = lead_section(errors, l, warnings, sessions.memory_backend);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_memory_requires_mnemopi_and_explicit_lead_opt_in() {
+        let errors =
+            crate::config::parse("[cataly]\nmodel = \"p/m\"\nworker_memory = true").unwrap_err();
+        assert!(errors.iter().any(|e| e.path == "cataly.worker_memory"));
+        let config = |backend, opt_in| {
+            crate::config::parse(&format!(
+                "[sessions]\nmemory_backend = \"{backend}\"\n[cataly]\nmodel = \"p/m\"\n{opt_in}"
+            ))
+        };
+        let opted_in = config("mnemopi", "worker_memory = true").unwrap();
+        assert!(opted_in.lead.unwrap().worker_memory);
+        for backend in ["off", "omp", "mnemopi"] {
+            assert!(!config(backend, "").unwrap().lead.unwrap().worker_memory);
+        }
+        for backend in ["off", "omp"] {
+            let errors = config(backend, "worker_memory = true").unwrap_err();
+            assert!(errors.iter().any(|e| e.path == "cataly.worker_memory"));
+        }
+    }
 
     #[test]
     fn extra_flags_cannot_take_over_the_launch() {
@@ -798,6 +861,26 @@ mod tests {
             let errors = lead(bad).unwrap_err();
             assert!(
                 errors.iter().any(|e| e.path == "cataly.stop_words"),
+                "{bad}: {errors:?}"
+            );
+        }
+    }
+
+    /// Jev is off by default and set only as a boolean; whether its key may be read is decided
+    /// where it is used, so a missing credential never refuses the file.
+    #[test]
+    fn promise_jev_is_an_off_by_default_boolean() {
+        let jev = |extra: &str| {
+            crate::config::parse(&format!("[cataly]\nmodel = \"p/m\"\n{extra}"))
+                .map(|c| c.lead.unwrap().promise_jev)
+        };
+        assert!(!jev("").unwrap());
+        assert!(!jev("promise_jev = false").unwrap());
+        assert!(jev("promise_jev = true").unwrap());
+        for bad in ["promise_jev = \"yes\"", "promise_jev = 1"] {
+            let errors = jev(bad).unwrap_err();
+            assert!(
+                errors.iter().any(|e| e.path == "cataly.promise_jev"),
                 "{bad}: {errors:?}"
             );
         }

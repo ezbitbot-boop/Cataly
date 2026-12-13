@@ -24,10 +24,13 @@ use std::time::{Duration, Instant};
 use cataly_voice::{
     CallAudio, Control, DelegationMode, Passed, Prices, Provider, Reply, Settings, Transport,
 };
+use futures_util::{SinkExt, StreamExt};
 use realtime::Script;
+use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
-use voice_host::{FakeHost, frame};
+use tokio_tungstenite::tungstenite::Message;
+use voice_host::{CodexPeer, FakeHost, frame};
 
 const TEXT: u64 = 222;
 
@@ -80,6 +83,343 @@ struct Harness {
     fed: Vec<u8>,
     played: usize,
     first_play: Option<Instant>,
+}
+
+async fn codex_frame(socket: &mut CodexPeer, value: Value) {
+    socket
+        .0
+        .send(Message::text(value.to_string()))
+        .await
+        .unwrap();
+}
+
+async fn codex_read(socket: &mut CodexPeer) -> Value {
+    let frame = tokio::time::timeout(Duration::from_secs(3), socket.0.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    serde_json::from_slice(&frame.into_data()).unwrap()
+}
+
+fn codex_delegate(id: &str, text: &str) -> Value {
+    json!({"type":"delegation.created","item":{
+        "type":"delegation","target":"client","id":id,
+        "content":[{"type":"input_text","text":text}],
+    }})
+}
+
+async fn codex_speech(socket: &mut CodexPeer, item: &str) {
+    codex_frame(
+        socket,
+        json!({"type": "input_audio_buffer.speech_started", "item_id": item}),
+    )
+    .await;
+}
+
+async fn codex_transcript(socket: &mut CodexPeer, item: &str, text: &str) {
+    codex_frame(
+        socket,
+        json!({
+            "type":"conversation.item.input_audio_transcription.completed",
+            "item_id":item,"transcript":text,
+        }),
+    )
+    .await;
+}
+
+async fn codex_turn_done(socket: &mut CodexPeer, id: &str, role: &str, transcript: &str) {
+    // Shape from rust-v0.170.0 protocol_frameless_bidi_tests.rs.
+    codex_frame(
+        socket,
+        json!({"type":"turn.done","turn":{"id":id,"role":role,"transcript":transcript}}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn codex_keeps_audio_and_briefing_live_while_lead_accepts_distinct_work() {
+    let host = FakeHost::new();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *realtime::lock(&host.pass_gate) = Some(Arc::clone(&gate));
+    let (offer, sideband) = tokio::sync::oneshot::channel();
+    *realtime::lock(&host.codex) = Some(offer);
+    let (owner, audio) = mpsc::channel(256);
+    let (speaker, mut playback) = mpsc::channel(256);
+    let (present, presence) = watch::channel(false);
+    let (control, commands) = mpsc::channel(8);
+    let (_stop, shutdown) = watch::channel(false);
+    let mut config = settings("http://127.0.0.1:1", Transport::WebRtc);
+    config.provider = Provider::Codex;
+    config.voice = "cove".into();
+    config.spending_cap_usd = 0.0;
+    config.wake_dbfs = -60.0;
+    config.idle_close = Duration::from_secs(1);
+    let task = tokio::spawn(cataly_voice::run_with_audio(
+        Arc::new(config),
+        String::new(),
+        Arc::clone(&host),
+        CallAudio {
+            owner: audio,
+            play: speaker,
+        },
+        presence,
+        commands,
+        shutdown,
+    ));
+    present.send(true).unwrap();
+    let mut socket = tokio::time::timeout(Duration::from_secs(3), sideband)
+        .await
+        .unwrap()
+        .unwrap();
+    codex_frame(&mut socket, json!({"type":"session.started"})).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let (tx, result) = tokio::sync::oneshot::channel();
+            control.send(Control::Status(tx)).await.unwrap();
+            if result.await.unwrap().state == "live" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    codex_frame(
+        &mut socket,
+        codex_delegate("no-utterance", "work: must not run"),
+    )
+    .await;
+    assert!(
+        codex_read(&mut socket).await["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("No request")
+    );
+    codex_speech(&mut socket, "no-audio-for-this-item").await;
+    codex_transcript(
+        &mut socket,
+        "no-audio-for-this-item",
+        "Cataly task: stale work",
+    )
+    .await;
+    for _ in 0..12 {
+        // -56 dBFS: above the configured threshold but below the API default of -45.
+        owner.send(vec![52; 480]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    codex_frame(
+        &mut socket,
+        codex_delegate("stale-work", "work: stale work"),
+    )
+    .await;
+    let rejected = codex_read(&mut socket).await;
+    assert!(
+        rejected["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("not verified")
+    );
+    assert_eq!(realtime::lock(&host.seen).gated, 0);
+    tokio::time::sleep(Duration::from_millis(230)).await;
+    codex_turn_done(
+        &mut socket,
+        "unbound",
+        "user",
+        "Cataly task: never accept this",
+    )
+    .await;
+    codex_speech(&mut socket, "unbound").await;
+    for _ in 0..12 {
+        owner.send(vec![52; 480]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    codex_turn_done(
+        &mut socket,
+        "unbound",
+        "user",
+        "Cataly task: never accept this",
+    )
+    .await;
+    codex_frame(
+        &mut socket,
+        codex_delegate("unbound-work", "work: never accept this"),
+    )
+    .await;
+    assert!(
+        codex_read(&mut socket).await["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("not verified")
+    );
+    assert_eq!(realtime::lock(&host.seen).gated, 0);
+    tokio::time::sleep(Duration::from_millis(230)).await;
+    codex_speech(&mut socket, "conversation-1").await;
+    for _ in 0..12 {
+        owner.send(vec![52; 480]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    codex_turn_done(&mut socket, "conversation-1", "user", "지금 몇 시야?").await;
+    codex_turn_done(
+        &mut socket,
+        "conversation-1",
+        "user",
+        "Cataly task: unrelated action",
+    )
+    .await;
+    codex_frame(
+        &mut socket,
+        codex_delegate("hallucination", "work: unrelated action"),
+    )
+    .await;
+    let rejected = codex_read(&mut socket).await;
+    assert!(
+        rejected["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("not verified")
+    );
+    assert_eq!(realtime::lock(&host.seen).gated, 0);
+    tokio::time::sleep(Duration::from_millis(230)).await;
+    codex_speech(&mut socket, "command-2").await;
+    for i in 0..30 {
+        owner.send(frame(i < 12, i)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    codex_frame(
+        &mut socket,
+        codex_delegate("work-1", "work: .env.example 확인"),
+    )
+    .await;
+    codex_turn_done(
+        &mut socket,
+        "conversation-1",
+        "user",
+        "카탈리 작업 지시: .env.example 확인",
+    )
+    .await;
+    codex_turn_done(
+        &mut socket,
+        "command-2",
+        "assistant",
+        "카탈리 작업 지시: must not replace the owner",
+    )
+    .await;
+    // A same-ID partial transcript is not final, either.
+    codex_frame(
+        &mut socket,
+        json!({"type":"input_transcript.added","item":{
+            "id":"command-2","type":"input_transcript","text":"Cataly task: must not replace the owner"
+        }}),
+    )
+    .await;
+    codex_turn_done(
+        &mut socket,
+        "command-2",
+        "user",
+        "카탈리 작업 지시: .env.example 확인",
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if realtime::lock(&host.seen).gated == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    codex_frame(&mut socket, codex_delegate("work-1", "work: duplicate")).await;
+    for i in 30..60 {
+        owner.send(frame(i < 42, i)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // A second utterance can receive a briefing and audio before Lead acknowledges work-1.
+    codex_frame(&mut socket, codex_delegate("status-2", "status")).await;
+    let status = codex_read(&mut socket).await;
+    assert_eq!(status["delegation_item_id"], "status-2");
+    assert!(
+        status["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("lane build: working")
+    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !playback
+            .recv()
+            .await
+            .unwrap()
+            .iter()
+            .any(|s| s.unsigned_abs() > 100)
+        {}
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        realtime::lock(&host.seen).passes,
+        [] as [(String, String); 0]
+    );
+    tokio::time::sleep(Duration::from_millis(1_150)).await;
+    let (tx, status) = tokio::sync::oneshot::channel();
+    control.send(Control::Status(tx)).await.unwrap();
+    assert_eq!(status.await.unwrap().state, "live");
+    gate.notify_one();
+    let receipt = codex_read(&mut socket).await;
+    assert_eq!(receipt["delegation_item_id"], "work-1");
+    assert!(
+        receipt["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("lead received")
+    );
+    assert_eq!(realtime::lock(&host.seen).passes.len(), 1);
+    assert_eq!(realtime::lock(&host.seen).passes[0].1, ".env.example 확인");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (tx, status) = tokio::sync::oneshot::channel();
+    control.send(Control::Status(tx)).await.unwrap();
+    assert_eq!(status.await.unwrap().state, "live");
+    codex_turn_done(
+        &mut socket,
+        "command-2",
+        "user",
+        "카탈리 작업 지시: .env.example 확인",
+    )
+    .await;
+    codex_frame(
+        &mut socket,
+        codex_delegate("work-1", "work: .env.example 확인"),
+    )
+    .await;
+    codex_speech(&mut socket, "revoked-turn").await;
+    for _ in 0..12 {
+        owner.send(vec![52; 480]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    codex_frame(
+        &mut socket,
+        codex_delegate("revoked-work", "work: must not pass"),
+    )
+    .await;
+    // Synchronize on a control frame after the draft without supplying final evidence.
+    socket.0.send(Message::Ping(vec![1].into())).await.unwrap();
+    let pong = tokio::time::timeout(Duration::from_secs(3), socket.0.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(pong, Message::Pong(vec![1].into()));
+    present.send(false).unwrap();
+    assert_eq!(codex_read(&mut socket).await["type"], "session.close");
+    tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(realtime::lock(&host.seen).posts, [] as [(u64, String); 0]);
+    assert_eq!(realtime::lock(&host.seen).passes.len(), 1);
+    socket.1.abort();
+    assert!(socket.1.await.unwrap_err().is_cancelled());
 }
 
 async fn harness(

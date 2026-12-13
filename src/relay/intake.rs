@@ -409,6 +409,7 @@ impl<R: Relay, T: Runtime> Round<R, T> {
     {
         let (halt, halted) = watch::channel(false);
         let mut task = tokio::spawn(source(halted));
+        let _notices = self.pipeline.promise_notices();
         let mut events = self.lead.follow();
         let current = settings(&config.borrow());
         let end = loop {

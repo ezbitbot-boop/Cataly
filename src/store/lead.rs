@@ -120,6 +120,11 @@ pub(crate) enum LeadWrite {
     /// Spends one owner message on one owner-bound op (plan §7): `Done` the first time, refused
     /// after that or when the message is older than once-only identities are remembered.
     OwnerOnce(OwnerAdmission),
+    /// One attempt per listed OMP account, also fenced against message-only readers.
+    ResetOnce {
+        owner: OwnerAdmission,
+        target: String,
+    },
     /// Commits both the owner's one-use identity and the requested launch policy.
     Superkit {
         source: SuperkitSource,
@@ -259,6 +264,7 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &LeadWrite, now: i64) -> rusqlite::
             outcome,
         } => boundary(tx, &format!("{TURN_ENDS}{file}"), entry, Some(*outcome))?,
         LeadWrite::OwnerOnce(owner) => spend_once(tx, owner, now)?,
+        LeadWrite::ResetOnce { owner, target } => reset_once(tx, owner, target, now)?,
         LeadWrite::Superkit {
             source,
             sent_ms,
@@ -458,6 +464,29 @@ fn remember_owner(tx: &Transaction<'_>, identity: &str, at_ms: i64) -> rusqlite:
         params![OWNER_ONCE, identity, at_ms],
     )
     .map(|inserted| inserted == 1)
+}
+
+/// Older hubs know only the message key. Keep writing it for rollback, but never expand
+/// an old spend into more permissions: only this transaction writes the companion marker.
+fn reset_once(
+    tx: &Transaction<'_>,
+    owner: &OwnerAdmission,
+    target: &str,
+    now: i64,
+) -> rusqlite::Result<LeadDone> {
+    let scoped = format!("by-target:{}", owner.identity);
+    if !owner_remembered(tx, &scoped)? {
+        let first = spend_once(tx, owner, now)?;
+        if first != LeadDone::Done {
+            return Ok(first);
+        }
+        remember_owner(tx, &scoped, now)?;
+    }
+    let account = OwnerAdmission {
+        identity: format!("{target}:{}", owner.identity),
+        admitted_ms: owner.admitted_ms,
+    };
+    spend_once(tx, &account, now)
 }
 
 /// [`LeadWrite::OwnerOnce`]: remembered with the once-only identities, for as long as they are.

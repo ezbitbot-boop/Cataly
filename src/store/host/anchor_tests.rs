@@ -445,6 +445,10 @@ fn upgrade(db: &mut Connection, name: &str) {
          ALTER TABLE event_deliveries DROP COLUMN attempted_ms; DROP TABLE restart_follow_ups; \
          ALTER TABLE owed_replies DROP COLUMN original_owner_sent_ms; \
          ALTER TABLE owed_replies DROP COLUMN superkit_text; \
+         DROP TRIGGER outbox_posted_part; DROP TRIGGER binding_forgets_posted_parts; \
+         DROP TRIGGER binding_forgets_promise_notices; \
+         DROP TABLE posted_parts; DROP TABLE promise_notices; \
+         ALTER TABLE outbox_parts DROP COLUMN newline_after; \
          PRAGMA user_version = 12",
     )
     .unwrap();

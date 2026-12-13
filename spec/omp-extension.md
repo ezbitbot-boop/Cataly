@@ -312,8 +312,9 @@ logic can move to Rust, leaving the extension as a forwarder.
 
 ### Configuration and status (EXT-33, EXT-36)
 
-43. The extension needs one setting: the daemon socket path, taken from a single launch flag or, absent that, the
-    per-user default runtime location. It reads no Cataly configuration file and no state directory.
+43. The standalone bridge needs the daemon socket path, taken from a single launch flag or, absent
+    that, the per-user default runtime location. It reads no Cataly configuration file. The
+    authenticated daemon can offer the separate project-memory adapter for an opted-in session.
 44. One status bar slot shows a short text the daemon may set (for example pending deliveries). On connection
     loss the extension shows one warning and the status "Cataly offline"; it clears both on reconnect.
 
@@ -335,6 +336,12 @@ It holds no lane records, no messenger credentials, no files of its own, no time
 reconnect, and no child processes. Target size: at most 600 code lines of TypeScript, excluding blank lines and
 lines whose trimmed start is `//`, `/*`, `*` or `*/`. Every rule (who may report, what counts as evidence,
 which shell commands pass, which model is correct, what the lead owes) is decided in Rust.
+
+The optional memory adapter is outside OMP's extension auto-discovery paths. The binary prepares
+it locally, and the bridge loads it only for a role accepted by the daemon. It uses the same
+connection, adds no agent tool or background process, and never receives an arbitrary bank path
+from a worker. The daemon decides placement, idle admission and retry; the adapter checks the live
+native bank and speaks only the typed memory commands.
 
 ## Third-party interfaces used
 

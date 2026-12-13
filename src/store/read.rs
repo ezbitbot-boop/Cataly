@@ -116,28 +116,57 @@ impl Reads {
         Ok(events)
     }
 
-    /// Whether a `timer.fired` event of timer `name`, set at `set_ms`, named the answer ID `id` for
-    /// the owner message `reference`. Only events since the timer was set are read.
-    pub(crate) fn timer_occurrence(
+    /// The room recorded by the due event that named the answer ID for this owner message (empty
+    /// for a timer's, which names none), or `None` when no such event exists. Only events since
+    /// the timer was set or the promising answer posted are read.
+    pub(crate) fn answer_occurrence(
         &self,
-        name: &str,
-        set_ms: i64,
+        kind: crate::jobs::event::EventKind,
+        since_ms: i64,
+        subject: Option<&str>,
         id: &str,
         reference: &str,
-    ) -> rusqlite::Result<bool> {
+    ) -> rusqlite::Result<Option<String>> {
         self.0
             .prepare_cached(
-                "SELECT 1 FROM events WHERE at_ms >= ?1 AND kind = ?2 AND subject = ?3 \
+                "SELECT COALESCE(json_extract(fields, '$.room'), '') FROM events WHERE at_ms >= ?1 AND kind = ?2 \
+                 AND (?3 IS NULL OR subject = ?3) \
                  AND CASE WHEN json_valid(fields) THEN json_extract(fields, '$.id') = ?4 \
                  AND json_extract(fields, '$.answers') = ?5 END LIMIT 1",
             )?
-            .exists(params![
-                set_ms,
-                crate::jobs::event::EventKind::TimerFired.name(),
-                name,
-                id,
-                reference
-            ])
+            .query_row(
+                params![since_ms, kind.name(), subject, id, reference],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+    }
+
+    /// The first report, submission or end of the named work session since the promise.
+    pub(crate) fn work_end_after(
+        &self,
+        key: &str,
+        since_ms: i64,
+    ) -> rusqlite::Result<Option<(i64, String)>> {
+        use crate::jobs::event::EventKind;
+        self.0
+            .prepare_cached(
+                "SELECT at_ms, kind FROM ( \
+                 SELECT at_ms, kind FROM events WHERE subject = ?1 AND at_ms >= ?2 \
+                   AND kind IN (?3, ?4) AND NOT dry \
+                 UNION ALL \
+                 SELECT at_ms, 'work.report' FROM reports WHERE key = ?1 AND at_ms >= ?2 \
+                 ) ORDER BY at_ms LIMIT 1",
+            )?
+            .query_row(
+                params![
+                    key,
+                    since_ms,
+                    EventKind::WorkSubmitted.name(),
+                    EventKind::WorkEnded.name()
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
     }
 
     /// Whether Cataly was told that the owner answered decision `key` as asked the time `ask`

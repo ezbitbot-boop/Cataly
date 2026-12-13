@@ -416,6 +416,16 @@ pub(crate) async fn serve<R, W>(
     }
     let mut active = true;
     let mut answer = welcome(&key, &hello, lane_pin.as_ref());
+    let memory_version = raw.get("memory_version").and_then(Value::as_u64) == Some(1);
+    let mut memory_role = if memory_version && !sub {
+        sync_role(hub, role, &handle, worker).await
+    } else {
+        None
+    };
+    if let (Some((kind, path)), Some(map)) = (&memory_role, answer.as_object_mut()) {
+        map.insert("memory_role".into(), json!(kind));
+        map.insert("memory_module".into(), json!(path));
+    }
     if let (Some(_), Some(map)) = (&port, answer.as_object_mut()) {
         map.insert("tern".into(), Value::Bool(true));
     }
@@ -432,9 +442,16 @@ pub(crate) async fn serve<R, W>(
     );
     let mut session = hello.session.clone();
     let mut launch_token = if sub { None } else { hello.token.take() };
-    if !sub && port.is_none() {
-        // The hub's read-only model query goes over this connection; a terminal port owns its own.
-        hub.links.open_query(&handle, &key, &raw, tx.clone());
+    if !sub {
+        open_query(
+            hub,
+            &handle,
+            &key,
+            &raw,
+            &hello.session,
+            &tx,
+            port.is_some(),
+        );
     }
     let writer_task = tokio::spawn(pump(writer, rx));
     loop {
@@ -459,7 +476,21 @@ pub(crate) async fn serve<R, W>(
         let method = request.method.clone();
         match method.as_str() {
             "bridge.reply" if port.is_none() => hub.links.answer(&handle, &key, &request.params),
-            "bridge.ping" | "bridge.reply" => {}
+            "bridge.memory_reply" if !sub && memory_version => {
+                hub.links.answer_memory(&handle, &key, &request.params);
+            }
+            "bridge.ping" | "bridge.memory" => {
+                if memory_role
+                    .as_ref()
+                    .is_some_and(|(role, _)| *role == "source")
+                    && let Some(worker) = worker
+                    && request.params.get("session").and_then(Value::as_str) == Some(&session)
+                    && let Some(latest) = request.params.get("latest").and_then(Value::as_u64)
+                {
+                    super::memory::announce(hub, &handle, &key, worker, &session, latest);
+                }
+            }
+            "bridge.reply" | "bridge.memory_reply" => {}
             "bridge.event" => {
                 if let Some(current) = request.params.get("session").and_then(Value::as_str) {
                     current.clone_into(&mut session);
@@ -549,13 +580,7 @@ pub(crate) async fn serve<R, W>(
                         }
                         if !sub {
                             hub.links.connect(&handle, role, &key, current);
-                            if port.is_none() {
-                                let mut hello = raw.clone();
-                                if let Some(map) = hello.as_object_mut() {
-                                    map.insert("session".into(), json!(current));
-                                }
-                                hub.links.open_query(&handle, &key, &hello, tx.clone());
-                            }
+                            open_query(hub, &handle, &key, &raw, current, &tx, port.is_some());
                         }
                     }
                     current.clone_into(&mut session);
@@ -564,7 +589,16 @@ pub(crate) async fn serve<R, W>(
                         port.event(&request.params);
                     }
                     let mut answer = welcome(&key, &hello, pin.as_ref());
+                    memory_role = if memory_version && !sub {
+                        sync_role(hub, role, &handle, worker).await
+                    } else {
+                        None
+                    };
                     if let Some(map) = answer.as_object_mut() {
+                        if let Some((kind, path)) = &memory_role {
+                            map.insert("memory_role".into(), json!(kind));
+                            map.insert("memory_module".into(), json!(path));
+                        }
                         map.insert("tern".into(), json!(port.is_some()));
                     }
                     answer
@@ -620,6 +654,52 @@ async fn session_process(
     // An ancestor of the hub is shared by ordinary owner commands, so never place it in a role.
     let ancestors = crate::sys::ancestry::chain(std::process::id()).await;
     (!ancestors.pids.contains(&pid)).then_some((pid, birth))
+}
+
+async fn sync_role(
+    hub: &Hub,
+    role: Role,
+    handle: &str,
+    worker: Option<&str>,
+) -> Option<(&'static str, std::path::PathBuf)> {
+    match (role, worker) {
+        (Role::Lead, None) if hub.lead.worker_memory_enabled() => {
+            let module =
+                crate::omp::extension::prepare_worker_memory_module(&hub.paths.state_dir).ok()?;
+            Some(("sink", module))
+        }
+        (Role::Lane, Some(worker)) if hub.lanes.memory_source(handle, worker).await.is_some() => {
+            let link = hub.workers.live(worker)?;
+            let module =
+                crate::omp::extension::worker_memory_module(std::path::Path::new(&link.hello.root));
+            Some(("source", module))
+        }
+        _ => None,
+    }
+}
+
+fn open_query(
+    hub: &Hub,
+    handle: &str,
+    key: &str,
+    raw: &Value,
+    session: &str,
+    tx: &tokio::sync::mpsc::Sender<Response>,
+    tern: bool,
+) {
+    if tern && raw.get("memory_version").and_then(Value::as_u64) != Some(1) {
+        return;
+    }
+    let mut capabilities = if tern {
+        json!({"memory_version": 1})
+    } else {
+        raw.clone()
+    };
+    let Some(map) = capabilities.as_object_mut() else {
+        return;
+    };
+    map.insert("session".into(), json!(session));
+    hub.links.open_query(handle, key, &capabilities, tx.clone());
 }
 
 /// Tells a refused hello `none`; a protocol mismatch is also recorded (EXT req. 4).
@@ -1098,7 +1178,7 @@ mod tests {
             relay: "discord".into(),
             room: "c".into(),
             source: source.into(),
-            parts: vec![("n".into(), "text".into())],
+            parts: vec![("n".into(), "text".into(), false)],
             to: None,
             files: None,
         };
@@ -1262,7 +1342,7 @@ mod tests {
                 relay: "discord".into(),
                 room: "restart".into(),
                 source: "201~restart".into(),
-                parts: vec![("n".into(), "text".into())],
+                parts: vec![("n".into(), "text".into(), false)],
                 to: None,
                 files: None,
             })

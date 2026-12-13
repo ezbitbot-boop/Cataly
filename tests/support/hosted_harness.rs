@@ -14,8 +14,15 @@ import { lookup } from '@oh-my-pi/pi-coding-agent/config/registry';
 export default function (pi: ExtensionAPI) {
   pi.on('before_provider_request', (event, ctx) => {
     if (typeof event.payload !== 'object' || event.payload === null) return;
+    const setting = (id: string) => lookup(id)?.get(pi.pi.settings);
     return { ...event.payload, user: JSON.stringify({ ...ctx.agent, session: ctx.sessionManager.getSessionId(),
-      hostedGoalEnabled: lookup('goal.enabled')?.get(pi.pi.settings) }) };
+      hostedGoalEnabled: setting('goal.enabled'),
+      hostedMemory: {
+        backend: setting('memory.backend'),
+        embeddingApiUrl: setting('mnemopi.embeddingApiUrl'),
+        embeddingModel: setting('mnemopi.embeddingModel'),
+      },
+    }) };
   });
 }
 ";

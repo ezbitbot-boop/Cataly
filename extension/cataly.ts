@@ -7,17 +7,17 @@
 import { Buffer } from "node:buffer";
 import { spawn } from "node:child_process";
 import { lstatSync, realpathSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import type {
-	AgentToolResult, BeforeAgentStartEvent, BeforeAgentStartEventResult, ExtensionAPI, ExtensionAskDialogQuestion, ExtensionContext,
+	AgentToolResult, BeforeAgentStartEvent, BeforeAgentStartEventResult, ExtensionAPI, ExtensionAskDialogQuestion, ExtensionContext as Ctx,
 	MessageEndEvent, SessionStopEventResult, ToolCallEvent, ToolCallEventResult, ToolDefinition, ToolExecutionStartEvent,
 } from "@oh-my-pi/pi-coding-agent";
+import type { WorkerMemory } from "./worker-memory";
 
-const PROTOCOL = 1;
-const MODEL_RESOLUTION = 2;
+const [PROTOCOL, MODEL_RESOLUTION] = [1, 2];
 const VERSION = "0.0.0-source"; // `cataly extension` writes the release file with it filled in (IR req. 5-6)
-const MARKER = "cataly";
-const DELIVERY = "cataly-delivery";
+const [MARKER, DELIVERY] = ["cataly", "cataly-delivery"];
 const [CONNECT_MS, HEARTBEAT_MS, SILENT_MS, CHANGE_MS] = [1_000, 15_000, 45_000, 10_000];
 const [TOOL_MS, SHELL_MS, STOP_MS, SHUTDOWN_MS] = [5_000, 2_000, 1_000, 500];
 const [BUFFER_EVENTS, BUFFER_BYTES, LINE_MAX, TEXT_CUT, JOBS_KEPT, IDS_KEPT] = [1_000, 1 << 20, 1 << 20, 2_048, 4_096, 1_024];
@@ -25,7 +25,6 @@ const BACKOFF_S = [1, 2, 4, 8, 16, 30];
 const UNSURE = "the call may still be running or may be done: check what it would change before repeating it.";
 
 type Json = Record<string, unknown>;
-type Ctx = ExtensionContext;
 
 /** The published setting handles are optional on older stock hosts. Capture their session
  * scope from an OMP lifecycle hook, not from a later socket callback with no session scope. */
@@ -56,11 +55,9 @@ function lineReader(onLine: (line: string) => void, close: () => void): (chunk: 
 	return chunk => {
 		buf += utf8.decode(chunk, { stream: true });
 		if (buf.length > LINE_MAX * 2) return close();
-		for (let at = buf.indexOf("\n"); at >= 0; at = buf.indexOf("\n")) {
-			const line = buf.slice(0, at);
-			buf = buf.slice(at + 1);
-			if (line.trim()) onLine(line);
-		}
+		const lines = buf.split("\n");
+		buf = lines.pop()!;
+		for (const line of lines) if (line.trim()) onLine(line);
 	};
 }
 
@@ -114,8 +111,7 @@ export function socketPath(deps: Deps, platform = process.platform): string {
 	if (platform === "win32") return given ?? ""; // The native helper resolves its default.
 	if (given?.startsWith("/") && /[^/]/.test(given)) return given;
 	const candidate = run?.startsWith("/") ? `${run}${run.endsWith("/") ? "" : "/"}cataly/hub.sock` : undefined;
-	if (candidate && Buffer.byteLength(candidate) <= (platform === "darwin" ? 103 : 107)) return candidate;
-	return `/tmp/cataly-${deps.uid()}/hub.sock`;
+	return candidate && Buffer.byteLength(candidate) <= (platform === "darwin" ? 103 : 107) ? candidate : `/tmp/cataly-${deps.uid()}/hub.sock`;
 }
 
 /** Runs `fn`; a throw from OMP's side never escapes into the session. */
@@ -133,8 +129,7 @@ function asyncPending(ctx: Ctx): boolean | undefined {
 		|| (delivery?.queued ?? 0) > 0 || (delivery?.pendingJobIds?.length ?? 0) > 0 : undefined;
 }
 
-const marked = (ctx: Ctx) => safe(() => ctx.sessionManager.getBranch())
-	?.some(e => e.type === "custom" && e.customType === MARKER) ?? false;
+const marked = (ctx: Ctx) => safe(() => ctx.sessionManager.getBranch().some(e => e.type === "custom" && e.customType === MARKER)) ?? false;
 const continuing = (reason: unknown) => reason === "new" || reason === "fork" || reason === "session_branch";
 
 type Model = NonNullable<Ctx["model"]>;
@@ -182,6 +177,7 @@ export class Bridge {
 	private thinkingStart: string | undefined;
 	private thinkingJournal: { launch?: boolean; saved_auto?: boolean; changed_auto?: boolean } = {};
 	private keywordEnabled?: (id: string) => boolean;
+	memory?: Promise<WorkerMemory | undefined>;
 
 	constructor(readonly pi: ExtensionAPI, readonly deps: Deps) {
 		this.token = deps.env.CATALY_LAUNCH || undefined;
@@ -220,9 +216,8 @@ export class Bridge {
 			this.pi.on("tool_call", (e, c) => this.veto(e, c));
 		} else if (!this.token && !marked(ctx)) return;
 		this.ctx = ctx; this.session = id; this.sessionFile = file;
-		if (!sub && ctx.mode === "rpc" && this.deps.env.CATALY_MANAGED_SUPERKIT === "on") {
+		if (!sub && ctx.mode === "rpc" && this.deps.env.CATALY_MANAGED_SUPERKIT === "on")
 			this.keywordEnabled = await keywordSettings(ctx);
-		}
 		await this.anchorThinking(ctx, transition?.reason);
 		await this.connect();
 	}
@@ -273,7 +268,7 @@ export class Bridge {
 		const [cwd, agent, mode] = [this.ctx.cwd ?? "", this.ctx.agent?.kind ?? "main", this.ctx.mode ?? ""].map(String);
 		const ids = { version: VERSION, token: this.token, key: this.key, session: this.session, file: this.file(), parent: this.parent,
 			continuation: continuing(this.switchTo?.reason) ? this.switchTo?.reason : undefined };
-		const caps = { model_resolution_version: MODEL_RESOLUTION, model_change_proof: true, renamed_tools: true, hello_id: this.helloId ??= crypto.randomUUID() };
+		const caps = { model_resolution_version: MODEL_RESOLUTION, model_change_proof: true, renamed_tools: true, memory_version: 1, hello_id: this.helloId ??= crypto.randomUUID() };
 		const hello = { ext: PROTOCOL, ...ids, ...caps, pid: process.pid, cwd, agent, mode, marker: marked(this.ctx),
 			managed_superkit: this.deps.env.CATALY_MANAGED_SUPERKIT === "on", ...this.facts(this.ctx) };
 		let answer = await this.request("bridge.hello", hello, TOOL_MS, true);
@@ -291,7 +286,13 @@ export class Bridge {
 		this.apply(answer);
 		if (this.role === "none") return void (this.connecting = false);
 		owners.set(String(this.ctx.agent?.id), this.parent || this.session);
+		const freshLane = !this.wired && this.role === "lane" && !this.parent && mode === "rpc" && !hello.marker;
 		if (!this.wired) this.wire_up(); else this.resend();
+		// OMP normally delays creating the file until the first reply. The hub needs the user entry even without a reply.
+		if (freshLane) {
+			try { await this.ctx.sessionManager.ensureOnDisk(); }
+			catch { safe(() => this.ctx.ui.notify("Cataly could not save the new work session before its first reply.", "warning")); }
+		}
 		this.reportedCapabilities = undefined; // A new connection needs its own snapshot, including after a hub restart.
 		this.capabilities();
 		this.status(answer.status as string | undefined);
@@ -308,6 +309,12 @@ export class Bridge {
 		if (answer.shell !== undefined) this.shell = Boolean(answer.shell);
 		if (typeof answer.tern === "boolean") this.tern = answer.tern;
 		if (Array.isArray(answer.tools) || this.role !== previousRole) this.set_tools(answer);
+		// The authenticated hub supplies a machine-local path only for enrolled sessions.
+		const { session, wire } = this, path = answer.memory_module;
+		this.memory = wire && this.key && !this.parent && typeof path === "string" && isAbsolute(path)
+			&& ((answer.memory_role === "source" && this.role === "lane") || (answer.memory_role === "sink" && this.role === "lead" && this.deps.env.CATALY_WORKER_MEMORY_SINK === "on"))
+			? import(pathToFileURL(path).href).then(m => m.attach(this, answer.memory_role, wire, session, { asyncPending, privateDir, withTimeout })).catch(() => undefined)
+			: undefined;
 		if (this.role === "none") {
 			this.switchTo = undefined;
 			[this.key, this.guidance, this.pin, this.shell, this.tern] = [undefined, "", undefined, false, false];
@@ -359,8 +366,10 @@ export class Bridge {
 			resolve?.(cmd.answer);
 			return this.send("bridge.reply", { n: cmd.n, ...(resolve ? {} : { refused: "the form was already answered" }) });
 		}
-		// Every accepted session answers the read-only `model.resolve`; only a Tern session takes the other commands.
-		if (cmd) return void (this.chain = this.chain.then(() => (this.tern || cmd.op === "model.resolve" ? this.command(cmd) : undefined)));
+		// Scoped extensions may answer without Tern; normal workspace commands still require Tern.
+		const wire = this.wire;
+		if (cmd) return void (this.chain = this.chain.then(async () => typeof cmd.op === "string" && cmd.op.startsWith("memory.")
+			? (await this.memory)?.command(cmd, wire) : this.tern || cmd.op === "model.resolve" ? this.command(cmd) : undefined));
 		if (typeof status === "string") this.status(status);
 	}
 
@@ -409,11 +418,9 @@ export class Bridge {
 		const nonstock = [...new Set(this.pi.getAllTools()
 			.filter(t => active.has(t.name) && t.sourceInfo.source !== "builtin" && !this.registered.has(t.name)).map(t => t.name))].sort();
 		const line = this.line("bridge.capabilities", { session: this.session, nonstock });
-		if (line !== this.reportedCapabilities) {
-			this.wire.write(line);
-			this.reportedCapabilities = line;
-		}
-		if (heartbeat) this.send("bridge.ping", {});
+		if (line !== this.reportedCapabilities) this.wire.write(line);
+		this.reportedCapabilities = line;
+		if (heartbeat) void Promise.resolve(this.memory).then(memory => this.send("bridge.ping", memory?.watermark() ?? {}));
 	}
 
 	private managedWorkflows(ctx: Ctx, packagePath: unknown): string[] | undefined {
@@ -620,8 +627,7 @@ export class Bridge {
 		const saved = tool === "task" && file !== "" && (await Bun.file(file).exists());
 		const params = { session: this.session, agent: ctx?.agent?.id, call: e.toolCallId, tool, command: (e.input as Json | undefined)?.command, saved };
 		const answer = await this.request("bridge.shell", params, SHELL_MS);
-		if (answer?.allow) return undefined;
-		return { block: true, reason: String(answer?.reason || "No command ran: Cataly did not answer within 2 s. Report a blocker (kind waiting).") };
+		return answer?.allow ? undefined : { block: true, reason: String(answer?.reason || "No command ran: Cataly did not answer within 2 s. Report a blocker (kind waiting).") };
 	}
 
 	/** Model barrier (EXT req. 38-39): the hub judges what OMP runs; a hold or no answer aborts. */
@@ -646,9 +652,8 @@ export class Bridge {
 		if (!this.main(ctx)) return;
 		const ev = e as unknown as Json;
 		const m = (ev.message ?? ev) as Json;
-		const role = String(m.role ?? "");
+		const [role, content] = [String(m.role ?? ""), m.content] as const;
 		if (role !== "user" && role !== "assistant" && !(role === "custom" && m.display)) return;
-		const content = m.content;
 		const all = typeof content === "string" ? content : (Array.isArray(content) ? content as Json[] : [])
 			.flatMap(b => (b?.type === "text" && typeof b.text === "string" ? [b.text] : [])).join("\n");
 		// A UTF-16 unit needs at least one UTF-8 byte; encodeInto stops before splitting a scalar.
@@ -657,8 +662,7 @@ export class Bridge {
 		const stop = m.stopReason as string | undefined;
 		if (role === "assistant") this.lastAnswer = visible.text.trim() !== "" && stop === "stop";
 		const delivery = (m.details as Json | undefined)?.delivery;
-		const receipt = delivery ? { delivery, file: this.file() } : {};
-		this.event("message_end", { role, ...visible, stop, entry: ev.entryId ?? m.id, at: m.timestamp, ...receipt });
+		this.event("message_end", { role, ...visible, stop, entry: ev.entryId ?? m.id, at: m.timestamp, ...(delivery ? { delivery, file: this.file() } : {}) });
 	}
 
 	/** Track running jobs by call, forwarding only the first terminal update for each. */
@@ -693,11 +697,9 @@ export class Bridge {
 			? `the call may still be running or may be done. Do not repeat it: read its result with op ${resultOp}, call "${callId}".`
 			: UNSURE;
 		if (answer === "stopped") throw new Error(`Stopped before Cataly answered: ${unsure}`);
-		if (!answer && resultOp) throw new Error(`Cataly did not answer within ${ms / 1000} s; ${unsure}`);
-		if (!answer) throw new Error(`Cataly did not answer in time: ${UNSURE}`);
-		const text = String(answer.text ?? "");
-		if (answer.error) throw new Error(text);
-		return { content: [{ type: "text", text }] };
+		if (!answer) throw new Error(resultOp ? `Cataly did not answer within ${ms / 1000} s; ${unsure}` : `Cataly did not answer in time: ${UNSURE}`);
+		if (answer.error) throw new Error(String(answer.text ?? ""));
+		return { content: [{ type: "text", text: String(answer.text ?? "") }] };
 	}
 
 	/** Stop gate (EXT req. 41): continue once with the hub's reminder; otherwise stop. */

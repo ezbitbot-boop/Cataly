@@ -9,6 +9,8 @@ use super::Reads;
 /// The kind of Cataly's timers (`hub::timers`). Relay retention reads their `message` field: a
 /// hand-off a timer names is kept while the timer lasts.
 pub(crate) const TIMER: &str = "timer";
+/// The kind of the follow-ups Cataly promised the owner (`relay::promise`).
+pub(crate) const PROMISE: &str = "promise";
 /// The kind of the decisions board's open decisions (`hub::decisions`), one per key.
 pub(crate) const DECISION: &str = "decision";
 
@@ -35,6 +37,15 @@ pub(crate) enum CoordWrite {
     Delete {
         kind: String,
         id: String,
+    },
+    /// Replaces the document (`doc`), or deletes it (`None`), only while it reads exactly `old`:
+    /// a document deleted and written again since it was read is never touched, whatever its
+    /// version.
+    Swap {
+        kind: String,
+        id: String,
+        old: String,
+        doc: Option<String>,
     },
 }
 
@@ -81,6 +92,24 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &CoordWrite, now: i64) -> rusqlite:
                 params![kind, id],
             )?;
             Ok(CoordDone::Done)
+        }
+        CoordWrite::Swap { kind, id, old, doc } => {
+            let changed = match doc {
+                Some(doc) => tx.execute(
+                    "UPDATE coord SET version = version + 1, at_ms = ?4, doc = ?5 \
+                     WHERE kind = ?1 AND id = ?2 AND doc = ?3",
+                    params![kind, id, old, now, doc],
+                )?,
+                None => tx.execute(
+                    "DELETE FROM coord WHERE kind = ?1 AND id = ?2 AND doc = ?3",
+                    params![kind, id, old],
+                )?,
+            };
+            Ok(if changed == 0 {
+                CoordDone::Moved
+            } else {
+                CoordDone::Done
+            })
         }
     }
 }

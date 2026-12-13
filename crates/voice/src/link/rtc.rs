@@ -18,6 +18,7 @@ use str0m::media::{Direction, Frequency, MediaKind, MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 use tokio::net::UdpSocket;
+use tokio::sync::oneshot;
 use tokio::time::sleep_until;
 
 use super::{Endpoint, Link, LinkEvent, Out, RealtimeLink, SESSIONS_PATH, classify};
@@ -42,6 +43,26 @@ impl RealtimeLink for WebRtc {
         key: &str,
         session: Value,
     ) -> Result<Link, String> {
+        Self::open_media(host, endpoint, key, session, false).await
+    }
+}
+
+impl WebRtc {
+    pub(super) async fn open_codex<H: VoiceHost>(
+        host: &Arc<H>,
+        endpoint: &Endpoint,
+        session: Value,
+    ) -> Result<Link, String> {
+        Self::open_media(host, endpoint, "", session, true).await
+    }
+
+    async fn open_media<H: VoiceHost>(
+        host: &Arc<H>,
+        endpoint: &Endpoint,
+        key: &str,
+        session: Value,
+        codex: bool,
+    ) -> Result<Link, String> {
         let local_ip = local_ip(endpoint).await;
         let socket = UdpSocket::bind(SocketAddr::new(local_ip, 0))
             .await
@@ -57,51 +78,48 @@ impl RealtimeLink for WebRtc {
         rtc.add_local_candidate(candidate);
         let mut change = rtc.sdp_api();
         let mid = change.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
-        let channel = change.add_channel(EVENTS_LABEL.to_string());
+        let channel = (!codex).then(|| change.add_channel(EVENTS_LABEL.to_string()));
         let (offer, pending) = change
             .apply()
             .ok_or_else(|| "no SDP offer was produced".to_string())?;
-        let body = json!({
-            "session": session,
-            "transport": {"type": "webrtc", "sdp": offer.to_sdp_string()},
-        });
-        // WebRTC is GPT-Live's alone: the key goes as a bearer token.
-        let bearer = format!("Bearer {key}");
-        let answer = match host
-            .post_json(
-                &endpoint.url(SESSIONS_PATH),
-                ("authorization", &bearer),
-                body.to_string().into_bytes(),
-                POST,
-            )
-            .await
-        {
-            Posted::Done(bytes) => serde_json::from_slice::<Value>(&bytes)
-                .ok()
-                .and_then(|v| {
-                    v.pointer("/transport/sdp")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                })
-                .ok_or_else(|| "the session answer carries no SDP".to_string())?,
-            Posted::Rejected(status, _) => return Err(format!("session refused ({status})")),
-            Posted::Uncertain(e) => return Err(format!("session start uncertain: {e}")),
-            Posted::Failed(e) => return Err(format!("session start failed: {e}")),
+        let offer = offer.to_sdp_string();
+        let mut sideband = None;
+        let answer = if codex {
+            let voice = session
+                .get("voice")
+                .and_then(Value::as_str)
+                .ok_or("missing Codex voice")?;
+            let instructions = session
+                .get("instructions")
+                .and_then(Value::as_str)
+                .ok_or("missing Codex instructions")?;
+            let wake = session
+                .get("wake_dbfs")
+                .and_then(Value::as_f64)
+                .ok_or("missing Codex speech threshold")?;
+            let mut call = host.open_codex(&offer, voice, instructions).await?;
+            let answer = std::mem::take(&mut call.answer);
+            sideband = Some((call, wake));
+            answer
+        } else {
+            api_offer(host, endpoint, key, session, offer).await?
         };
-        let answer = SdpAnswer::from_sdp_string(&answer)
-            .map_err(|e| format!("unreadable SDP answer: {e}"))?;
+        let answer =
+            SdpAnswer::from_sdp_string(&answer).map_err(|_| "unreadable SDP answer".to_string())?;
         rtc.sdp_api()
             .accept_answer(pending, answer)
-            .map_err(|e| format!("SDP answer refused: {e}"))?;
+            .map_err(|_| "SDP answer refused".to_string())?;
         let decode = Decode::new()?;
         let encode = Encode::new()?;
         let (mut link, out_rx, in_tx) = Link::new();
+        let (ready, media_ready) = oneshot::channel();
         let peer = Peer {
             rtc,
             socket,
             local,
             mid,
             channel,
+            ready: codex.then_some(ready),
             open: false,
             early: Vec::new(),
             decode,
@@ -112,7 +130,48 @@ impl RealtimeLink for WebRtc {
             in_tx,
         };
         link.task = tokio::spawn(peer.run(out_rx));
-        Ok(link)
+        Ok(match sideband {
+            Some((call, wake)) => {
+                super::codex::with_control(Arc::clone(host), call, link, media_ready, wake)
+            }
+            None => link,
+        })
+    }
+}
+
+async fn api_offer<H: VoiceHost>(
+    host: &Arc<H>,
+    endpoint: &Endpoint,
+    key: &str,
+    session: Value,
+    offer: String,
+) -> Result<String, String> {
+    let body = json!({
+        "session": session,
+        "transport": {"type": "webrtc", "sdp": offer},
+    });
+    // WebRTC is GPT-Live's alone: the key goes as a bearer token.
+    let bearer = format!("Bearer {key}");
+    match host
+        .post_json(
+            &endpoint.url(SESSIONS_PATH),
+            ("authorization", &bearer),
+            body.to_string().into_bytes(),
+            POST,
+        )
+        .await
+    {
+        Posted::Done(bytes) => serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|v| {
+                v.pointer("/transport/sdp")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .ok_or_else(|| "the session answer carries no SDP".to_string()),
+        Posted::Rejected(status, _) => Err(format!("session refused ({status})")),
+        Posted::Uncertain(e) => Err(format!("session start uncertain: {e}")),
+        Posted::Failed(e) => Err(format!("session start failed: {e}")),
     }
 }
 
@@ -138,7 +197,8 @@ struct Peer {
     socket: UdpSocket,
     local: SocketAddr,
     mid: Mid,
-    channel: ChannelId,
+    channel: Option<ChannelId>,
+    ready: Option<oneshot::Sender<()>>,
     open: bool,
     early: Vec<Vec<u8>>,
     decode: Decode,
@@ -202,6 +262,9 @@ impl Peer {
 
     /// Writes one event on the data channel, or keeps it until the channel opens.
     fn event(&mut self, v: &Value) -> Result<(), String> {
+        let Some(channel) = self.channel else {
+            return Err("the audio-only connection has no event channel".into());
+        };
         let bytes = v.to_string().into_bytes();
         if !self.open {
             if self.early.len() >= EARLY_MAX {
@@ -210,7 +273,7 @@ impl Peer {
             self.early.push(bytes);
             return Ok(());
         }
-        let Some(mut ch) = self.rtc.channel(self.channel) else {
+        let Some(mut ch) = self.rtc.channel(channel) else {
             return Err("the data channel is gone".into());
         };
         ch.write(false, &bytes)
@@ -270,22 +333,27 @@ impl Peer {
 
     async fn on_event(&mut self, e: Event) -> Result<(), String> {
         match e {
+            Event::Connected => {
+                if let Some(ready) = self.ready.take() {
+                    let _ = ready.send(());
+                }
+            }
             Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
                 return Err("ICE disconnected".into());
             }
-            Event::ChannelOpen(id, _) if id == self.channel => {
+            Event::ChannelOpen(id, _) if Some(id) == self.channel => {
                 self.open = true;
                 for bytes in std::mem::take(&mut self.early) {
-                    if let Some(mut ch) = self.rtc.channel(self.channel) {
+                    if let Some(mut ch) = self.rtc.channel(id) {
                         ch.write(false, &bytes)
                             .map_err(|e| format!("data channel write: {e}"))?;
                     }
                 }
             }
-            Event::ChannelClose(id) if id == self.channel => {
+            Event::ChannelClose(id) if Some(id) == self.channel => {
                 return Err("the provider closed the data channel".into());
             }
-            Event::ChannelData(d) if d.id == self.channel => {
+            Event::ChannelData(d) if Some(d.id) == self.channel => {
                 let event = std::str::from_utf8(&d.data).map_or(LinkEvent::Malformed, classify);
                 self.in_tx
                     .send(event)
@@ -339,7 +407,8 @@ mod tests {
             socket,
             local,
             mid,
-            channel,
+            channel: Some(channel),
+            ready: None,
             open: false,
             early: Vec::new(),
             decode: Decode::new().unwrap(),

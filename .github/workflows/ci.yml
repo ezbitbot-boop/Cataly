@@ -358,6 +358,13 @@ jobs:
         env:
           CATALY_CONTRACT_OMP: "1"
         run: cargo test --locked --release --no-fail-fast --test 'contract*' -- --nocapture
+      - name: Verify a Discord reply after native Windows model selection
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        env:
+          CATALY_CONTRACT_OMP: "1"
+        run: >-
+          cargo test --locked --test windows_install -- --exact
+          native_onboarding_finds_stock_omp_outside_path_and_answers_in_the_home_channel
       # The lead's sleep against stock OMP needs a 4 s idle time, which only a debug hub takes
       # (`CATALY_IDLE_SLEEP`); release keeps the 5-minute minimum, too slow for five cycles here.
       - name: Contract test of the lead's sleep (debug)

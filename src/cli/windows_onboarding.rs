@@ -5,12 +5,16 @@ use std::ffi::{OsStr, OsString};
 use std::process::ExitCode;
 use std::time::Duration;
 
+use serde_json::json;
+
 use super::args::{Invocation, parse};
+use super::client::Client;
 use super::install::{block_on, register_onboarding_startup, start_onboarding_hub};
 use super::{Failure, exit, out, owner_only, setup};
 use crate::config::{self, Config, Destination};
 use crate::jobs::{ops::recovery::find_panel, owner::health::token_path};
 use crate::lanes::board::Found;
+use crate::proto::method;
 use crate::relay::discord::{API, Rest, Snowflake};
 use crate::relay::http::Base;
 use crate::sys::{fs::read_private, paths::Paths};
@@ -79,7 +83,16 @@ async fn finish(paths: &Paths, sign_in: bool) -> Result<(), Failure> {
         .map_err(Failure::Refused)?;
     if sign_in {
         match register_onboarding_startup(paths, &cfg) {
-            Ok(()) => out::line("Cataly will start when you sign in to Windows."),
+            Ok(layout) => {
+                out::line("Cataly will start when you sign in to Windows.");
+                if let Err(error) = super::install::supervise_onboarding_hub(&layout) {
+                    out::line(&crate::sys::secrets::mask(&error));
+                    frame(
+                        'N',
+                        "Start at sign-in is enabled. The current hub is not monitored. Sign out and back in to start the installed version with crash recovery.",
+                    )?;
+                }
+            }
             Err(error) => {
                 out::line(&crate::sys::secrets::mask(&error));
                 frame(
@@ -89,12 +102,6 @@ async fn finish(paths: &Paths, sign_in: bool) -> Result<(), Failure> {
             }
         }
     }
-    if cfg.lead.is_none() {
-        frame(
-            'N',
-            "To chat with Cataly, set up OMP and choose its default model.",
-        )?;
-    }
     if cfg.discord.home().is_none() {
         return frame(
             'W',
@@ -102,12 +109,76 @@ async fn finish(paths: &Paths, sign_in: bool) -> Result<(), Failure> {
         );
     }
     out::line("Checking that the status panel was posted in Discord…");
-    match check_panel(paths, &cfg).await {
+    let panel = check_panel(paths, &cfg).await;
+    frame('N', chat_notice(paths, &cfg))?;
+    match panel {
         Ok(url) => frame('D', &url),
         Err(reason) => frame(
             'W',
             &crate::sys::secrets::mask(&format!("Cataly is running. {reason}")),
         ),
+    }
+}
+
+/// The panel is posted by a job, even if no session can take the owner's messages.
+fn chat_notice(paths: &Paths, cfg: &Config) -> &'static str {
+    if crate::omp::resolve(&cfg.omp.path).is_none() {
+        return "Chat unavailable: OMP was not found. Install OMP, sign in and choose a default model, then reopen Cataly Setup and select Connect Discord.";
+    }
+    let Some(lead) = &cfg.lead else {
+        return "Chat unavailable: no model selected. Sign in to OMP, then reopen Cataly Setup and select Connect Discord to choose a model.";
+    };
+    let status = Client::connect(&paths.socket).and_then(|mut client| {
+        client.call(
+            method::STATUS,
+            json!({"area": "chat"}),
+            Duration::from_secs(2),
+        )
+    });
+    session_notice(status.as_ref().ok(), lead.autostart)
+}
+
+fn session_notice(status: Option<&serde_json::Value>, autostart: bool) -> &'static str {
+    let phase = status.and_then(|v| v.get("phase")?.as_str());
+    let ready = status.and_then(|v| v.get("session")).is_some_and(|s| {
+        s.get("input_blocked").and_then(serde_json::Value::as_bool) == Some(false)
+            && matches!(
+                s.get("status").and_then(serde_json::Value::as_str),
+                Some("idle" | "working")
+            )
+            && !matches!(
+                s.pointer("/goal/status")
+                    .and_then(serde_json::Value::as_str),
+                Some("paused" | "blocked")
+            )
+    });
+    match (phase, ready) {
+        (Some("asleep"), _) | (Some("live"), true) => {
+            "Send messages in the Discord home channel (normally #cataly), not the status panel in #cataly-ops."
+        }
+        (Some("stopped"), _) => "Chat is stopped. Run `cataly chat start` to resume it.",
+        (Some("not_started"), _) if !autostart => {
+            "Chat auto-start is off. Run `cataly chat start` to begin."
+        }
+        (Some("starting"), _) => {
+            "Chat is starting. Check `cataly chat status` and use the Discord home channel (normally #cataly), not #cataly-ops."
+        }
+        _ => {
+            "Chat is not confirmed. Run `cataly health` and `cataly chat status` before sending messages in the Discord home channel."
+        }
+    }
+}
+
+#[test]
+fn live_chat_notice_requires_an_input_ready_session() {
+    let notice = |session| session_notice(Some(&json!({"phase":"live","session":session})), true);
+    assert!(notice(json!({"status":"idle","input_blocked":false})).starts_with("Send messages"));
+    for session in [
+        json!({"status":"error","input_blocked":true}),
+        json!({"status":"idle","input_blocked":true}),
+        json!({"status":"idle","input_blocked":false,"goal":{"status":"paused"}}),
+    ] {
+        assert!(notice(session).contains("cataly health"));
     }
 }
 

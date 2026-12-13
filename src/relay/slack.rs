@@ -694,11 +694,11 @@ impl Relay for SlackRelay {
     const REFUSED_FALLBACK: bool = false;
     const POSITION_DEDUPE: bool = false;
 
-    fn parts(&self, answer: &str) -> Result<Vec<String>, String> {
+    fn parts(&self, answer: &str) -> Result<Vec<text::SplitPart>, String> {
         let answer = answer.trim();
         text::check(answer, &self.checks)
             .map_err(|e| format!("refused by the outgoing text checks: {e}"))?;
-        text::split(&text::render_tables(answer), LIMIT).ok_or_else(|| "empty answer".into())
+        text::split_parts(&text::render_tables(answer), LIMIT).ok_or_else(|| "empty answer".into())
     }
 
     fn nonce(&self, room: &str, source: &str, index: usize) -> String {

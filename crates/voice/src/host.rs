@@ -12,6 +12,38 @@ use crate::ledger::Day;
 pub trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
+/// One negotiated Codex call. The SDP and credential-bearing socket stay in memory.
+pub struct CodexConnection {
+    pub(crate) answer: String,
+    pub(crate) control: tokio_tungstenite::WebSocketStream<Box<dyn Io>>,
+    token: String,
+    account: String,
+}
+
+impl CodexConnection {
+    /// Transfers ownership of a negotiated call to the audio driver.
+    #[must_use]
+    pub fn new(
+        answer: String,
+        control: tokio_tungstenite::WebSocketStream<Box<dyn Io>>,
+        token: String,
+        account: String,
+    ) -> Self {
+        Self {
+            answer,
+            control,
+            token,
+            account,
+        }
+    }
+
+    pub(crate) fn reflects_credentials(&self, text: &str) -> bool {
+        [&self.token, &self.account]
+            .into_iter()
+            .any(|secret| !secret.is_empty() && text.contains(secret))
+    }
+}
+
 /// How an HTTP POST ended.
 #[derive(Debug, Clone)]
 pub enum Posted {
@@ -129,6 +161,30 @@ pub enum GatewayEvent {
 
 /// Everything voice needs from the hub.
 pub trait VoiceHost: Send + Sync + 'static {
+    /// Opens an authorized, same-user Codex subscription call without an API key.
+    fn open_codex(
+        &self,
+        _offer: &str,
+        _voice: &str,
+        _instructions: &str,
+    ) -> impl Future<Output = Result<CodexConnection, String>> + Send {
+        async { Err("Codex subscription voice is not available on this host".into()) }
+    }
+
+    /// Sends an explicitly spoken work request under the active call's scope.
+    fn pass_codex_work(
+        &self,
+        _request_id: &str,
+        _text: &str,
+    ) -> impl Future<Output = Passed> + Send {
+        async { Passed::Refused("spoken work is not enabled for this call".into()) }
+    }
+
+    /// Reads a short work briefing for the active, private subscription call.
+    fn codex_status(&self) -> impl Future<Output = Result<String, String>> + Send {
+        async { Err("work status is unavailable for this call".into()) }
+    }
+
     /// Opens a TCP connection, with TLS when `tls`; plain only to loopback.
     fn connect(
         &self,

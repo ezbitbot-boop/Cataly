@@ -26,6 +26,7 @@ mod queue;
 pub(crate) mod record;
 mod recovery;
 mod remote;
+pub(crate) use remote::{MemorySource, checkout_root as memory_checkout_root};
 mod reopen;
 mod replies;
 mod starts;
@@ -690,8 +691,8 @@ impl<R: Runtime> Lanes<R> {
         .await;
     }
 
-    /// Both lane profiles, written once per hub run with `[lanes] eval` as it stood then; workers
-    /// use these same files.
+    /// Both lane profiles, written once per hub run with the configured eval and memory settings;
+    /// workers use these same files.
     fn overlay(&self, config: &Config) -> Result<(), String> {
         if self.overlay.get().is_some() {
             return Ok(());
@@ -705,6 +706,8 @@ impl<R: Runtime> Lanes<R> {
                 config.fallback.as_ref(),
                 role,
                 config.lanes.eval,
+                config.sessions.memory_backend,
+                None,
             )
             .map_err(|e| e.to_string())?;
         }
@@ -723,13 +726,7 @@ impl<R: Runtime> Lanes<R> {
         if let Some(worker) = worker {
             return self.remote_admission(config, worker, owner).await;
         }
-        let report = self.env.omp.report().ok_or("OMP has not been probed yet")?;
-        report.sessions()?;
-        let exe = self
-            .env
-            .omp
-            .path()
-            .ok_or("the OMP executable was not found")?;
+        let exe = self.env.omp.session_path(&config.omp.path)?;
         (self.env.bridge_link)()?;
         let live = self.live_map().values().filter(|s| s.alive()).count();
         // The lead's slot is reserved while a lead is configured, running or not, so the cap never
@@ -1577,6 +1574,7 @@ impl<R: Runtime> Lanes<R> {
             runtime,
             worker: v.worker.clone(),
             empty_workspace: None,
+            memory_origin: None,
             empty_owner_admitted: false,
             empty_kickoff_pending: false,
         }

@@ -8,7 +8,7 @@ name: release
 # binary-<target> and reports its SHA-256 as the annotation "sha256 cataly-<version>-<target>".
 # The Windows artifact also contains the native graphical Setup and reports its digest separately.
 # macOS builds must be Developer ID signed and notarized after the reproducibility check.
-# The signing script permits a one-time exception for v0.2.16 without Apple credentials.
+# The signing script permits a one-time exception for v0.2.17 without Apple credentials.
 # The owner keeps the separate checksum signing key on his machine and runs
 # `sh scripts/publish.sh <version>`, which checks
 # this run and those digests, signs with scripts/release.sh, and publishes the release and npm packages.

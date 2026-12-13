@@ -28,10 +28,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cataly_voice::{
-    Day, GatewayEvent, Io, LedgerError, Passed, Posted, Reply, StatusPart, StatusRead, VoiceHost,
+    CodexConnection, Day, GatewayEvent, Io, LedgerError, Passed, Posted, Reply, StatusPart,
+    StatusRead, VoiceHost,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
 
 use super::realtime::lock;
 
@@ -85,7 +89,10 @@ pub struct FakeHost {
     pub gateway: Mutex<Option<tokio::sync::mpsc::Sender<GatewayEvent>>>,
     /// When set, a pass to the lead waits for this before it runs.
     pub pass_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    pub codex: Mutex<Option<oneshot::Sender<CodexPeer>>>,
 }
+
+pub type CodexPeer = (WebSocketStream<tokio::io::DuplexStream>, JoinHandle<()>);
 
 impl FakeHost {
     pub fn new() -> Arc<Self> {
@@ -101,11 +108,47 @@ impl FakeHost {
             replies: Mutex::default(),
             gateway: Mutex::default(),
             pass_gate: Mutex::default(),
+            codex: Mutex::default(),
         })
     }
 }
 
 impl VoiceHost for FakeHost {
+    async fn open_codex(
+        &self,
+        offer: &str,
+        voice: &str,
+        instructions: &str,
+    ) -> Result<CodexConnection, String> {
+        let sender = lock(&self.codex)
+            .take()
+            .ok_or("unexpected subscription dial")?;
+        assert_eq!(voice, "cove");
+        assert!(instructions.contains("in the owner's language"));
+        let (answer, server) = super::realtime::codex_answer(offer).await;
+        let (client, peer) = tokio::io::duplex(4096);
+        let socket = WebSocketStream::from_raw_socket(peer, Role::Server, None).await;
+        sender
+            .send((socket, server))
+            .map_err(|_| "test peer gone")?;
+        let client: Box<dyn Io> = Box::new(client);
+        let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        Ok(CodexConnection::new(
+            answer,
+            client,
+            "fixture-secret".into(),
+            "fixture-account".into(),
+        ))
+    }
+
+    async fn pass_codex_work(&self, id: &str, text: &str) -> Passed {
+        self.pass_to_lead(id, text).await
+    }
+
+    async fn codex_status(&self) -> Result<String, String> {
+        self.status(StatusPart::Lanes).await.text
+    }
+
     async fn connect(&self, tls: bool, host: &str, port: u16) -> Result<Box<dyn Io>, String> {
         assert!(!tls, "tests stay on loopback");
         let s = TcpStream::connect((host, port))

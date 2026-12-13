@@ -193,8 +193,8 @@ pub(crate) const COMMANDS: [Spec; 43] = [
                   once; again later it changes only what a flag names. --yes answers in scripts; \
                   --owner <id|app>, --guild <id>, --model <provider/id>, --approvals/--backup/--service \
                   on|off, --backup-repo owner/name, --profile re-applies the bot's avatar and banner; \
-                  --voice on|off turns Discord voice calls on (paid, on your OpenAI or Gemini key) or \
-                  off, with --voice-provider openai|gemini, --voice-channel <id|name>, \
+                  --voice on|off turns Discord voice calls on or \
+                  off, with --voice-provider openai|gemini|codex, --voice-channel <id|name>, \
                   --voice-daily-minutes <n>, --voice-cap-usd <usd> and --voice-key-file <path>",
     },
     Spec {

@@ -51,7 +51,8 @@ pub fn clean_request(text: &str) -> Option<String> {
 }
 
 /// The text the lead receives (VOICE req. 74).
-pub(crate) fn lead_request(request_id: &str, request: &str, high_risk: bool) -> String {
+#[must_use]
+pub fn lead_request(request_id: &str, request: &str, high_risk: bool) -> String {
     let risk = if high_risk { " [high risk]" } else { "" };
     format!(
         "[voice request {request_id}]{risk} {request}\n(From the owner by voice. Voice never approves \

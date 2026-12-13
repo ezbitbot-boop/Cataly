@@ -48,6 +48,18 @@ pub(crate) enum Kind {
     Idempotent,
     /// A write repeated only after a 429 or a refused connection, never after an uncertain outcome.
     Once,
+    /// A single delivery attempt. Return rate limits and known non-delivery to the caller.
+    Single,
+}
+
+impl Kind {
+    fn retry_uncertain(self) -> bool {
+        matches!(self, Self::Read | Self::Idempotent)
+    }
+
+    pub(crate) fn single_attempt(self) -> bool {
+        self == Self::Single
+    }
 }
 
 /// Deadlines and the retry budget of one call.
@@ -358,7 +370,9 @@ pub(crate) async fn call(
             .unwrap_or_else(|_| Err(Attempt::Unknown("no complete answer in time".into())));
         let elapsed = started.elapsed();
         let retry_allowed = |wait: Duration| {
-            attempt < policy.attempts && elapsed.saturating_add(wait) <= policy.budget
+            !req.kind.single_attempt()
+                && attempt < policy.attempts
+                && elapsed.saturating_add(wait) <= policy.budget
         };
         let default_delay = backoff.next_delay();
         let (wait, last) = match result {
@@ -377,7 +391,7 @@ pub(crate) async fn call(
             Ok(resp) if status_class(resp.status) == ErrorClass::Transient => {
                 observe(&resp);
                 let what = format!("HTTP {}", resp.status);
-                if req.kind == Kind::Once {
+                if !req.kind.retry_uncertain() {
                     return Outcome::Uncertain(what);
                 }
                 maybe_sent = Some(what.clone());
@@ -389,7 +403,7 @@ pub(crate) async fn call(
             }
             Err(Attempt::NotSent(why)) => (default_delay, Outcome::Failed(why)),
             Err(Attempt::Unknown(why)) => {
-                if req.kind == Kind::Once {
+                if !req.kind.retry_uncertain() {
                     return Outcome::Uncertain(why);
                 }
                 maybe_sent = Some(why.clone());

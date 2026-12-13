@@ -3103,8 +3103,8 @@ fn the_lead_updates_only_on_the_owners_word() {
     hub.stop();
 }
 
-/// Plan §7: on the owner's own message the lead reloads the config, spends the reset he named
-/// (once per message) and restarts the hub in place once its reply is posted, without asking
+/// Plan §7: on the owner's own message the lead reloads the config, spends the resets he named
+/// (once per account) and restarts the hub in place once its reply is posted, without asking
 /// again; a stranger's message, a forward, a quoted message or no message runs none of them.
 #[test]
 fn owner_bound_ops_run_on_the_owners_word_only() {
@@ -3113,7 +3113,7 @@ fn owner_bound_ops_run_on_the_owners_word_only() {
     let s = meta["session"].clone();
     let base = 800_000_000_000_000_501;
     std::fs::write(data(&hub).join("hold"), format!("{CH}/{}", base + 3)).unwrap();
-    let said = owner_says(&fake, &hub, base, "reload, use the reset and restart");
+    let said = owner_says(&fake, &hub, base, "reload, reset Pro and Team and restart");
     let resets = data(&hub).join("resets");
     let status = |hub: &TestHub| {
         let out = hub.cli(&["status", "--json"]);
@@ -3126,7 +3126,7 @@ fn owner_bound_ops_run_on_the_owners_word_only() {
     hub.write_config(&format!("{text}# changed by the owner\n"));
     let ops = [
         json!({ "op": "config.reload" }),
-        json!({ "op": "omp.reset", "reset": "fake/1" }),
+        json!({ "op": "omp.reset", "reset": "openai-codex/1" }),
         json!({ "op": "hub.restart" }),
     ];
     let mut n = 0;
@@ -3177,7 +3177,7 @@ fn owner_bound_ops_run_on_the_owners_word_only() {
         before["config_digest"]
     );
     let (spent, err) = lead_tool(&mut b, &s, "reset1", with(&ops[1]));
-    assert!(!err && spent.contains("spent fake/1"), "{spent}");
+    assert!(!err && spent.contains("spent openai-codex/1"), "{spent}");
     let (why, err) = lead_tool(&mut b, &s, "reset2", with(&ops[1]));
     assert!(err && why.contains("once per owner message"), "{why}");
     let (listed, err) = lead_tool(&mut b, &s, "list", with(&json!({ "op": "omp.reset" })));
@@ -3185,11 +3185,15 @@ fn owner_bound_ops_run_on_the_owners_word_only() {
         !err && listed.contains("saved"),
         "listing spends nothing: {listed}"
     );
-    let spends = std::fs::read_to_string(&resets).unwrap();
+    let team = with(&json!({ "op": "omp.reset", "reset": " CODEX / 002 " }));
+    let (spent, err) = lead_tool(&mut b, &s, "team", team);
+    assert!(!err && spent.contains("spent openai-codex/2"), "{spent}");
+    let alias = with(&json!({ "op": "omp.reset", "reset": "codex/01" }));
+    let (why, err) = lead_tool(&mut b, &s, "alias", alias);
+    assert!(err && why.contains("once per owner message"), "{why}");
     assert_eq!(
-        spends.lines().filter(|l| l.contains("fake/1")).count(),
-        1,
-        "{spends}"
+        std::fs::read_to_string(&resets).unwrap(),
+        "usage reset openai-codex/1\nusage reset\nusage reset openai-codex/2\n"
     );
     let (accepted, err) = lead_tool(&mut b, &s, "restart1", with(&ops[2]));
     assert!(
@@ -3204,6 +3208,39 @@ fn owner_bound_ops_run_on_the_owners_word_only() {
         status(&hub).filter(|v| v["started_ms"] != before["started_ms"])
     });
     assert_eq!(again["pid"], pid, "the hub restarted in place");
+    drop(b);
+    hub.stop();
+}
+
+#[test]
+fn resets_do_not_overlap_or_retry_after_a_lost_result() {
+    let (fake, mut hub, _work) = discord_lane_hub();
+    let (mut b, meta) = lead_bridge(&hub);
+    let s = &meta["session"];
+    let said = owner_says(&fake, &hub, 800_000_000_000_000_501, "reset Pro then Team");
+    let reset = |id| json!({"op":"omp.reset", "message":said.own, "reset":format!("codex/{id}")});
+    let hold = data(&hub).join("reset-hold");
+    let resets = data(&hub).join("resets");
+    std::fs::write(&hold, "").unwrap();
+    let first = b.send(
+        "bridge.tool",
+        json!({"call":"pro", "tool":"cataly_lead", "session":s, "input":reset(1)}),
+    );
+    hub.until(WAIT, || resets.exists().then_some(()));
+    let (busy, err) = lead_tool(&mut b, s, "overlap", reset(2));
+    std::fs::remove_file(hold).unwrap();
+    assert!(err && busy.contains("still running"), "{busy}");
+    let lost = b.reply(first);
+    assert_eq!(lost["error"], true);
+    assert_eq!(lost["text"], "reset result lost");
+    let (why, err) = lead_tool(&mut b, s, "retry", reset(1));
+    assert!(err && why.contains("once per owner message"), "{why}");
+    let (spent, err) = lead_tool(&mut b, s, "team", reset(2));
+    assert!(!err && spent.contains("spent openai-codex/2"), "{spent}");
+    assert_eq!(
+        std::fs::read_to_string(resets).unwrap(),
+        "usage reset openai-codex/1\nusage reset openai-codex/2\n"
+    );
     drop(b);
     hub.stop();
 }

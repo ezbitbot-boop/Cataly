@@ -624,7 +624,7 @@ mod tests {
     }
 
     /// The hold-reason producers' code, without their tests.
-    const PRODUCERS: [&str; 11] = [
+    const PRODUCERS: [&str; 12] = [
         include_str!("../lead.rs"),
         include_str!("sleep.rs"),
         include_str!("rollover.rs"),
@@ -633,6 +633,7 @@ mod tests {
         include_str!("../../store/host/episode.rs"),
         include_str!("../../store/migrations/0011_lead_anchor.sql"),
         include_str!("../../store/migrations/0013_lead_anchor_history.sql"),
+        include_str!("../../omp/mod.rs"),
         include_str!("../../omp/probe.rs"),
         include_str!("../../omp/extension.rs"),
         include_str!("../../omp/transcript.rs"),

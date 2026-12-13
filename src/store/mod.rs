@@ -6,6 +6,7 @@ pub(crate) mod coord;
 pub(crate) mod host;
 pub(crate) mod lanes;
 pub(crate) mod lead;
+pub(crate) mod promise;
 mod read;
 pub(crate) mod relay;
 mod schema;

@@ -126,8 +126,8 @@ The hide column gives the corresponding setting in **both 19.1.1 and 19.2.1**, u
 | `gitlab` | O: optional repository work (stock 19.3.0+) | Runs glab/git, network and mutations; offered only with `glab` on PATH; executable/config/helper trust applies | `gitlab.enabled: false` (absent before 19.3.0, which has no `gitlab` tool) |
 | `checkpoint`, `rewind` | O: optional session recovery | Snapshot/session operations, not general command input | `checkpoint.enabled: false` hides both |
 | `context_notes`, `new_context` | O: optional context management | Notes/context changes, not arbitrary code | `compaction.experimentalContextManagement: false` |
-| `retain`, `recall`, `reflect` | O: optional owner memory backend | Backend network/model calls; supplied backend owns implementation | `memory.backend: off` |
-| `memory_edit` | O: optional memory maintenance | Backend mutation | `memory.backend: off` (native tool belongs to mnemopi backend) |
+| `retain`, `recall`, `reflect` | O: optional owner memory backend; H in look-only work | Backend network/model calls; supplied backend owns implementation | `memory.backend: off` |
+| `memory_edit` | O: optional memory maintenance; H in look-only work | Backend mutation | `memory.backend: off` (native tool belongs to mnemopi backend) |
 | `learn`, `manage_skill` | O: optional owner learning | Memory calls / skill-file writes; future execution possible through written content | `autolearn.enabled: false` |
 | `security_scan` | O: optional security workflow | Launches review work; cloud scan can consume allowance | `security.enabled: false` |
 | `goal` | O: lanes only; H: lead | Goal state/continuation; not arbitrary command source | `goal.enabled: false`; also absent without active goal |

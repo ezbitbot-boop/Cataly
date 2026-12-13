@@ -26,10 +26,12 @@ mod tools;
 
 pub use call::{CallAudio, Control, Presence, VoiceStatus, run, run_with_audio};
 pub use host::{
-    GatewayEvent, Io, LedgerError, Passed, Posted, Reply, StatusPart, StatusRead, VoiceHost,
+    CodexConnection, GatewayEvent, Io, LedgerError, Passed, Posted, Reply, StatusPart, StatusRead,
+    VoiceHost,
 };
 pub use ledger::{Caps, Day, Spend};
 pub use settings::{DelegationMode, LivePrices, Prices, Provider, Settings, Transport};
+pub use text::lead_request;
 pub use tools::REPORT_MAX;
 
 /// Bytes of one second of provider audio.

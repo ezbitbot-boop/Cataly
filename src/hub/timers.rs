@@ -68,6 +68,9 @@ struct Timer {
     /// When it fires next, epoch milliseconds.
     due_ms: i64,
     set_ms: i64,
+    /// Confirmed relay posts through this point predate the timer. Older records have no mark.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    post_mark: Option<i64>,
     /// Times it fired.
     #[serde(default)]
     fired: u32,
@@ -152,26 +155,41 @@ fn when(ms: i64) -> String {
 }
 
 /// Checks the `id` of Cataly's `answer` on the owner message `reference`
-/// (`<relay>:<room>/<message>`): taken only as the occurrence a `timer.fired` event named for that
-/// message (`<name>-<set time>#<n>`), so no answer can post repeated follow-ups by varying it.
-pub(crate) async fn answer_id(store: &Store, id: &str, reference: &str) -> Result<(), String> {
+/// (`<relay>:<room>/<message>`): taken only as an occurrence a due event named for that
+/// message, so no answer can post repeated follow-ups by varying it. Returns the room a
+/// `promise.due` event recorded: that follow-up goes only there.
+pub(crate) async fn answer_id(
+    store: &Store,
+    id: &str,
+    reference: &str,
+) -> Result<Option<String>, String> {
     let refused = || {
         format!(
-            "id: only the id a timer.fired event names for {reference} (such as name-<set time>#1); nothing posted"
+            "id: only the id a timer.fired event names for {reference}, or a promise.due event names for it; nothing posted"
         )
     };
-    let (name, set_ms) = id
-        .rsplit_once('#')
-        .filter(|(_, n)| n.parse::<u32>().is_ok_and(|n| n > 0))
-        .and_then(|(head, _)| head.rsplit_once('-'))
-        .and_then(|(name, set)| Some((name, set.parse::<i64>().ok()?)))
-        .ok_or_else(refused)?;
-    let (name, id, reference) = (name.to_string(), id.to_string(), reference.to_string());
+    let (kind, since_ms, subject) = if let Some(promise) = id.strip_prefix("promise:") {
+        let since_ms = promise
+            .split_once(':')
+            .and_then(|(at, _)| at.parse::<i64>().ok())
+            .ok_or_else(refused)?;
+        (EventKind::PromiseDue, since_ms, None)
+    } else {
+        let (name, set_ms) = id
+            .rsplit_once('#')
+            .filter(|(_, n)| n.parse::<u32>().is_ok_and(|n| n > 0))
+            .and_then(|(head, _)| head.rsplit_once('-'))
+            .and_then(|(name, set)| Some((name, set.parse::<i64>().ok()?)))
+            .ok_or_else(refused)?;
+        (EventKind::TimerFired, set_ms, Some(name.to_string()))
+    };
+    let (id, reference) = (id.to_string(), reference.to_string());
     let named = store
-        .read(move |r| r.timer_occurrence(&name, set_ms, &id, &reference))
+        .read(move |r| r.answer_occurrence(kind, since_ms, subject.as_deref(), &id, &reference))
         .await
-        .map_err(|e| format!("id: the timer events could not be read now ({e}); nothing posted"))?;
-    if named { Ok(()) } else { Err(refused()) }
+        .map_err(|e| format!("id: the due events could not be read now ({e}); nothing posted"))?;
+    let room = named.ok_or_else(refused)?;
+    Ok((!room.is_empty()).then_some(room))
 }
 
 /// The timer `timer.set` asks for, checked against `now`.
@@ -244,6 +262,7 @@ fn timer_of(input: &Value, now: i64) -> Result<(Timer, Option<(Cron, TimeZone)>)
             zone,
             due_ms,
             set_ms: now,
+            post_mark: None,
             fired: 0,
         },
         schedule,
@@ -339,6 +358,14 @@ impl Timers {
                 "at most {TIMERS_MAX} timers; cancel one with timer.cancel"
             ));
         }
+        if timer.message.is_some() {
+            timer.post_mark = Some(
+                self.store
+                    .read(crate::store::Reads::last_post_id)
+                    .await
+                    .map_err(|e| format!("timer not set: {e}"))?,
+            );
+        }
         let doc = serde_json::to_string(&timer).map_err(|e| e.to_string())?;
         let saved = self
             .store
@@ -386,9 +413,52 @@ impl Timers {
         Ok(reply)
     }
 
-    /// `timer.cancel`.
-    pub(crate) async fn cancel(&self, name: &str) -> Result<String, String> {
+    /// `timer.cancel`. A timer that answers an owner message goes only once something was posted
+    /// where the owner reads that message after the timer was set (and after the answer to it that
+    /// promised a follow-up, if one is watched), or with a `reason`: cancelling a promised check
+    /// with nothing said leaves the owner waiting.
+    pub(crate) async fn cancel(&self, name: &str, reason: Option<&str>) -> Result<String, String> {
         let mut state = self.loaded().await?;
+        if let Some(entry) = state.timers.get(name)
+            && !entry.spent
+            && let Some(reference) = entry.timer.message.clone()
+            && let Some((relay, room, message)) = super::owner::cited(&reference)
+        {
+            let posted = if let (None, Some(mark)) = (reason, entry.timer.post_mark) {
+                crate::relay::promise::timer_followed(
+                    &self.store,
+                    relay.into(),
+                    room.into(),
+                    message.into(),
+                    mark,
+                )
+                .await
+                .map_err(|e| format!("timer {name} not cancelled: {e}"))?
+            } else {
+                false
+            };
+            match (posted, reason) {
+                (true, _) => {}
+                (false, Some(reason)) => log::info(
+                    "timer cancelled with a reason",
+                    &[
+                        ("timer", &name),
+                        ("message", &reference),
+                        ("reason", &crate::sys::secrets::mask_all(reason)),
+                    ],
+                ),
+                (false, None) => {
+                    return Err(format!(
+                        "timer {name} not cancelled: it answers {reference}, but no verified \
+                         follow-up was found since it was set ({}). If you just posted there, \
+                         let Cataly check the reply before retrying. Otherwise post what you found \
+                         with op answer on {reference}, or give reason to cancel it anyway \
+                         (a follow-up the answer promised is still watched)",
+                        when(entry.timer.set_ms)
+                    ));
+                }
+            }
+        }
         if !state.timers.contains_key(name) {
             // A damaged timer is not restored into memory, but may still be cancelled by name.
             let id = name.to_string();
@@ -830,8 +900,14 @@ mod tests {
         let list = again.list().await.unwrap();
         assert!(list.starts_with("- a: once"), "{list}");
         assert!(list.contains("- b: once"), "{list}");
-        assert_eq!(again.cancel("a").await.unwrap(), "timer a cancelled");
-        assert!(again.cancel("a").await.unwrap_err().contains("no timer"));
+        assert_eq!(again.cancel("a", None).await.unwrap(), "timer a cancelled");
+        assert!(
+            again
+                .cancel("a", None)
+                .await
+                .unwrap_err()
+                .contains("no timer")
+        );
         assert_eq!(kept(&store).await.len(), 1);
         // A restored timer due while the hub was down fires on the first pass.
         let due = kept(&store).await[0].due_ms;
@@ -871,9 +947,12 @@ mod tests {
         assert_eq!(damaged.body, "{}");
         let board = store.read(|r| r.coord(BOARD, "a")).await.unwrap().unwrap();
 
-        assert_eq!(again.cancel("a").await.unwrap(), "timer a cancelled");
+        assert_eq!(again.cancel("a", None).await.unwrap(), "timer a cancelled");
         assert!(store.read(|r| r.coord(TIMER, "a")).await.unwrap().is_none());
-        assert_eq!(again.cancel("a").await.unwrap_err(), "no timer named a");
+        assert_eq!(
+            again.cancel("a", None).await.unwrap_err(),
+            "no timer named a"
+        );
         again.set(&input).await.unwrap();
         assert_eq!(kept(&store).await[0].text, "one");
         assert_eq!(
@@ -948,7 +1027,7 @@ mod tests {
         assert_eq!(crate::jobs::event::field(fields, "id"), Some(id.clone()));
         assert!(updated() > 1, "the fired timer's message is kept from now");
         // Only the ID the event named, for its message, is taken as an answer's.
-        assert_eq!(answer_id(&store, &id, "discord:c/13").await, Ok(()));
+        assert_eq!(answer_id(&store, &id, "discord:c/13").await, Ok(None));
         for (id, reference) in [
             (id.as_str(), "discord:c/14"),
             (&format!("a-{}#2", kept_before[0].set_ms), "discord:c/13"),
@@ -985,6 +1064,82 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("not an owner message"), "{err}");
+    }
+
+    /// A timer that answers an owner message goes once something was posted there after it was set,
+    /// or with a reason; never silently with nothing said.
+    #[tokio::test]
+    async fn a_timer_for_a_message_goes_only_after_an_answer_or_with_a_reason() {
+        let (timers, store, _dir) = timers("timers-cancel-owed");
+        store
+            .relay(RelayWrite::Handed {
+                relay: "discord".into(),
+                room: "c".into(),
+                message: "13".into(),
+                seq: 13,
+                target: inbox::LEAD.into(),
+                request_id: "discord:c:13".into(),
+                digest: "d".into(),
+                owed: None,
+            })
+            .await
+            .unwrap();
+        let set = json!({"name": "a", "text": "x", "at": "1h", "message": "discord:c/13"});
+        timers.set(&set).await.unwrap();
+        let err = timers.cancel("a", None).await.unwrap_err();
+        assert!(
+            err.contains("no verified follow-up") && err.contains("op answer on discord:c/13"),
+            "{err}"
+        );
+        assert_eq!(kept(&store).await.len(), 1);
+        assert_eq!(
+            timers.cancel("a", Some("the owner called it off")).await,
+            Ok("timer a cancelled".into())
+        );
+
+        timers.set(&set).await.unwrap();
+        for (source, text) in [("13", "I'll check in an hour."), ("13~f", "Found it.")] {
+            store
+                .relay(RelayWrite::Outbox {
+                    relay: "discord".into(),
+                    room: "c".into(),
+                    source: source.into(),
+                    parts: vec![(source.into(), text.into(), false)],
+                    to: Some("c".into()),
+                    files: None,
+                })
+                .await
+                .unwrap();
+            // Storage alone is not a post. Even after posting, this result needs classification.
+            assert!(timers.cancel("a", None).await.is_err());
+            store
+                .relay(RelayWrite::PartDone {
+                    relay: "discord".into(),
+                    room: "c".into(),
+                    source: source.into(),
+                    idx: 0,
+                    remote: source.into(),
+                    linked: true,
+                })
+                .await
+                .unwrap();
+            assert!(timers.cancel("a", None).await.is_err());
+            let id = store.read(crate::store::Reads::last_post_id).await.unwrap();
+            store.relay(RelayWrite::PostRead { id }).await.unwrap();
+        }
+        assert_eq!(
+            timers.cancel("a", None).await,
+            Ok("timer a cancelled".into())
+        );
+        // A timer that answers no message goes as before.
+        timers
+            .set(&json!({"name": "b", "text": "x", "at": "1h"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            timers.cancel("b", None).await,
+            Ok("timer b cancelled".into())
+        );
     }
 
     #[tokio::test]

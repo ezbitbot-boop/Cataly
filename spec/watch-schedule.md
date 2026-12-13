@@ -332,6 +332,60 @@ lead's OMP session. The new model: **one Rust daemon, one job table, one typed e
      fires no more, stays listed and cancellable, and its removal is tried again a minute later. An event the
      lead's inbox did not take is offered again, under its once-only identity, after 1, 2 and 4 s. With no timer
      kept the timer task waits for a new one, not for a clock.
+75f. A timer naming an owner message can be cancelled without a reason only after a confirmed follow-up in
+     the answer's room, newer than the timer and the latest watched promise on that request. A post that
+     still awaits classification cannot establish follow-through. Otherwise the lead posts its result
+     first or supplies a reason (logged); an older timer without a receipt marker requires a reason.
+
+### G3. Promised follow-ups
+
+75g. The hub records a monotonically numbered receipt when it confirms a lead answer part. It reads the
+     confirmed text for promises, not pending sends, and uses the confirmed destination and time. Receipt
+     inspection survives a restart and does not delay posting. The text is masked first. With the local
+     rules, a sentence promises with a first-person
+     commitment on a verb of doing (Korean `ㄹ게`/`겠` endings and the like, English `I'll`, `I will`, `let you
+     know`), and a negated clause (`않을게`, `won't`) promises nothing. Four kinds are read, in Korean and
+     English: a time of day (`22:25`, `10시 반`, `오후 3시`, `at 9pm`, `tomorrow at 9`; an hour without a half
+     of the day is the next one, and `밤`/`tonight` with 12 or 1 to 4 is after midnight), a delay from the
+     answer (`30분 뒤`, `in an hour`), a repeat (`30분마다`, `every hour`, 5 minutes to 12 hours) and the end of
+     work (`끝나면`, `나오는 대로`, `when it finishes`). A clause told in the past or giving only an estimate
+     (`ETA`, `예상`, `expected`) promises no time, unless the past is inside an indirect question (`끝났는지
+     확인할게`, `check whether it finished`); a time something runs from (`17:26부터`, `since 9:00`) is none.
+     A repeat counts only in a clause with the commitment and not as a description (`10분마다 갱신되는
+     파일`). A sentence that ends the updates (`이번이 마지막 보고`, `보고는 이제 그만할게요`, `this is the
+     final update`, `no more hourly updates`) promises nothing and ends the repeat watched in its room.
+     Reading leans to finding a promise: a missed one costs more than a wrong one.
+75h. The hub stores the times an answer names (at most four), one work condition per request and destination,
+     and one repeat per destination; a newer repeat replaces the old one. Only a confirmed answer from a
+     different turn in the promising answer's actual room counts. A reply in another room to the same
+     request does not count.
+     A follow-up posted for a `promise.due` occurrence stays in that exact room, even if the room
+     refuses the post. Keep the undelivered text for a retry with the same occurrence; never move
+     it to the request's room, whose audience may be different.
+     - A time: check 10 minutes after the promised time. An earlier follow-up in that room counts.
+     - A repeat: each period from the last follow-up; checked 10 minutes after each. It ends after 24 hours,
+       when its work session closes, when the room's updates are ended (75g), on `promise.end`, or after two
+       periods in a row with nothing posted (the second event says so).
+     - The end of work: the open work session the answer names by key (as a whole word), else the one whose
+       thread is the room or that was opened from the owner message. Check 10 minutes after the session
+       reports, is submitted or ends. A follow-up must reach the promised room after that trigger. With no
+       such session after an hour and nothing posted, the lead is told once; the watch goes on for 24 hours.
+75i. A promise that comes due with no follow-up becomes an urgent `promise.due` event for the lead naming the
+     owner message, when the promise was made, its sentence and what passed; it wakes a sleeping lead. A time or
+     an end of work is then removed; a repeat goes on (75h). The promises are checked every five seconds; a write
+     made from a check is refused if the record changed since it was read, and a damaged record is dropped.
+     The lead's tool `promise.end` (an owner message) ends the watch of what its answers to that message
+     promised and of the repeat in its room.
+75j. With `[cataly] promise_jev` and an explicitly passed `TYPESAFE_API_KEY`, TypeSafe System One
+     decides which candidates are promises. Only masked sentences naming time, delay, cadence or
+     a work condition go to it (at most 20 of up to 200 characters). The hub calculates schedules
+     and links work sessions from the original answer. A valid negative decision is not reconsidered
+     by the local rules. The hub uses the rules for unsent candidates and when Jev is disabled,
+     unavailable, or gives no valid answer. At most two decisions run off the answer's posting path.
+75k. The hub writes the new watches and queues one confirmation for the answer's actual room in the
+     same transaction as consuming its receipts. A replay, an ended or duplicate watch, and a failed
+     commit do not queue another confirmation. The relay claims each queued confirmation before its
+     send, never retries an ambiguous send itself, and never considers the confirmation a lead answer.
 
 ### H. Start-up summary and health report (WS-33, WS-34, WS-40)
 

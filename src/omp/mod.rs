@@ -13,7 +13,7 @@ pub(crate) mod usage;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use tokio::sync::watch;
@@ -142,7 +142,6 @@ fn identity(path: &Path) -> Option<Identity> {
 /// The hub's view of OMP: the last probe report and the one usage reader.
 pub(crate) struct Omp {
     report: watch::Sender<Option<Arc<probe::Report>>>,
-    path: Mutex<Option<PathBuf>>,
     pub(crate) usage: usage::Reader,
 }
 
@@ -150,7 +149,6 @@ impl Omp {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             report: watch::channel(None).0,
-            path: Mutex::new(None),
             usage: usage::Reader::default(),
         })
     }
@@ -172,10 +170,22 @@ impl Omp {
 
     /// The executable resolved at the last check.
     pub(crate) fn path(&self) -> Option<PathBuf> {
-        self.path
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.report()?.path.as_ref().map(PathBuf::from)
+    }
+
+    /// A reload can wake a session before the replacement OMP has finished probing.
+    /// Check the configuration and take the path from the same completed probe.
+    pub(crate) fn session_path(&self, setting: &str) -> Result<PathBuf, String> {
+        let report = self
+            .report()
+            .filter(|report| report.setting == setting)
+            .ok_or("OMP has not been probed yet")?;
+        report.sessions()?;
+        report
+            .path
+            .as_ref()
+            .map(PathBuf::from)
+            .ok_or_else(|| "the OMP executable was not found".into())
     }
 
     /// Probes at start, then re-probes when the configured setting or the executable's path, size
@@ -206,11 +216,8 @@ impl Omp {
                 if changed {
                     failures = 0;
                 }
-                self.path
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clone_from(&resolved);
                 let mut report = probe::probe(resolved.as_deref(), Some(&stderr_log)).await;
+                report.setting.clone_from(&setting);
                 retry_at = None;
                 if report.error.is_some() {
                     failures = failures.saturating_add(1);

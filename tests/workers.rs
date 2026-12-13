@@ -22,6 +22,9 @@ mod support;
 #[path = "workers/checks.rs"]
 mod checks;
 
+#[path = "workers/memory.rs"]
+mod memory;
+
 #[path = "workers/recovery.rs"]
 mod recovery;
 
@@ -1325,7 +1328,7 @@ impl Bridge {
         (b, answer)
     }
 
-    fn call(&mut self, method: &str, params: Value) -> Value {
+    fn send(&mut self, method: &str, params: Value) -> u64 {
         let id = self.next;
         self.next += 1;
         let mut line = json!({ "v": 1, "id": id, "method": method });
@@ -1333,10 +1336,20 @@ impl Bridge {
         self.writer
             .write_all(format!("{line}\n").as_bytes())
             .unwrap();
+        id
+    }
+
+    fn receive(&mut self) -> Value {
+        let mut reply = String::new();
+        let bytes = self.reader.read_line(&mut reply).unwrap();
+        assert_ne!(bytes, 0, "bridge closed without a reply");
+        serde_json::from_str(&reply).unwrap()
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Value {
+        let id = self.send(method, params);
         loop {
-            let mut reply = String::new();
-            self.reader.read_line(&mut reply).unwrap();
-            let v: Value = serde_json::from_str(&reply).unwrap();
+            let v = self.receive();
             if v["id"] == id {
                 return v["ok"].clone();
             }

@@ -63,6 +63,7 @@ fn optional_stock_features_are_classified_and_owner_disables_survive() {
             "autolearn": {"enabled": on}, "security": {"enabled": on}, "externalThinking": on,
             "debug": {"enabled": on}, "lsp": {"enabled": on}, "find": {"enabled": if on { "on" } else { "off" }},
             "memory": {"backend": backend},
+            "mnemopi": {"noEmbeddings": true, "autoRecall": false, "autoRetain": false, "llmMode": "none"},
             "modelRoles": {"default":"fake/primary", "smol":"fake/primary", "slow":"fake/primary", "tiny":"fake/primary", "memory":"fake/primary"},
         });
         let host = Hosted::new("headless", "");
@@ -91,6 +92,112 @@ fn optional_stock_features_are_classified_and_owner_disables_survive() {
             );
         }
     }
+}
+
+#[test]
+fn hosted_memory_follows_omp_until_the_owner_selects_a_backend() {
+    if !enabled() {
+        return;
+    }
+    for (choice, global, project, expected) in [
+        (None, "off", None, "off"),
+        (None, "mnemopi", None, "mnemopi"),
+        (None, "off", Some("local"), "local"),
+        (Some("mnemopi"), "off", Some("local"), "mnemopi"),
+        (Some("off"), "mnemopi", None, "off"),
+        (Some("omp"), "off", Some("local"), "local"),
+    ] {
+        memory_selection("headless", choice, global, project, expected);
+    }
+}
+
+#[cfg(unix)] // The Tern fixture uses a Unix FIFO. Headless covers Windows natively.
+#[test]
+fn tern_hosted_memory_uses_the_same_opt_in() {
+    if enabled() {
+        memory_selection("tern", Some("mnemopi"), "off", None, "mnemopi");
+    }
+}
+
+fn memory_selection(
+    runtime: &str,
+    choice: Option<&str>,
+    global: &str,
+    project: Option<&str>,
+    expected: &str,
+) {
+    const HARRIER: &str = "http://127.0.0.1:1/v1";
+    let mut host = Hosted::new(
+        runtime,
+        &format!(
+            "memory:\n  backend: \"{global}\"\nmnemopi:\n  noEmbeddings: true\n  autoRecall: false\n  autoRetain: false\n  llmMode: none\n  embeddingApiUrl: {HARRIER}\n  embeddingModel: fixture-harrier\n",
+        ),
+    );
+    if let Some(project) = project {
+        std::fs::write(
+            host.hub.root.join("work/.omp/config.yml"),
+            format!("memory:\n  backend: \"{project}\"\n"),
+        )
+        .unwrap();
+    }
+    if let Some(choice) = choice {
+        let config = std::fs::read_to_string(host.hub.config_path()).unwrap();
+        host.hub.write_config(&config.replacen(
+            "[sessions]\n",
+            &format!("[sessions]\nmemory_backend = \"{choice}\"\n"),
+            1,
+        ));
+    }
+    host.start();
+    let label = format!("{runtime} {choice:?} global={global} project={project:?}");
+    // The running stock OMP exposes these values via its documented setting handles. `config
+    // list --config` is a separate subcommand and does not support overlays on minimum OMP.
+    let witness = |from, session: Option<&str>, role, backend| {
+        let (surface, user) = host.hub.until(WAIT, || {
+            host.model.bodies().iter().skip(from).find_map(|body| {
+                let surface = Surface::parse(body);
+                let agent = surface.agent.as_ref()?;
+                if surface.purpose != Purpose::Coding
+                    || agent.kind != "main"
+                    || session.is_some_and(|id| id != agent.session)
+                {
+                    return None;
+                }
+                let request = body.get("request").unwrap_or(body);
+                let user: serde_json::Value =
+                    serde_json::from_str(request["user"].as_str().unwrap()).unwrap();
+                Some((surface, user))
+            })
+        });
+        surface.witness(role, &label);
+        for name in ["retain", "recall", "reflect", "memory_edit"] {
+            assert_eq!(
+                surface.tools.contains(name) || surface.commands.contains(name),
+                backend == "mnemopi",
+                "{name}: {surface:?}"
+            );
+        }
+        assert_eq!(
+            user["hostedMemory"],
+            json!({"backend": backend, "embeddingApiUrl": HARRIER, "embeddingModel": "fixture-harrier"}),
+            "{label}, role={role:?}",
+        );
+    };
+
+    let from = host.lead("Witness the hosted memory tool surface.");
+    witness(from, None, Role::Lead, expected);
+    if expected == "mnemopi" {
+        for (key, look_only, role, backend) in [
+            ("memory-work", false, Role::Lane, "mnemopi"),
+            ("memory-look", true, Role::LookOnly, "off"),
+        ] {
+            let from = host.model.bodies().len();
+            host.open(key, look_only);
+            let session = host.lane_session(key);
+            witness(from, Some(&session), role, backend);
+        }
+    }
+    assert!(host.hub.stop().success());
 }
 
 #[test]

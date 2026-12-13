@@ -5239,6 +5239,248 @@ fn an_answer_with_an_id_is_a_follow_up_of_its_own() {
     assert!(hub.stop().success());
 }
 
+/// The promises the hub keeps to watch, from Cataly's answers, as (kind, owner message): the state
+/// the watch acts on (its `promise.due` events, minutes later, are covered by the unit tests).
+fn promises(hub: &TestHub) -> Vec<(String, String)> {
+    let db = rusqlite::Connection::open_with_flags(
+        hub.state().join("cataly.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let mut stmt = db
+        .prepare(
+            "SELECT json_extract(doc, '$.watch.kind'), json_extract(doc, '$.message') FROM coord \
+             WHERE kind = 'promise' ORDER BY id",
+        )
+        .unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// An answer posted through the tool that promises a follow-up at a time and when work ends is
+/// watched from when it is posted; one that only tells the past is not.
+#[test]
+fn an_answer_that_promises_a_follow_up_is_watched() {
+    let fake = FakeDiscord::start();
+    let mut hub = tool_hub(&fake, &[]);
+    hub.start();
+    ready(&hub);
+    let (mut lead, _) = LeadBridge::connect(&hub);
+    let plain = ask_tool_lead(&hub, &fake, 800_000_000_000_000_398, "how is it going");
+    let (said, error) = lead.tool(&json!({ "op": "answer",
+        "message": format!("discord:{CH}/{plain}"), "text": "It finished at 21:15." }));
+    assert!(!error, "{said}");
+    let source = ask_with_thread(&fake, 800_000_000_000_000_399, "check it later");
+    wait_handed(&hub, &source);
+    let answer = json!({ "op": "answer",
+        "message": format!("discord:{CH}/{source}"),
+        "text": "I'll check it again in 30 minutes, and if it finishes before then I'll tell you." });
+    let (said, error) = lead.tool(&answer);
+    assert!(!error && said.contains("posted as its reply"), "{said}");
+    // Read beside the answer, not before it: wait for both promises, then nothing else is kept.
+    let kept = hub.until(WAIT, || {
+        let kept = promises(&hub);
+        (kept.len() >= 2).then_some(kept)
+    });
+    assert_eq!(
+        kept,
+        [
+            ("by".to_string(), source.clone()),
+            ("when".to_string(), source.clone())
+        ]
+    );
+    let registered = |message: &Value| {
+        message["content"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("약속이 등록되었습니다 · "))
+    };
+    let notice = fake.wait(WAIT, |f| {
+        f.bot_messages(&source).into_iter().find(registered)
+    });
+    let text = notice["content"].as_str().unwrap();
+    assert!(text.contains(" / 작업 보고 또는 종료 시"), "{text}");
+    assert!(
+        !fake.bot_messages(CH).iter().any(registered),
+        "the notice belongs in the answer's thread"
+    );
+    let (said, error) = lead.tool(&answer);
+    assert!(!error && said.contains("already posted"), "{said}");
+    assert_eq!(
+        fake.bot_messages(&source)
+            .iter()
+            .filter(|m| registered(m))
+            .count(),
+        1
+    );
+    // The owner no longer needs them: Cataly ends the watch.
+    let (said, error) = lead.tool(&json!({ "op": "promise.end",
+        "message": format!("discord:{CH}/{source}") }));
+    assert!(!error && said.contains("2 watched"), "{said}");
+    assert_eq!(promises(&hub).len(), 0);
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn each_due_repeat_posts_identical_text_once_in_the_promising_thread() {
+    let fake = FakeDiscord::start();
+    let mut hub = tool_hub(&fake, &[]);
+    hub.start();
+    ready(&hub);
+    let source = ask_with_thread(&fake, 800_000_000_000_000_400, "keep me updated");
+    wait_handed(&hub, &source);
+    let (mut lead, _) = LeadBridge::connect(&hub);
+    let reference = format!("discord:{CH}/{source}");
+    let (said, error) = lead.tool(&json!({
+        "op": "answer", "message": reference, "text": "I'll post an update every hour."
+    }));
+    assert!(!error, "{said}");
+    hub.until(WAIT, || {
+        (promises(&hub) == [("every".into(), source.clone())]).then_some(())
+    });
+
+    // Bring each of the same watch's deadlines just past its grace window without waiting hours.
+    // Do not answer either wake until both have arrived; a same-room answer postpones the watch.
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(2)).unwrap();
+    let now = jiff::Timestamp::now().as_millisecond();
+    let mut ids = Vec::new();
+    for (missed, due) in [(0, now - 12 * 60_000), (1, now - 11 * 60_000)] {
+        let age_period = || {
+            db.execute(
+                "UPDATE coord SET doc = json_set(doc, '$.watch.due', ?1) \
+                 WHERE kind = 'promise' AND json_extract(doc, '$.watch.missed') = ?2",
+                rusqlite::params![due, missed],
+            )
+            .unwrap()
+        };
+        hub.until(WAIT, || (age_period() == 1).then_some(()));
+        let id = hub.until(WAIT, || {
+            db.query_row(
+                "SELECT json_extract(fields, '$.id') FROM events WHERE kind = 'promise.due' \
+                 ORDER BY id LIMIT 1 OFFSET ?1",
+                [missed],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten()
+        });
+        hub.until(WAIT, || {
+            let route = format!("op answer on {reference}, room {source}, id {id}.");
+            (prompts_with(&hub, &["[event promise.due]", &route]) == 1).then_some(())
+        });
+        ids.push(id);
+    }
+    hub.until(WAIT, || promises(&hub).is_empty().then_some(()));
+    assert_ne!(ids[0], ids[1]);
+    let (said, error) = lead.tool(&json!({
+        "op": "answer", "message": reference, "room": source,
+        "id": format!("{}:invented", ids[0]), "text": "Still running."
+    }));
+    assert!(error && said.contains("nothing posted"), "{said}");
+    // The right occurrence and owner message in another room is refused before anything is
+    // stored, so it neither posts there nor uses the occurrence up.
+    let (said, error) = lead.tool(&json!({
+        "op": "answer", "message": reference, "room": CH, "id": ids[0],
+        "text": "Still running."
+    }));
+    assert!(error && said.contains("nothing posted"), "{said}");
+    for (i, id) in [&ids[0], &ids[1], &ids[0]].into_iter().enumerate() {
+        // Without a room the follow-up goes where the promise was made.
+        let mut call =
+            json!({ "op": "answer", "message": reference, "id": id, "text": "Still running." });
+        if i > 0 {
+            call["room"] = json!(source);
+        }
+        let (said, error) = lead.tool(&call);
+        assert!(!error && said.contains("follow-up"), "{said}");
+        assert_eq!(said.contains("already posted"), i == 2, "{said}");
+    }
+    let updates = |room| {
+        fake.bot_messages(room)
+            .iter()
+            .filter(|post| post["content"] == "Still running.")
+            .count()
+    };
+    assert_eq!(updates(&source), 2);
+    assert_eq!(updates(CH), 0);
+    assert!(hub.stop().success());
+}
+
+/// A refusal in a private thread never sends the promised follow-up to the request's channel.
+/// After restart, the same occurrence retries only in the thread and is posted once.
+#[test]
+fn a_promise_follow_up_stays_pending_when_its_private_thread_refuses_it() {
+    let fake = FakeDiscord::start();
+    let mut hub = tool_hub(&fake, &[]);
+    hub.start();
+    ready(&hub);
+    let source = ask_with_thread(&fake, 800_000_000_000_000_410, "check it later");
+    wait_handed(&hub, &source);
+    let (mut lead, _) = LeadBridge::connect(&hub);
+    let reference = format!("discord:{CH}/{source}");
+    let (said, error) = lead.tool(&json!({
+        "op": "answer", "message": reference, "text": "I'll check it in 30 minutes."
+    }));
+    assert!(!error, "{said}");
+    hub.until(WAIT, || {
+        (promises(&hub) == [("by".into(), source.clone())]).then_some(())
+    });
+    // The asynchronous registration notice uses the same thread. Let it post before
+    // scripting the two refusals, so it cannot consume one during the restart.
+    fake.wait(WAIT, |f| {
+        f.bot_messages(&source).into_iter().find(|message| {
+            message["content"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("약속이 등록되었습니다 · "))
+        })
+    });
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(2)).unwrap();
+    let past = jiff::Timestamp::now().as_millisecond() - 11 * 60_000;
+    db.execute(
+        "UPDATE coord SET doc = json_set(doc, '$.watch.at', ?1) WHERE kind = 'promise'",
+        [past],
+    )
+    .unwrap();
+    let id = hub.until(WAIT, || {
+        db.query_row(
+            "SELECT json_extract(fields, '$.id') FROM events WHERE kind = 'promise.due'",
+            [],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+    });
+    fake.channel(&source, 12, Some(CH));
+    fake.script_in(&source, &[403, 403]);
+    let call = json!({ "op": "answer", "message": reference, "id": id, "text": "Checked." });
+    let (said, error) = lead.tool(&call);
+    assert!(error && said.contains("0 of 1 part(s) posted"), "{said}");
+    let checked = |room: &str| {
+        fake.bot_messages(room)
+            .iter()
+            .filter(|post| post["content"] == "Checked.")
+            .count()
+    };
+    assert_eq!((checked(&source), checked(CH)), (0, 0));
+    assert!(hub.stop().success());
+    hub.start();
+    ready(&hub);
+    let (mut lead, _) = LeadBridge::connect(&hub);
+    let (said, error) = lead.tool(&call);
+    assert!(error && said.contains("0 of 1 part(s) posted"), "{said}");
+    assert_eq!((checked(&source), checked(CH)), (0, 0));
+    fake.unscript_in(&source);
+    let (said, error) = lead.tool(&call);
+    assert!(!error && said.contains("posted (1 part(s))"), "{said}");
+    let (said, error) = lead.tool(&call);
+    assert!(!error && said.contains("already posted"), "{said}");
+    assert_eq!((checked(&source), checked(CH)), (1, 0));
+    assert!(hub.stop().success());
+}
+
 /// With `answers = "tool"` the `answer` call follows the thread started from the request, like an
 /// automatic answer: posted there without a reference, and the owed reply settles.
 #[test]

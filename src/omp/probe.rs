@@ -45,6 +45,9 @@ const PROBE_FLAGS: [&str; 11] = [
 /// What the probe found, as health and `status` show it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Report {
+    /// Local configuration that selected this executable, not part of the status protocol.
+    #[serde(skip)]
+    pub(super) setting: String,
     /// The executable probed; `None` when the configured name was not found.
     pub(crate) path: Option<String>,
     /// The version OMP printed, like `19.1.1`.
@@ -101,6 +104,7 @@ impl Retry {
 impl Report {
     fn new(path: Option<&Path>) -> Self {
         Self {
+            setting: String::new(),
             path: path.map(|p| p.display().to_string()),
             version: None,
             minimum: MINIMUM.to_string(),

@@ -2,8 +2,12 @@
 
 ## Unreleased
 
+## 0.2.17 (2026-12-13)
+
 ### Changes
 
+- `timer.cancel` requires either a confirmed follow-up in the original room since the timer
+  was set or an explicit reason to cancel a timer linked to an owner message.
 - The ops panel tells apart several accounts of one provider, such as two Claude subscriptions.
   Each account gets its own usage line, and the usage details, the amber reason and the quota
   alerts name it beside the provider: `anthropic (private2)`. The name is the account's
@@ -19,19 +23,20 @@
 
 ### Added
 
-- Who takes the owner's messages in work threads can differ by Discord category:
-  `[cataly.categories.<id>] work_threads = "work"` or `"cataly"` applies to the work-session
-  threads whose channel is in that category (a forum post: the forum's category), so one
-  category's work sessions answer in their own threads while Cataly takes the rest, or the
-  reverse. Reports, last words, alerts and Cataly's answer to the starting message follow the
-  same choice. Any other thread follows `[cataly] work_threads`; a config without the table
-  works as before. `answer_work = "<key>"` in the same table hands the category's other messages
-  (channels, and threads no work session owns) to the open work session `<key>` instead of
-  Cataly; the final message of the turn that answers one, read whole from the session's file, is
-  posted in the room it came from, also after a hub restart cut its post short. While that session
-  is not open, is closing or runs on a worker, Cataly takes them.
-  0.2.16 and earlier refuse a config with `[cataly.categories]` (an unknown setting): remove it
-  before rolling back.
+- Windows can run local OMP sessions in Tern and open isolated empty SSH worker workspaces
+  without a repository. Existing sessions keep their runtime.
+- Windows Setup offers native model and optional voice provider lists, masked key input and
+  daily call limits. Codex subscription voice uses the local Codex CLI on Windows, Linux and
+  macOS without an API key. The sign-in service monitors the hub for crashes. Host and worker
+  status show Windows CPU use. Global npm and Bun installations support package updates.
+- Hosted sessions follow the existing OMP memory settings by default. Set `[sessions] memory_backend`
+  to select Mnemopi or turn memory off. Idle SSH workers can transfer verified project facts
+  to a separate chat memory bank when both sides opt in and their Git origins match an explicit
+  `memory_repos` entry. A lost save reply never causes a second write.
+- Cataly watches promised follow-ups by time, delay, repeat interval or work completion. A
+  missed follow-up wakes Cataly with `promise.due`. Replies stay in the room where the promise
+  was made, even if the room stops accepting posts. Rules run locally in Korean and English
+  by default. Optional `[cataly] promise_jev` shares masked candidate sentences with TypeSafe.
 - A decisions board, `[decisions] destination`: a Discord room where Cataly keeps one message per
   decision the owner still has to make (title, short summary, a link to the message it was asked
   about, how long it has waited) and deletes it once he has decided. Cataly's tool gains
@@ -42,8 +47,20 @@
   `decision.replied` event. The ops panel shows the open count while the board is on. Discord
   only; off by default. 0.2.16 and earlier refuse a config with `[decisions]`: remove it before
   rolling back.
+
 ### Fixes
 
+- New headless work sessions save the first request without waiting for a model reply.
+  Previously, a missing first reply could leave no session file to reopen.
+- Windows Setup isolates Windows PowerShell 5.1 from inherited PowerShell 7 modules.
+- A hub restarted by a Windows update no longer inherits the updater's output pipes.
+- Windows Setup offers a numbered list of OMP chat models when no default is set, finds
+  the official per-user OMP installation even before PATH refreshes, and distinguishes the
+  status panel from chat. Reopen Setup and choose Connect Discord to configure an existing
+  panel-only install. A running hub picks up the new model and answers waiting messages.
+- Resume a chat in its recorded folder even when the configured new-session folder is missing.
+- As a release-specific exception, 0.2.17 is not Developer ID signed or Apple notarized.
+  macOS may ask for renewed approval or privacy permissions.
 - Accept `수퍼킷` and `수퍼키트` in standalone Superkit requests. The owner's words must
   still ask for the exact setting, and Slack messages addressed to someone else cannot authorize
   a change.

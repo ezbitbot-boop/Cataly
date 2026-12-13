@@ -227,6 +227,9 @@ pub(crate) struct Posted {
     pub(crate) outcome: Sent,
 }
 
+/// Text that passed the outgoing checks, rendered and split into Discord message parts.
+pub(crate) struct PostText(Vec<String>);
+
 #[derive(Default)]
 struct Limits {
     routes: HashMap<String, Instant>,
@@ -324,7 +327,7 @@ impl Rest {
         };
         if let Some(until) = wait_until {
             let wait = until.saturating_duration_since(Instant::now());
-            if wait > Duration::from_secs(60) {
+            if wait > Duration::from_secs(60) || kind.single_attempt() && !wait.is_zero() {
                 return Outcome::RateLimited(wait);
             }
             tokio::time::sleep(wait).await;
@@ -467,6 +470,21 @@ impl Rest {
         self.post_with(dest, text, seed, checks, &[]).await
     }
 
+    pub(crate) fn prepare_post_text(text: &str, checks: &Checks) -> Result<PostText, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("empty text".into());
+        }
+        if text.len() > INPUT_MAX {
+            return Err("text over 256 KiB".into());
+        }
+        text::check(text, checks)
+            .map_err(|why| format!("refused by the outgoing text checks: {why}"))?;
+        text::split(&text::render_tables(text), DISCORD_LIMIT)
+            .map(PostText)
+            .ok_or_else(|| "empty text".into())
+    }
+
     /// [`Rest::post`] with `files` attached to the last part (EVR req. 66).
     pub(crate) async fn post_with(
         &self,
@@ -481,16 +499,10 @@ impl Rest {
             ids: Vec::new(),
             outcome: Sent::Rejected(why),
         };
-        let text = text.trim();
-        if text.is_empty() {
-            return refuse(None, "empty text".into());
-        }
-        if text.len() > INPUT_MAX {
-            return refuse(None, "text over 256 KiB".into());
-        }
-        if let Err(why) = text::check(text, checks) {
-            return refuse(None, format!("refused by the outgoing text checks: {why}"));
-        }
+        let text = match Self::prepare_post_text(text, checks) {
+            Ok(text) => text,
+            Err(why) => return refuse(None, why),
+        };
         let channel = match self.resolve(dest).await {
             Ok(id) => id,
             Err(why) => return refuse(None, why),
@@ -506,10 +518,30 @@ impl Rest {
             Ok(_) => {}
             Err(why) => return refuse(Some(channel), format!("channel not readable: {why}")),
         }
-        let rendered = text::render_tables(text);
-        let Some(parts) = text::split(&rendered, DISCORD_LIMIT) else {
-            return refuse(Some(channel), "empty text".into());
-        };
+        self.post_parts(channel, text, seed, files, Kind::Idempotent)
+            .await
+    }
+
+    /// Sends to a caller-verified text channel, without retrying an uncertain POST.
+    #[cfg(feature = "voice")]
+    pub(crate) async fn post_prepared_once(
+        &self,
+        channel: Snowflake,
+        text: PostText,
+        seed: &str,
+    ) -> Posted {
+        self.post_parts(channel, text, seed, &[], Kind::Single)
+            .await
+    }
+
+    async fn post_parts(
+        &self,
+        channel: Snowflake,
+        PostText(parts): PostText,
+        seed: &str,
+        files: &[Upload<'_>],
+        kind: Kind,
+    ) -> Posted {
         let mut posted = Posted {
             channel: Some(channel),
             ids: Vec::new(),
@@ -534,7 +566,7 @@ impl Rest {
                     Method::POST,
                     &path,
                     Some(body),
-                    Kind::Idempotent,
+                    kind,
                     true,
                 )
                 .await;
