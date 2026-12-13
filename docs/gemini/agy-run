@@ -467,7 +467,9 @@ if [[ $mode == review ]]; then
     view="commit $sha of $repo"
   fi
   work=$(real_dir "$snapshot")
-  preamble="You are working in $work, a disposable copy of $view with the same branches and tags. Read and run anything you need there; shell commands run in a sandbox$( [[ $network -eq 1 ]] && echo " with network access" || echo " without network access"). Do not edit source files: report findings only. Cite paths relative to the repository root with line numbers."
+  preamble="You are working in $work, a disposable copy of $view with the same branches and tags. Read and run anything you need there; shell commands run in a sandbox$( [[ $network -eq 1 ]] && echo " with network access" || echo " without network access"). Do not edit source files: report findings only. Cite paths relative to the repository root with line numbers.
+
+For reproductions, use the sandboxed terminal. Pass short scripts directly to the interpreter on stdin (a shell heredoc) instead of creating a script with a file tool. If a command needs files, use a temporary directory created by that terminal inside the disposable workspace, without modifying the reviewed files. Do not call write_file or any editor tool in review mode, even for scratch files. Do not use your home directory or Antigravity's brain/scratch paths. If a check needs access outside these limits, report it as unverified."
 else
   preamble="Your workspace is $work; save any files you produce there. Relative paths in the request are relative to $caller_dir."
 fi
