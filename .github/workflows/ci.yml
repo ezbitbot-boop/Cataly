@@ -57,7 +57,8 @@ env:
 # build jobs waiting for a free cue runner.
 #
 # PRs run only the required Linux checks by default. Platform labels opt into the
-# extended matrix; `ci:all` includes Intel Mac. Rerun all jobs to pick up new labels.
+# extended matrix; `macos` adds Apple Silicon, only `ci:all` includes Intel Mac.
+# Rerun all jobs to pick up new labels.
 jobs:
   # Main and the default dispatch cover the four targets required by release-ci.sh.
   # `patience` stretches the tests' waits (CATALY_TEST_PATIENCE) on the slower macOS
@@ -144,7 +145,7 @@ jobs:
           # three runners busy took 7.5-8.5 minutes and passed twice in a row.
           matrix=$(echo "$all" | jq -c --arg os "$OS" --argjson macos "$macos" --argjson windows "$windows" '{include: [.[] |
             select($os == "all" or ($os == "release" and .target != "darwin-x64") or .family == $os or ($os == "pr" and
-              (.family == "linux" or (.family == "macos" and $macos) or (.family == "windows" and $windows)))) |
+              (.family == "linux" or (.target == "darwin-arm64" and $macos) or (.family == "windows" and $windows)))) |
             . + {runs_on: .os}]}')
           echo "$matrix"
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"

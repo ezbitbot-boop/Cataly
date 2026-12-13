@@ -56,7 +56,8 @@ manual dispatch, on the five release targets: `linux-x64` (`ubuntu-latest`), `li
 
 - Pull requests default to `targets`, `cargo deny`, and the default build and minimum OMP
   contract on both Linux architectures. `provenance` runs separately. Add `windows` or `macos`
-  for extended checks on Linux and that platform, or `ci:all` for all five targets.
+  for extended checks on Linux and Windows or Apple Silicon respectively. Only `ci:all`
+  includes Intel Mac on a PR and runs all five targets.
   After changing labels, re-run all jobs so `targets` reads the new labels.
 - Pushes to `main` and manual dispatches with `os=release` (the default) run all checks on
   both Linux architectures, Apple Silicon and Windows. `os=all` also runs Intel Mac.

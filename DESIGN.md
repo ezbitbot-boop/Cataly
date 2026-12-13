@@ -944,7 +944,7 @@ OMP version under test, `biome` for lint and format.
 
 | Workflow | Runners | Contents |
 | --- | --- | --- |
-| Pull request | Linux x64 and arm64 | `targets`, `cargo deny`, format, clippy, default tests, bridge checks, minimum OMP 19.1.1 contracts and separate provenance. `macos`, `windows` or `ci:all` opt into extended checks (CONTRIBUTING.md). |
+| Pull request | Linux x64 and arm64 | `targets`, `cargo deny`, format, clippy, default tests, bridge checks, minimum OMP 19.1.1 contracts and separate provenance. `macos` adds Apple Silicon, `windows` adds Windows, and `ci:all` includes Intel Mac (CONTRIBUTING.md). |
 | Push to `main` or `os=release` dispatch | Linux x64 and arm64, macOS arm64 and Windows x64 | Both feature builds, release size and idle memory limits, signed install smoke, minimum and latest stock OMP contracts verified against `SHA256SUMS.txt`. `os=all` also includes Intel Mac. |
 | Nightly | all five targets | Minimum/latest stock-OMP contract jobs (IR-38) |
 | After a nightly or dispatched run on `main` (`omp-follow.yml`) | `ubuntu-latest` | Reads the run's latest-OMP contract jobs. A release newer than `TESTED` that passed on all five targets: a pull request raising `TESTED`, its body linking the run. One that failed: the issue "OMP vX.Y.Z breaks the contract suite" with the failing tests, targets, run link and log excerpts. An open pull request or issue is updated, never duplicated (`scripts/omp-follow.sh`) |
