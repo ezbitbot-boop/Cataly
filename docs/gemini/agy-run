@@ -519,6 +519,12 @@ if [[ $isolate == bwrap ]]; then
   # Package caches that would otherwise be written under the read-only home.
   box+=(--setenv TMPDIR /tmp --setenv XDG_CACHE_HOME /tmp/cache
     --setenv npm_config_cache /tmp/cache/npm --setenv BUN_INSTALL_CACHE_DIR /tmp/cache/bun)
+  # On a host without a Secret Service, agy tries the session bus and then falls back to a file.
+  # Without a bus, agy 1.5.30 picks a different file mode and can refresh an old account instead.
+  # Select the host's fallback without exposing its bus address or socket to the sandbox.
+  if [[ -n ${DBUS_SESSION_BUS_ADDRESS:-} || -S /run/user/$UID/bus ]]; then
+    box+=(--setenv DBUS_SESSION_BUS_ADDRESS unix:path=/dev/null)
+  fi
   # Hide first; the binds below are mounted on top.
   for h in ${hidden[@]+"${hidden[@]}"}; do
     if [[ -d $h ]]; then box+=(--tmpfs "$h"); else box+=(--ro-bind /dev/null "$h"); fi
