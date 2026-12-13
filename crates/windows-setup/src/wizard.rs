@@ -13,6 +13,18 @@ const WIDTH: i32 = 578;
 const HEIGHT: i32 = 480;
 const FOOTER: i32 = 425;
 const LOG_LIMIT: usize = 16 * 1024;
+const VOICE_OPTIONS: [(&str, &str); 5] = [
+    ("Keep current setting (off if new)", ""),
+    ("Codex subscription", "Codex"),
+    ("OpenAI API", "OpenAI"),
+    ("Gemini API", "Gemini"),
+    ("Off", "Off"),
+];
+const JOIN_OPTIONS: [(&str, &str); 3] = [
+    ("Keep current setting (manual if new)", ""),
+    ("Automatically join me for conversation", "on"),
+    ("Manual only: /voice start", "off"),
+];
 const HIDDEN: co::WS = co::WS::CHILD;
 const WELCOME: &str = "Set up Cataly and connect Discord in a few steps.\r\n\
     No administrator access or terminal commands are needed.";
@@ -329,10 +341,12 @@ impl Wizard {
             Stage::Choice => {
                 let answer = self.choices.hwnd().GetWindowText()?;
                 self.choices.items().delete_all();
-                self.send_answer(match answer.as_str() {
-                    "Keep current setting" | "Panel only (no chat)" => String::new(),
-                    _ => answer,
-                })?;
+                let reply = VOICE_OPTIONS
+                    .iter()
+                    .chain(&JOIN_OPTIONS)
+                    .chain(&[("Panel only (no chat)", "")])
+                    .find_map(|&(label, value)| (answer == label).then_some(value));
+                self.send_answer(reply.map_or(answer, str::to_string))?;
             }
             Stage::PlainPrompt | Stage::SecretPrompt => self.answer()?,
             Stage::Apply => self.send_answer("y".into())?,
@@ -438,17 +452,23 @@ impl Wizard {
             ),
             (true, text) => (Stage::SecretPrompt, text),
             (false, text) if text.starts_with("Discord voice:") => {
-                self.choices.items().add(&[
-                    "Keep current setting",
-                    "OpenAI",
-                    "Gemini",
-                    "Codex",
-                    "Off",
-                ])?;
+                self.choices
+                    .items()
+                    .add(&VOICE_OPTIONS.map(|(label, _)| label))?;
                 self.choices.items().select(Some(0));
                 (
                     Stage::Choice,
-                    "OpenAI and Gemini bill your API key. Codex uses your subscription.",
+                    "Choose Discord voice: Codex subscription or a paid API key.",
+                )
+            }
+            (false, text) if text.starts_with("Codex auto-join:") => {
+                self.choices
+                    .items()
+                    .add(&JOIN_OPTIONS.map(|(label, _)| label))?;
+                self.choices.items().select(Some(0));
+                (
+                    Stage::Choice,
+                    "Join when you are alone? Calls use your Codex subscription quota.",
                 )
             }
             (false, text)

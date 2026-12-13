@@ -168,7 +168,23 @@ enum WizardAction {
     StartAtSignIn,
     #[cfg(feature = "voice")]
     DeclineVoice,
+    #[cfg(feature = "voice")]
+    Codex(&'static str),
     Apply(&'static str),
+}
+
+impl WizardAction {
+    fn answers(self) -> (&'static str, &'static str, bool) {
+        match self {
+            Self::Apply(voice) => (voice, "", true),
+            Self::StopAtInvite => ("", "", false),
+            Self::StartAtSignIn => ("", "", true),
+            #[cfg(feature = "voice")]
+            Self::DeclineVoice => ("OpenAI", "", false),
+            #[cfg(feature = "voice")]
+            Self::Codex(join) => ("Codex", join, true),
+        }
+    }
 }
 
 fn start_wizard(hub: &TestHub, runtime: &Path, action: WizardAction) -> std::process::Child {
@@ -190,13 +206,7 @@ fn start_wizard(hub: &TestHub, runtime: &Path, action: WizardAction) -> std::pro
 fn run_wizard(hub: &TestHub, runtime: &Path, action: WizardAction) -> Vec<String> {
     const VOICE_KEY: &str = "test-voice-key-must-not-be-logged";
     let stop_at_invite = matches!(action, WizardAction::StopAtInvite);
-    let apply = matches!(action, WizardAction::Apply(_) | WizardAction::StartAtSignIn);
-    let voice = match action {
-        WizardAction::Apply(voice) => voice,
-        WizardAction::StopAtInvite | WizardAction::StartAtSignIn => "",
-        #[cfg(feature = "voice")]
-        WizardAction::DeclineVoice => "OpenAI",
-    };
+    let (voice, auto_join, apply) = action.answers();
     let mut child = start_wizard(hub, runtime, action);
     let mut input = child.stdin.take();
     let output = BufReader::new(child.stdout.take().unwrap());
@@ -216,6 +226,8 @@ fn run_wizard(hub: &TestHub, runtime: &Path, action: WizardAction) -> Vec<String
                 None
             } else if line.starts_with("\x1eP Discord voice:") {
                 Some(voice)
+            } else if line.starts_with("\x1eP Codex auto-join:") {
+                Some(auto_join)
             } else if line.starts_with("\x1eP Voice channel") {
                 Some("Lounge")
             } else if line.starts_with("\x1eP Daily call limit") {
@@ -441,6 +453,7 @@ fn native_voice_setup_requires_opt_in_and_keeps_separate_provider_keys() {
     assert!(!secrets.join("voice-key-openai").exists());
     for (choice, provider) in [("OpenAI", "openai"), ("Gemini", "gemini")] {
         let lines = run_wizard(&hub, &runtime, WizardAction::Apply(choice));
+        assert!(!lines.iter().any(|l| l.contains("Codex auto-join:")));
         let cost = lines
             .iter()
             .position(|l| l.contains("12 minutes and 0.75 USD a day"))
@@ -472,7 +485,7 @@ fn native_voice_setup_requires_opt_in_and_keeps_separate_provider_keys() {
     assert_eq!(saved["provider"].as_str(), Some("gemini"));
     run_wizard(&hub, &runtime, WizardAction::Apply(""));
     assert_eq!(config()["voice"], saved);
-    let lines = run_wizard(&hub, &runtime, WizardAction::Apply("Codex"));
+    let lines = run_wizard(&hub, &runtime, WizardAction::Codex("on"));
     assert!(
         lines.iter().all(|l| {
             !l.contains("voice API key") && !l.starts_with("\x1eP Daily spending limit")
@@ -482,6 +495,8 @@ fn native_voice_setup_requires_opt_in_and_keeps_separate_provider_keys() {
         .iter()
         .position(|l| l.contains("codex login") && l.contains("12 minutes a day"))
         .unwrap();
+    assert!(lines[login].contains("auto-join on"));
+    assert!(lines[login].contains("subscription quota"));
     let apply = lines
         .iter()
         .position(|l| l.starts_with("\x1eP Apply"))
@@ -489,9 +504,15 @@ fn native_voice_setup_requires_opt_in_and_keeps_separate_provider_keys() {
     assert!(login < apply);
     let subscription = &config()["voice"];
     assert_eq!(subscription["provider"].as_str(), Some("codex"));
+    assert_eq!(subscription["codex_auto_join"].as_bool(), Some(true));
     assert_eq!(subscription["daily_minutes"].as_integer(), Some(12));
     assert!(subscription.get("key_file").is_none());
     assert!(subscription.get("spending_cap_usd").is_none());
+    run_wizard(&hub, &runtime, WizardAction::Codex(""));
+    assert_eq!(&config()["voice"], subscription);
+    run_wizard(&hub, &runtime, WizardAction::Codex("off"));
+    assert_eq!(config()["voice"]["codex_auto_join"].as_bool(), Some(false));
+    assert_eq!(config()["voice"]["enabled"].as_bool(), Some(true));
     let lines = run_wizard(&hub, &runtime, WizardAction::Apply("Gemini"));
     assert!(!lines.iter().any(|l| l.contains("voice API key")));
     assert_eq!(config()["voice"], saved);

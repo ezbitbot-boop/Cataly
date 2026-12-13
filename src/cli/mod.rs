@@ -893,6 +893,7 @@ fn print_voice(v: &Value) {
     }
     for k in [
         "provider",
+        "codex_auto_join",
         "transport",
         "held",
         "call",

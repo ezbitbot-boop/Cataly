@@ -28,6 +28,24 @@ fn executable(path: &Path) -> Option<(PathBuf, Vec<File>)> {
     Some((path, pins))
 }
 
+/// The PowerShell installer exposes a junction to `current`, itself a junction.
+/// Read its selection but launch only a pinned real path inside our releases directory.
+fn standalone(home: &Path) -> Option<PathBuf> {
+    let root = home.join(r"packages\standalone");
+    let (current, _pins) = fs::windows_transcript_path(&root.join("current")).ok()?;
+    let target = std::fs::read_link(current).ok()?;
+    let name = target.file_name()?;
+    if !name.to_str()?.ends_with("-x86_64-pc-windows-msvc") {
+        return None;
+    }
+    let releases = root.join("releases");
+    let parent = target.parent()?;
+    if parent != releases && parent != root.canonicalize().ok()?.join("releases") {
+        return None;
+    }
+    Some(releases.join(name))
+}
+
 pub(super) fn broker_command(
     mut env_value: impl FnMut(&str) -> Option<OsString>,
 ) -> Result<(Command, PrivateCwd, Vec<File>), &'static str> {
@@ -51,20 +69,42 @@ pub(super) fn broker_command(
     let mut candidates = vec![
         profile.join(r".local\bin\codex.exe"),
         profile.join(r".codex\bin\codex.exe"),
+        local.join(r"Programs\OpenAI\Codex\bin\codex.exe"),
         local.join(r"Codex\bin\codex.exe"),
         local.join(r"Programs\Codex\bin\codex.exe"),
         local.join(r"Programs\Codex\codex.exe"),
     ];
-    if let Some(roaming) = &roaming {
-        let scope = roaming.join(r"npm\node_modules\@openai");
-        let native = r"codex-win32-x64\vendor\x86_64-pc-windows-msvc\codex\codex.exe";
-        candidates.push(scope.join(r"codex\node_modules\@openai").join(native));
-        candidates.push(scope.join(native));
+    let home = codex_home.clone().unwrap_or_else(|| profile.join(".codex"));
+    if let Some(release) = standalone(&home) {
+        candidates.push(release.join(r"bin\codex.exe"));
+        candidates.push(release.join("codex.exe"));
     }
-    let (codex, pins) = candidates
-        .iter()
-        .find_map(|path| executable(path))
-        .ok_or("No trusted native Codex CLI installation found")?;
+    let npm = absolute("NPM_CONFIG_PREFIX")?;
+    let bun = absolute("BUN_INSTALL")?.unwrap_or_else(|| profile.join(".bun"));
+    for prefix in [
+        npm,
+        roaming.as_ref().map(|dir| dir.join("npm")),
+        Some(bun.join(r"install\global")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let scope = prefix.join(r"node_modules\@openai");
+        // npm can nest or hoist the platform alias. New CLI bundles put the
+        // executable in bin, while earlier releases used a codex subdirectory.
+        for package in [
+            scope.join(r"codex\node_modules\@openai\codex-win32-x64"),
+            scope.join("codex-win32-x64"),
+        ] {
+            let vendor = package.join(r"vendor\x86_64-pc-windows-msvc");
+            candidates.push(vendor.join(r"bin\codex.exe"));
+            candidates.push(vendor.join(r"codex\codex.exe"));
+        }
+    }
+    let (codex, pins) = candidates.iter().find_map(|path| executable(path)).ok_or(
+        "No trusted native Codex CLI installation found. Install @openai/codex globally \
+             for the Windows user running Cataly, then run codex login.",
+    )?;
     let cwd = PrivateCwd::create(&local)?;
     let mut command = app_server(&codex);
     command

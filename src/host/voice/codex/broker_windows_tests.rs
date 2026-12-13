@@ -8,6 +8,8 @@ fn fixture_env(root: &Path, key: &str) -> Option<OsString> {
     match key {
         "USERPROFILE" | "APPDATA" | "LOCALAPPDATA" | "SystemRoot" => Some(root.into()),
         "CODEX_HOME" => Some(root.join("managed login").into()),
+        "NPM_CONFIG_PREFIX" => Some(root.join("custom npm").into()),
+        "BUN_INSTALL" => Some(root.join("custom bun").into()),
         "PATH" | "HOME" => Some(root.join("untrusted").into()),
         "OPENAI_API_KEY" | "CODEX_API_KEY" | "RUST_LOG" => Some("fixture-secret".into()),
         _ => None,
@@ -31,10 +33,15 @@ fn finds_native_npm_and_local_installations_but_never_shims_or_path() {
     assert!(prepare().is_err());
 
     for relative in [
+        r"npm\node_modules\@openai\codex\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe",
+        r"npm\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe",
+        r"custom npm\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe",
+        r"custom bun\install\global\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe",
         r"npm\node_modules\@openai\codex\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\codex\codex.exe",
         r"npm\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\codex\codex.exe",
         r".local\bin\codex.exe",
         r".codex\bin\codex.exe",
+        r"Programs\OpenAI\Codex\bin\codex.exe",
         r"Programs\Codex\codex.exe",
     ] {
         let image = install(relative);
@@ -44,6 +51,40 @@ fn finds_native_npm_and_local_installations_but_never_shims_or_path() {
             assert!(fs::remove_file(&image).is_err(), "image was not pinned");
         }
         fs::remove_file(image).unwrap();
+    }
+}
+
+#[test]
+fn standalone_uses_the_selected_release_and_rejects_redirects_outside_it() {
+    let root = scratch("codex-standalone");
+    let home = root.join(r".codex\packages\standalone");
+    let release = "0.177.4-x86_64-pc-windows-msvc";
+    let prepare = || {
+        broker_command(|key| match key {
+            "CODEX_HOME" => None,
+            _ => fixture_env(&root, key),
+        })
+    };
+    for dir in ["elsewhere", "releases"] {
+        let target = home.join(dir).join(release);
+        fs::create_dir_all(target.join("bin")).unwrap();
+        let image = target.join(r"bin\codex.exe");
+        fs::write(&image, b"fixture").unwrap();
+        let output = std::process::Command::new("cmd.exe")
+            .args(["/D", "/C", "mklink", "/J", "current"])
+            .arg(format!(r"{dir}\{release}"))
+            .current_dir(&home)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        if dir == "releases" {
+            let (command, _cwd, _pins) = prepare().unwrap();
+            assert_eq!(command.as_std().get_program(), image.as_os_str());
+            assert!(fs::remove_file(image).is_err());
+        } else {
+            assert!(prepare().is_err());
+        }
+        fs::remove_dir(home.join("current")).unwrap();
     }
 }
 
@@ -78,6 +119,8 @@ fn isolates_profile_environment_and_private_working_directory() {
         ("APPDATA", r"\\remote\share"),
         ("LOCALAPPDATA", r"\relative"),
         ("CODEX_HOME", r"..\login"),
+        ("NPM_CONFIG_PREFIX", r".\project"),
+        ("BUN_INSTALL", r"\\server\share"),
     ] {
         let result = broker_command(|name| {
             if name == key {

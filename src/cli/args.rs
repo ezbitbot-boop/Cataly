@@ -184,6 +184,7 @@ pub(crate) const COMMANDS: [Spec; 43] = [
             "--voice-provider",
             "--voice-channel",
             "--voice-daily-minutes",
+            "--voice-auto-join",
             "--voice-cap-usd",
             "--voice-key-file",
         ],
@@ -195,7 +196,8 @@ pub(crate) const COMMANDS: [Spec; 43] = [
                   on|off, --backup-repo owner/name, --profile re-applies the bot's avatar and banner; \
                   --voice on|off turns Discord voice calls on or \
                   off, with --voice-provider openai|gemini|codex, --voice-channel <id|name>, \
-                  --voice-daily-minutes <n>, --voice-cap-usd <usd> and --voice-key-file <path>",
+                  --voice-daily-minutes <n>; Codex subscription: --voice-auto-join on|off \
+                  (default off); API providers: --voice-cap-usd <usd> and --voice-key-file <path>",
     },
     Spec {
         path: &["health"],
@@ -540,6 +542,9 @@ mod tests {
         let p = run(&["status", "work", "nightly", "--all"]);
         assert!(p.is(&["status"]) && p.flag("--all"));
         assert_eq!(p.args, ["work", "nightly"]);
+        let p = run(&["setup", "--voice", "on", "--voice-auto-join", "off"]);
+        assert_eq!(p.value("--voice"), Some("on"));
+        assert_eq!(p.value("--voice-auto-join"), Some("off"));
     }
 
     #[test]
@@ -556,6 +561,10 @@ mod tests {
     fn refusals_are_single_lines() {
         for (input, needle) in [
             (&["events", "--since"][..], "--since needs a value"),
+            (
+                &["setup", "--voice-auto-join"][..],
+                "--voice-auto-join needs a value",
+            ),
             (&["job", "run"][..], "needs <name>"),
             (&["job", "run", ""][..], "empty name refused"),
             (&["job", "run", "a", "b"][..], "unexpected argument 'b'"),

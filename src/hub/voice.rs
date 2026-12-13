@@ -1,5 +1,5 @@
 //! The supervised voice task (`DESIGN.md` 5.2): it runs API voice with valid settings and a key,
-//! or a single Codex call under explicit owner consent. It feeds voice
+//! or a Codex call authorized by an owner command or configured conversation auto-join. It feeds voice
 //! the configured guild's Gateway facts (VOICE-03), keeping the last READY and guild snapshot with
 //! channel changes so a later call sees current channel types, and handles status, restart and reply
 //! requests from the hub.
@@ -30,7 +30,7 @@ const FEED: usize = 256;
 /// Bound a live command's age as a second check against delayed delivery.
 const COMMAND_MAX_AGE_MS: i64 = 60_000;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct CodexRoute {
     guild: u64,
     owner: u64,
@@ -57,8 +57,7 @@ impl CodexRoute {
     }
 }
 
-/// Consent is bound to the owner's Discord voice session present at the command. A later owner
-/// rejoin cannot revive it. Joining the bot is expected exactly once.
+/// A call is bound to one Discord voice session. Rejoining never inherits work permission.
 struct ActiveCodex {
     call: Arc<CodexCall>,
     route: CodexRoute,
@@ -88,6 +87,8 @@ struct Gate {
     live_since_ms: i64,
     last_command: Option<Snowflake>,
     codex: Option<ActiveCodex>,
+    /// One automatic attempt per visit, including across a stop, failure or Gateway resume.
+    attempted: Option<(CodexRoute, String)>,
     /// The running call's feed and its voice channel.
     feed: Option<(mpsc::Sender<GatewayEvent>, u64)>,
 }
@@ -117,10 +118,8 @@ impl Gate {
                 self.send(GatewayEvent::Down);
             }
             Seen::Unlisted(channel) => {
-                if self.codex.as_ref().is_some_and(|active| {
-                    Snowflake::parse(&active.route.text.to_string()) == Some(channel)
-                }) {
-                    self.revoke_codex();
+                if let Ok(id) = channel.to_string().parse::<u64>() {
+                    self.channels.remove(&id);
                 }
             }
             Seen::Dispatch(kind, d) => {
@@ -148,6 +147,7 @@ impl Gate {
                         let (Some(user), Some(session)) =
                             (id(&d["user_id"]), d["session_id"].as_str())
                         else {
+                            self.snapshot = false;
                             self.revoke_codex();
                             return;
                         };
@@ -155,6 +155,10 @@ impl Gate {
                         if channel.is_none() && !d["channel_id"].is_null() {
                             self.snapshot = false;
                             self.revoke_codex();
+                        } else if self.attempted.as_ref().is_some_and(|(route, _)| {
+                            user == route.owner && channel != Some(route.voice)
+                        }) {
+                            self.attempted = None;
                         }
                         self.states.insert(user, (channel, session.to_string()));
                         self.send(GatewayEvent::VoiceState {
@@ -227,13 +231,41 @@ impl Gate {
                 (*channel == Some(route.voice)).then_some(session.as_str())
             })
         };
-        let owner = in_room(route.owner)?;
+        let owner = in_room(route.owner).filter(|s| !s.is_empty())?;
         if self.states.iter().any(|(user, (channel, _))| {
             *channel == Some(route.voice) && *user != route.owner && *user != bot
         }) {
             return None;
         }
         Some((owner, in_room(bot)))
+    }
+
+    fn auto_ready(&self, route: CodexRoute) -> bool {
+        self.alone(route).is_some_and(|(owner, bot)| {
+            bot.is_none()
+                && !self
+                    .attempted
+                    .as_ref()
+                    .is_some_and(|(last, session)| *last == route && session == owner)
+        })
+    }
+
+    fn start_codex(&mut self, route: CodexRoute, make_call: impl FnOnce() -> CodexCall) {
+        // Never replace a call while its feed is winding down or its bot is still present.
+        if self.codex.is_none()
+            && self.feed.is_none()
+            && let Some((owner, None)) = self.alone(route)
+        {
+            let owner_session = owner.to_string();
+            self.attempted = Some((route, owner_session.clone()));
+            self.codex = Some(ActiveCodex {
+                call: Arc::new(make_call()),
+                route,
+                owner_session,
+                bot_session: None,
+                running: false,
+            });
+        }
     }
 
     fn refresh_codex(&mut self) {
@@ -293,20 +325,16 @@ impl Gate {
         }
         self.last_command = Some(command.message);
         match action {
-            VoiceCommand::Stop => self.revoke_codex(),
-            VoiceCommand::Start { work } if self.codex.is_none() && self.feed.is_none() => {
-                // A bot still in the room from an older call may not start another.
-                if let Some((owner, None)) = self.alone(route) {
-                    self.codex = Some(ActiveCodex {
-                        call: Arc::new(make_call(work)),
-                        route,
-                        owner_session: owner.to_string(),
-                        bot_session: None,
-                        running: false,
-                    });
+            VoiceCommand::Stop => {
+                // A stop can arrive before the voice task consumes a pending join.
+                if let Some((Some(channel), session)) = self.states.get(&route.owner)
+                    && *channel == route.voice
+                {
+                    self.attempted = Some((route, session.clone()));
                 }
+                self.revoke_codex();
             }
-            VoiceCommand::Start { .. } => {}
+            VoiceCommand::Start { work } => self.start_codex(route, || make_call(work)),
         }
         true
     }
@@ -466,17 +494,20 @@ impl<R: Runtime> Voice<R> {
         handled
     }
 
-    fn guild(&self) -> Option<u64> {
-        self.config
-            .borrow()
+    fn seen(&self, seen: Seen<'_>) {
+        let current = Arc::clone(&self.config.borrow());
+        let guild = current
             .discord
             .guild
-            .and_then(|g| g.to_string().parse().ok())
-    }
-
-    fn seen(&self, seen: Seen<'_>) {
-        let guild = self.guild();
-        lock(&self.gate).seen(guild, seen);
+            .and_then(|g| g.to_string().parse().ok());
+        let mut gate = lock(&self.gate);
+        gate.seen(guild, seen);
+        if let VoiceConfig::On(on) = &current.voice
+            && on.codex_auto_join
+            && gate.auto_ready(CodexRoute::new(on))
+        {
+            self.wake.notify_one();
+        }
     }
 
     fn set(&self, state: &'static str, reason: Option<String>) {
@@ -544,9 +575,16 @@ impl<R: Runtime> Voice<R> {
                     self.set("off", Some(reason));
                 }
                 Ok((on, key)) => {
+                    let auto = on.codex_auto_join;
                     let authorized = if on.settings.provider == Provider::Codex {
                         let mut gate = lock(&self.gate);
                         gate.refresh_codex();
+                        let route = CodexRoute::new(&on);
+                        if auto && gate.auto_ready(route) {
+                            gate.start_codex(route, || {
+                                CodexCall::new(self.config.clone(), Arc::clone(&current), false)
+                            });
+                        }
                         gate.codex.is_some()
                     } else {
                         true
@@ -557,14 +595,14 @@ impl<R: Runtime> Voice<R> {
                         {
                             Ended::Shutdown => return Ok(()),
                             Ended::Changed => continue,
-                            Ended::Revoked => self.set("waiting", Some("use /voice start".into())),
+                            Ended::Revoked => self.waiting(auto),
                             Ended::Failed(why) => {
                                 log::warn("voice stopped", &[("reason", &why)]);
                                 self.set("stopped", Some(why));
                             }
                         }
                     } else {
-                        self.set("waiting", Some("use /voice start".into()));
+                        self.waiting(auto);
                     }
                 }
             }
@@ -574,6 +612,10 @@ impl<R: Runtime> Voice<R> {
                 _ = shutdown.changed() => {}
             }
         }
+    }
+
+    fn waiting(&self, auto: bool) {
+        self.set("waiting", (!auto).then(|| "use /voice start".into()));
     }
 
     async fn call(
@@ -737,6 +779,13 @@ impl<R: Runtime> Voice<R> {
             Ok(None) => {}
         }
         let state = lock(&self.state).clone();
+        if state.state == "waiting" && on.codex_auto_join {
+            let gate = lock(&self.gate);
+            if gate.alone(CodexRoute::new(on)).is_none() {
+                return Some(Summary::Waiting(on.settings.voice_channel));
+            }
+            return Some(Summary::Stopped("use /voice start".into()));
+        }
         if state.state != "running" {
             return Some(Summary::Stopped(
                 state.reason.unwrap_or_else(|| state.state.into()),
@@ -776,6 +825,9 @@ impl<R: Runtime> Voice<R> {
         let config = Arc::clone(&self.config.borrow());
         if let VoiceConfig::On(on) = &config.voice {
             put("provider", json!(on.settings.provider.name()));
+            if on.settings.provider == Provider::Codex {
+                put("codex_auto_join", json!(on.codex_auto_join));
+            }
             put("transport", json!(on.settings.transport.name()));
             match self.host.held().await {
                 Ok(h) => put("held", json!(h)),
@@ -918,6 +970,73 @@ mod tests {
         for kind in ["CHANNEL_CREATE", "CHANNEL_UPDATE", "CHANNEL_DELETE"] {
             assert!(DISPATCHES.contains(&kind), "missing voice dispatch: {kind}");
         }
+    }
+
+    #[test]
+    fn codex_auto_join_is_private_and_stop_lasts_for_the_visit() {
+        let route = CodexRoute {
+            guild: 1,
+            owner: 5,
+            text: 4,
+            voice: 3,
+        };
+        let mut gate = snapshot();
+        gate.bot = Some(6);
+        gate.up = true;
+        gate.channels.insert(4, 0);
+        let presence = |gate: &mut Gate, user: &str, channel: Option<&str>| {
+            let data = json!({
+                "guild_id": "1", "user_id": user, "channel_id": channel, "session_id": user,
+            });
+            gate.seen(Some(1), Seen::Dispatch("VOICE_STATE_UPDATE", &data));
+        };
+        let config = Arc::new(Config::default());
+        let (_tx, rx) = watch::channel(Arc::clone(&config));
+        let conversation = || CodexCall::new(rx.clone(), Arc::clone(&config), false);
+        assert!(!gate.auto_ready(route));
+        presence(&mut gate, "7", Some("3"));
+        presence(&mut gate, "5", Some("3"));
+        assert!(!gate.auto_ready(route));
+        presence(&mut gate, "7", None);
+        assert!(gate.auto_ready(route));
+        gate.start_codex(route, conversation);
+        let call = Arc::clone(&gate.codex.as_ref().unwrap().call);
+        assert!(call.active() && !call.work);
+        presence(&mut gate, "7", Some("3"));
+        assert!(!call.active());
+        presence(&mut gate, "7", None);
+        assert!(
+            !gate.auto_ready(route),
+            "guest departure cannot restart audio"
+        );
+        presence(&mut gate, "5", Some("8"));
+        presence(&mut gate, "5", Some("3"));
+        assert!(gate.auto_ready(route));
+        // A live stop can win the race with the supervisor waking up.
+        let stop = OwnerVoiceCommand {
+            owner: Snowflake::parse("5").unwrap(),
+            room: Snowflake::parse("4").unwrap(),
+            guild: Snowflake::parse("1"),
+            message: Snowflake::parse(&Snowflake::at_ms(now_ms() - 50).to_string()).unwrap(),
+            action: Some(VoiceCommand::Stop),
+        };
+        assert!(gate.command(route, stop, |_| unreachable!()));
+        presence(&mut gate, "5", Some("3"));
+        assert!(!gate.auto_ready(route));
+        gate.seen(Some(1), Seen::Down);
+        gate.seen(
+            Some(1),
+            Seen::Up {
+                bot: 6,
+                resumed: true,
+            },
+        );
+        assert!(!gate.auto_ready(route));
+        presence(&mut gate, "5", None);
+        presence(&mut gate, "5", Some("3"));
+        assert!(gate.auto_ready(route));
+        gate.seen(Some(1), Seen::Unlisted(stop.room));
+        assert!(!gate.auto_ready(route));
     }
 
     #[test]
