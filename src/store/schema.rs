@@ -14,6 +14,9 @@ struct Migration {
     additive: bool,
 }
 
+const DELIVERY_RETRY: &str = include_str!("migrations/0016_delivery_retry.sql");
+const RESTART_FOLLOW_UPS: &str = include_str!("migrations/0017_restart_follow_ups.sql");
+
 const MIGRATIONS: [Migration; 21] = [
     Migration {
         sql: include_str!("migrations/0001_init.sql"),
@@ -82,11 +85,11 @@ const MIGRATIONS: [Migration; 21] = [
         additive: true,
     },
     Migration {
-        sql: include_str!("migrations/0016_delivery_retry.sql"),
+        sql: DELIVERY_RETRY,
         additive: true,
     },
     Migration {
-        sql: include_str!("migrations/0017_restart_follow_ups.sql"),
+        sql: RESTART_FOLLOW_UPS,
         additive: true,
     },
     Migration {
@@ -119,11 +122,43 @@ pub(crate) fn latest() -> i64 {
 pub(crate) fn migrate(conn: &mut Connection, backup_dir: &Path) -> Result<(), StoreError> {
     let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let latest = latest();
-    if current >= latest {
+    if current > latest {
         return check_reader(conn, current, latest, backup_dir);
+    }
+    // The web branch used v16 and v17 for unrelated tables. A subsequent release could
+    // advance user_version all the way to latest without ever running one or both steps.
+    // Only fill those gaps on a known web store; never rewind or replay later migrations.
+    let (retry, follow_ups) = if current >= 16 {
+        check_reader(conn, current, latest, backup_dir)?;
+        conn.query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM pragma_table_info('event_deliveries')
+                                WHERE name = 'retry_done'),
+                    ?1 >= 17 AND NOT EXISTS (SELECT 1 FROM sqlite_master
+                                            WHERE type = 'table' AND name = 'restart_follow_ups')
+             FROM sqlite_master WHERE type = 'table' AND name = 'web_rooms'",
+            [current],
+            |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)),
+        )
+        .optional()?
+        .unwrap_or_default()
+    } else {
+        (false, false)
+    };
+    if current == latest && !retry && !follow_ups {
+        return Ok(());
     }
     if current > 0 {
         backup(conn, current, backup_dir)?;
+    }
+    if retry || follow_ups {
+        let tx = conn.transaction()?;
+        if retry {
+            tx.execute_batch(DELIVERY_RETRY)?;
+        }
+        if follow_ups {
+            tx.execute_batch(RESTART_FOLLOW_UPS)?;
+        }
+        tx.commit()?;
     }
     for (index, migration) in MIGRATIONS.iter().enumerate() {
         let version = i64::try_from(index).unwrap_or(i64::MAX) + 1;
@@ -211,6 +246,105 @@ mod tests {
             })
             .unwrap();
         assert_eq!((latest(), floor.as_str()), (21, "11"));
+    }
+
+    // Web stores shared the first fifteen migrations. A release opening a web v17 store
+    // applied v18 onward, then failed when startup first read the missing delivery state.
+    fn web_store(version: usize) -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        for migration in MIGRATIONS.iter().take(15) {
+            conn.execute_batch(migration.sql).unwrap();
+        }
+        conn.execute_batch(
+            "CREATE TABLE web_rooms (room TEXT PRIMARY KEY);
+             INSERT INTO web_rooms VALUES ('kept');
+             INSERT INTO meta VALUES ('min_reader', '11');
+             INSERT INTO events (at_ms, job, subject, kind, severity, text, urgent, dry)
+             VALUES (1, 'job', 'subject', 'kind', 'info', 'text', 0, 0);
+             INSERT INTO event_deliveries (event_id, destination, state, updated_ms)
+             VALUES (1, 'dest', 'uncertain', 1);
+             INSERT INTO outbox_parts (relay, room, source, idx, text, nonce, state, created_ms,
+               updated_ms, destination, uncertain)
+             VALUES ('discord', 'room', 'msg', 0, 'answer', 'nonce', 'pending', 1, 1, 'room', 1);",
+        )
+        .unwrap();
+        for migration in MIGRATIONS.iter().take(version).skip(17) {
+            conn.execute_batch(migration.sql).unwrap();
+        }
+        conn.execute_batch(&format!("PRAGMA user_version = {version}"))
+            .unwrap();
+        conn
+    }
+
+    #[test]
+    fn web_schema_collisions_are_backed_up_and_repaired_before_startup() {
+        use crate::store::{Reads, lead};
+
+        for version in [16, 17, 18, MIGRATIONS.len()] {
+            let dir = scratch("schema-web");
+            let mut conn = web_store(version);
+            let backup = dir.join("backup");
+            migrate(&mut conn, &backup).unwrap();
+            let copy = Connection::open(backup.join(format!("cataly-v{version}.db"))).unwrap();
+            assert!(
+                copy.prepare("SELECT retry_done FROM event_deliveries")
+                    .is_err()
+            );
+            let state: String = copy
+                .query_row("SELECT state FROM event_deliveries", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(state, "uncertain");
+            check_reader(&conn, latest(), 11, &backup).unwrap();
+            let tx = conn.transaction().unwrap();
+            assert_eq!(
+                lead::write(&tx, &lead::LeadWrite::DispatchRestartFollowUps, 2).unwrap(),
+                lead::LeadDone::Count(0)
+            );
+            tx.commit().unwrap();
+            let reads = Reads(conn);
+            let deliveries = reads.waiting_deliveries(10).unwrap();
+            assert_eq!(deliveries.len(), 1);
+            assert!(deliveries[0].uncertain && !deliveries[0].retry_done);
+            let parts = reads.parts("discord", "room", "msg").unwrap();
+            assert_eq!(parts[0].text, "answer");
+            assert!(parts[0].uncertain && !parts[0].retry_done);
+
+            let mut conn = reads.0;
+            conn.execute("UPDATE event_deliveries SET retry_done = 1", [])
+                .unwrap();
+            migrate(&mut conn, &dir.join("reopen")).unwrap();
+            assert!(!dir.join("reopen").exists());
+            let room: String = conn
+                .query_row("SELECT room FROM web_rooms", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(room, "kept");
+            assert_eq!(Reads(conn).waiting_deliveries(10).unwrap().len(), 0);
+        }
+    }
+
+    #[test]
+    fn web_repair_respects_the_reader_floor_and_existing_retry_decisions() {
+        let dir = scratch("schema-web-floor");
+        let mut conn = web_store(18);
+        conn.execute_batch(DELIVERY_RETRY).unwrap();
+        conn.execute_batch(
+            "UPDATE event_deliveries SET retry_done = 1;
+             UPDATE meta SET value = '99' WHERE key = 'min_reader';",
+        )
+        .unwrap();
+        let backup = dir.join("backup");
+        assert!(matches!(
+            migrate(&mut conn, &backup),
+            Err(StoreError::TooNew { .. })
+        ));
+        assert!(!backup.exists());
+        assert!(conn.prepare("SELECT * FROM restart_follow_ups").is_err());
+        conn.execute("UPDATE meta SET value = '11' WHERE key = 'min_reader'", [])
+            .unwrap();
+        migrate(&mut conn, &backup).unwrap();
+        let reads = crate::store::Reads(conn);
+        assert_eq!(reads.waiting_deliveries(10).unwrap().len(), 0);
+        assert_eq!(reads.restart_results_pending("discord").unwrap().len(), 0);
     }
 
     #[test]

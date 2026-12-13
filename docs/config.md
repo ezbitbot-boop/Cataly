@@ -225,6 +225,11 @@ manager searches its own. The unit's `Environment=` line cannot change where the
 Rolling back to a version without XDG preservation can also remove these settings on refresh.
 Automatic update/rollback still does not pass non-UTF-8 environment values to its refresh subprocess.
 
+The Linux unit uses `OOMPolicy=continue`: if the kernel kills a tool for lack of memory,
+systemd leaves the hub and other sessions running. A failure of the hub itself still triggers
+a restart. This policy does not limit memory use. `cataly service refresh` updates an existing
+Cataly-managed unit without restarting it on Linux.
+
 On macOS, refresh boots the launchd agent out and bootstraps the rewritten one, since launchd reads
 an agent only when it is bootstrapped. When launchd refuses the rewritten agent, refresh puts the
 previous one back, bootstraps it and fails with launchd's message; if that one is refused too, the
@@ -294,6 +299,11 @@ path = "/home/me/.bun/bin/omp"
 ## `[sessions]`
 
 Settings for every OMP session the hub starts, including Cataly and work sessions.
+
+Cataly sets `lsp.shared: false` for hosted sessions. An enabled language server belongs to
+the OMP process that uses it, so it does not stay warm in the project daemon after chat sleeps
+or a work session closes. This does not enable a disabled LSP or change standalone OMP.
+Concurrent sessions can each run their own server.
 
 When `memory_backend` is unset or set to `"omp"`, chat and work sessions keep OMP's existing
 settings, including an explicit `off` or a project-selected backend. To opt in to Mnemopi or

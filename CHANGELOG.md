@@ -4,6 +4,16 @@
 
 ### Fixes
 
+- Hosted language servers exit with their OMP session instead of staying warm in a shared
+  daemon. On Linux, a tool killed by the kernel for lack of memory no longer takes down the
+  whole systemd service. The hub itself still restarts on failure.
+- The Unix bridge finishes short writes in order and the hub answers heartbeats, so large
+  commands and quiet turns no longer lose their connection for those reasons.
+- Discord questions and approvals wait for Discord's response to an acknowledgement sent
+  within the interaction window. An unconfirmed press does not submit an answer or remove
+  the buttons. The Models panel also waits for confirmation before changing a session.
+- Opening a store from the web branch restores missing delivery retry fields and restart
+  follow-ups when the two branches used the same schema numbers for different changes.
 - The Models panel and `cataly chat model` now wait up to 15 seconds for an active headless
   chat to become idle instead of immediately refusing a switch as a turn finishes.
 

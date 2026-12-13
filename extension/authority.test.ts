@@ -1,6 +1,6 @@
 // Bridge authority tests (DESIGN 8, EXT req. 9): a subagent's shell veto and the private socket directory.
 // The module is imported whole so that each test fails on its own against a bridge without these parts.
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -50,8 +50,12 @@ test("a subagent of an accepted session whose hub gives no verdict runs no shell
 	bridge(pi, async () => Promise.reject(new Error("hub down")));
 	const ctx = subCtx(pi, "1-Worker", "a1");
 	await pi.emit("session_start", {}, ctx);
-	const blocked = await pi.emit("tool_call", { toolName: "bash", toolCallId: "w3", input: { command: "ls" } }, ctx);
+	// Run past the verdict deadline while the first hello is still waiting for its retry.
+	const pending = pi.emit("tool_call", { toolName: "bash", toolCallId: "w3", input: { command: "ls" } }, ctx);
+	const now = spyOn(performance, "now").mockReturnValue(performance.now() + 2_001);
+	const blocked = await pending.finally(() => now.mockRestore());
 	expect(blocked?.block).toBe(true);
+	expect(blocked?.reason).toContain("the connection to Cataly is down");
 	// A subagent of a session the hub never accepted stays inert: no veto, no connection.
 	const other = fakePi();
 	const sent: any[] = [];
@@ -112,6 +116,74 @@ test.skipIf(process.platform === "win32")("a character the hub's bytes split acr
 			server.stop(true);
 		}
 	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test.skipIf(process.platform === "win32")("a lane subagent's long shell frames and the calls behind them arrive intact on one Unix connection", async () => {
+	const root = mkdtempSync(join(tmpdir(), "cataly-bridge-"));
+	const path = join(root, "hub.sock");
+	const commands = ["x".repeat(15_898), "ls", "한".repeat(180_000) + "git push", "pwd"];
+	const received: string[] = [];
+	const decoder = new TextDecoder();
+	let buf = "", hellos = 0;
+	const server = Bun.listen({
+		unix: path,
+		socket: {
+			data(socket, chunk) {
+				buf += decoder.decode(chunk, { stream: true });
+				for (let at = buf.indexOf("\n"); at >= 0; at = buf.indexOf("\n")) {
+					const line = buf.slice(0, at);
+					buf = buf.slice(at + 1);
+					const { id, method, params } = JSON.parse(line);
+					const reply = (ok: unknown) => socket.write(JSON.stringify({ v: 1, id, ok }) + "\n");
+					if (method === "bridge.hello") {
+						hellos++;
+						reply({ role: "lane", key: "k", shell: true });
+					} else if (method === "bridge.shell") {
+						received.push(params.command);
+						reply(params.command.endsWith("git push") ? { allow: false, reason: "denied by hub" } : { allow: true });
+					}
+				}
+			},
+		},
+	});
+	const pi = fakePi();
+	const sub = subCtx(pi, "SocketWorker", "SocketParent");
+	const ctx = { ...sub, sessionManager: { ...sub.sessionManager, getHeader: () => ({ parentSession: "parent" }) } };
+	const b = cataly.bridge(pi, { env: { CATALY_LAUNCH: "tok", CATALY_SOCKET: path }, connect: cataly.unixConnect, uid: () => 1 });
+	try {
+		await pi.emit("session_start", {}, ctx);
+		// No await between writes: a later request must not overtake an unsent suffix.
+		const results = await Promise.all(commands.map((command, i) =>
+			pi.emit("tool_call", { toolName: "bash", toolCallId: `w${i}`, input: { command } }, ctx)));
+		expect(results).toEqual([undefined, undefined, { block: true, reason: "denied by hub" }, undefined]);
+		expect(hellos).toBe(1);
+		expect(received).toEqual(commands);
+	} finally {
+		b.wire?.close();
+		server.stop(true);
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test.skipIf(process.platform === "win32")("a stalled Unix peer cannot splice queued frames or retain unlimited UTF-8 bytes", async () => {
+	const root = mkdtempSync(join(tmpdir(), "cataly-bridge-"));
+	const path = join(root, "hub.sock");
+	const server = Bun.listen({ unix: path, socket: { data() {} } });
+	let closes = 0;
+	try {
+		const wire = await cataly.unixConnect(path, () => {}, () => { closes++; });
+		// Without yielding, the listener cannot drain the send buffer. Each line is legal but
+		// the burst exceeds the in-flight line and queued-byte budgets even on a large socket.
+		const frame = "한".repeat(340_000) + "\n";
+		for (let i = 0; i < 12 && !closes; i++) wire.write(frame);
+		expect(closes).toBe(1);
+		wire.write("later\n");
+		wire.close();
+		expect(closes).toBe(1);
+	} finally {
+		server.stop(true);
 		rmSync(root, { recursive: true, force: true });
 	}
 });

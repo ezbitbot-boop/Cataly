@@ -1407,6 +1407,21 @@ fn patched_message(message: &Value, body: &Value) -> Value {
     next
 }
 
+/// A button press by `user` and the path of its acknowledgement; every press has its own ID and
+/// token.
+fn press_event(user: &str, channel: &str, message: &str, custom_id: &str) -> (String, Value) {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let id = (700_000_000_000_000_000u64 + n).to_string();
+    let token = format!("tok{n}");
+    let callback = format!("/interactions/{id}/{token}/callback");
+    let raw = json!({"id": id, "token": token,
+        "application_id": APP, "channel_id": channel, "guild_id": GUILD, "type": 3,
+        "data": {"component_type": 2, "custom_id": custom_id},
+        "message": {"id": message}, "member": {"user": {"id": user}}});
+    (callback, raw)
+}
+
 fn remember_interaction(s: &mut State, raw: &Value) {
     if let (Some(token), Some(id), Some(application), Some(channel)) = (
         raw["token"].as_str(),
@@ -1466,8 +1481,17 @@ fn callback(s: &mut State, id: &str, token: &str, body: &Value) -> Response<Full
                         }
                         *message = next;
                     }
-                    interaction.original = Some(interaction.source.clone());
+                } else if body["type"] == 7
+                    && let Some(message) = s
+                        .history
+                        .get_mut(&interaction.channel)
+                        .and_then(|l| l.iter_mut().find(|m| m["id"] == interaction.source))
+                {
+                    // As on Discord, an update answering a press on a channel message edits it.
+                    *message = patched_message(message, data);
                 }
+                // A deferred update also consumes the interaction for a channel message.
+                interaction.original = Some(interaction.source.clone());
             }
             _ => {}
         }
@@ -1634,13 +1658,23 @@ impl FakeDiscord {
 
     /// A button press interaction from `user` on bot message `message` in `channel` of the guild.
     pub fn press(&self, user: &str, channel: &str, message: &str, custom_id: &str) {
-        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let raw = json!({"id": (700_000_000_000_000_000u64 + n).to_string(), "token": format!("tok{n}"),
-            "application_id": APP, "channel_id": channel, "guild_id": GUILD, "type": 3,
-            "data": {"component_type": 2, "custom_id": custom_id},
-            "message": {"id": message}, "member": {"user": {"id": user}}});
+        let (_, raw) = press_event(user, channel, message, custom_id);
         self.gw(Gw::Dispatch("INTERACTION_CREATE", raw));
+    }
+
+    /// [`FakeDiscord::press`] whose acknowledgement is taken when it arrives, as Discord takes
+    /// one within its window, but answered only when the returned sender is sent or dropped.
+    pub fn press_held(
+        &self,
+        user: &str,
+        channel: &str,
+        message: &str,
+        custom_id: &str,
+    ) -> oneshot::Sender<()> {
+        let (callback, raw) = press_event(user, channel, message, custom_id);
+        let release = self.hold("POST", &callback);
+        self.gw(Gw::Dispatch("INTERACTION_CREATE", raw));
+        release
     }
 
     /// Any component or modal interaction in the guild: `kind` 3 with `data` holding

@@ -4,9 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::time::Instant;
 
-use super::super::{CALLBACK_BUDGET, ChannelRef, Snowflake, intake::Intake, types::Press};
+use super::super::{ChannelRef, Snowflake, intake::Intake, types::Press};
 use crate::config::{Config, Destination, Language};
 use crate::host::{Runtime, Snapshot, inbox::LEAD};
 use crate::jobs::ops::render::{self, models as ui};
@@ -144,19 +143,7 @@ impl<T: Runtime> Intake<T> {
 
     /// Called after the application and owner check, including for a modal submission.
     pub(super) async fn model_press(&self, press: &Press, lang: Language) {
-        let deadline = Instant::now() + CALLBACK_BUDGET;
-        let reply = async |body| {
-            if let Err(error) = self
-                .rest
-                .callback_until(&press.id, &press.token, body, deadline)
-                .await
-            {
-                log::info("model panel press not acknowledged", &[("error", &error)]);
-                false
-            } else {
-                true
-            }
-        };
+        let reply = |body| self.reply(press, body);
         let refuse = |text: &str| reply(render::private(text));
         let config = Arc::clone(&self.jobs.ctx().config.borrow());
         let destination = ops_destination(&config);
@@ -218,8 +205,21 @@ impl<T: Runtime> Intake<T> {
         let data = match requested {
             SessionAction::Choose => {
                 // A deferred channel message gives this selection its own private original.
-                if !reply(json!({"type": 5, "data": {"flags": 64}})).await {
+                let deferred = json!({"type": 5, "data": {"flags": 64}});
+                let retry = match lang {
+                    Language::Korean => {
+                        "Discord의 접수 확인이 오지 않았어요. 세션을 다시 선택해 주세요."
+                    }
+                    Language::English => {
+                        "Discord did not confirm the selection. Select the session again."
+                    }
+                };
+                if !self.model_reply(press, deferred, retry).await {
                     return;
+                }
+                if !authorized() {
+                    let text = crate::jobs::ops::refusal(lang);
+                    return self.edit_model_result(press, line(text)).await;
                 }
                 match self
                     .choices_for_target(&config, &targets, chosen, lang)
@@ -234,7 +234,7 @@ impl<T: Runtime> Intake<T> {
                 return;
             }
             SessionAction::Apply(selector) => {
-                if !self.acknowledge_model_change(press, lang, deadline).await {
+                if !self.acknowledge_model_change(press, lang).await {
                     return;
                 }
                 self.apply_panel_model(chosen, selector, lang, authorized)
@@ -244,38 +244,35 @@ impl<T: Runtime> Intake<T> {
         self.edit_model_result(press, data).await;
     }
 
-    /// Each submitted change has its own private result, even when two menus overlap.
-    async fn acknowledge_model_change(
-        &self,
-        press: &Press,
-        lang: Language,
-        deadline: Instant,
-    ) -> bool {
+    async fn acknowledge_model_change(&self, press: &Press, lang: Language) -> bool {
         let working = match lang {
             Language::Korean => "세션의 모델을 변경하고 확인하는 중입니다.",
             Language::English => "Changing the session model and checking the result…",
         };
-        let Err(error) = self
-            .rest
-            .callback_until(&press.id, &press.token, render::private(working), deadline)
+        let retry = match lang {
+            Language::Korean => {
+                "Discord의 접수 확인이 오지 않아 모델 변경을 실행하지 않았어요. 다시 선택해 주세요."
+            }
+            Language::English => {
+                "Discord did not confirm the submission. The model switch was not attempted. Select it again."
+            }
+        };
+        self.model_reply(press, render::private(working), retry)
             .await
-        else {
+    }
+
+    /// Only callbacks that create a separate private message may recover by editing @original.
+    /// A page update would overwrite the picker itself.
+    async fn model_reply(&self, press: &Press, body: Value, retry: &str) -> bool {
+        let Err(error) = self.rest.callback(press, body).await else {
             return true;
         };
         log::info(
-            "model submission acknowledgement failed",
+            "model interaction acknowledgement failed",
             &[("error", &error)],
         );
         if error.uncertain {
-            let text = match lang {
-                Language::Korean => {
-                    "Discord의 접수 확인이 오지 않아 모델 변경을 실행하지 않았어요. 다시 선택해 주세요."
-                }
-                Language::English => {
-                    "Discord did not confirm the submission. The model switch was not attempted. Select it again."
-                }
-            };
-            self.edit_model_result(press, line(text)).await;
+            self.edit_model_result(press, line(retry)).await;
         }
         false
     }

@@ -39,10 +39,14 @@ impl Bridge {
 
     fn call(&mut self, method: &str, params: &Value) -> Value {
         self.next += 1;
+        self.exchange(self.next, method, params)
+    }
+
+    fn exchange(&mut self, id: u64, method: &str, params: &Value) -> Value {
         writeln!(
             self.writer,
             "{}",
-            json!({"v":1,"id":self.next,"method":method,"params":params})
+            json!({"v":1,"id":id,"method":method,"params":params})
         )
         .unwrap();
         loop {
@@ -52,7 +56,7 @@ impl Bridge {
                 "bridge closed"
             );
             let reply: Value = serde_json::from_str(&line).unwrap();
-            if reply["id"] == self.next {
+            if reply["id"] == id && reply.get("item").is_none() {
                 return reply;
             }
         }
@@ -352,6 +356,20 @@ fn bridge_switch_rechecks_lead_and_lane_identity_except_for_new() {
     assert_eq!(bridge.switch(&lead, "resume")["role"], "lead");
     let copied = json!({"session_id":lead["session_id"],"session_file":"/a-copy.jsonl"});
     assert_eq!(bridge.switch(&copied, "resume")["role"], "none");
+    drop(bridge);
+    hub.stop();
+}
+
+/// Extension heartbeats use ID zero, like unsolicited items. They must get an actual reply.
+#[test]
+fn bridge_ping_is_answered_on_the_same_connection() {
+    let (mut hub, lead) = lead_hub();
+    let mut bridge = Bridge::connect(&hub, &lead, "lead");
+    let pong = bridge.exchange(0, "bridge.ping", &json!({}));
+    assert_eq!(pong, json!({"v": 1, "id": 0, "ok": {}}));
+    let next = bridge.call("bridge.ping", &json!({}));
+    assert_eq!(next["ok"], json!({}), "{next}");
+    assert_eq!(bridge.switch(&lead, "resume")["role"], "lead");
     drop(bridge);
     hub.stop();
 }

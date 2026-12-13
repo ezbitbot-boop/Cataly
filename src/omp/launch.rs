@@ -283,6 +283,9 @@ pub(crate) fn overlay(
 ) -> Value {
     let mut root = Map::new();
     root.insert("ask".into(), json!({ "timeout": 0 }));
+    // A shared server can outlive a sleeping chat or a closed lane in the project daemon.
+    // Keep the owner's LSP tools and settings, but tie the server to the hosted process.
+    root.insert("lsp".into(), json!({ "shared": false }));
     root.insert(
         "goal".into(),
         json!({
@@ -485,7 +488,7 @@ mod tests {
                 );
             }
             assert!(o.get("debug").is_none());
-            assert!(o.get("lsp").is_none());
+            assert_eq!(o["lsp"], json!({ "shared": false }), "{role:?}");
         }
     }
 

@@ -1284,15 +1284,17 @@ impl<T: Runtime> Intake<T> {
                 .ops_press(&press.custom_id, &press.values, press.channel)
                 .await
         };
-        if let Err(e) = self.rest.callback(&press.id, &press.token, body).await {
-            log::info("ops panel press not answered", &[("error", &e)]);
-        }
+        self.reply(press, body).await;
     }
 
     async fn refuse(&self, press: &Press, text: &str) {
         let body = json!({"type": 4, "data": {"content": text, "flags": 64}});
-        if let Err(e) = self.rest.callback(&press.id, &press.token, body).await {
-            log::info("refusal not sent", &[("error", &e)]);
+        self.reply(press, body).await;
+    }
+
+    async fn reply(&self, press: &Press, body: Value) {
+        if let Err(e) = self.rest.callback(press, body).await {
+            log::info("interaction not answered", &[("error", &e)]);
         }
     }
 
@@ -1327,6 +1329,12 @@ impl<T: Runtime> Intake<T> {
         let Some(card) = self.cards.take(&card.dialog) else {
             return;
         };
+        if !self.acknowledge_answer(&card, &press, None).await {
+            return;
+        }
+        if let Kind::Proof { key, id } = &card.kind {
+            return self.submit_proof(&card, key, id, index == 0, &press).await;
+        }
         let label = card.choices.get(index).cloned().unwrap_or_default();
         let done = if card.kind == Kind::Approval {
             let [approved, denied] = approval::words(self.language).answered;
@@ -1335,27 +1343,66 @@ impl<T: Runtime> Intake<T> {
                 card.body,
                 if index == 0 { approved } else { denied }
             )
-        } else if matches!(card.kind, Kind::Proof { .. }) {
-            // Only the recorded lane outcome can settle or change a proof card.
-            String::new()
         } else {
             format!("{}\n\nAnswered by Master: {}", card.body, neutral(&label))
         };
-        let ack = if card.kind == Kind::Approval {
-            json!({"type": 7, "data": {"content": done, "components": []}})
-        } else {
-            json!({"type": 6})
+        self.submit(card, index, done).await;
+    }
+
+    /// A deferred update leaves the buttons usable even if Discord took it but its answer was
+    /// lost. Only the closing edit after submission removes them.
+    async fn acknowledge_answer(
+        &self,
+        card: &Card,
+        press: &Press,
+        changes: Option<Vec<(usize, panel::Val)>>,
+    ) -> bool {
+        let result = self.rest.callback(press, json!({"type": 6})).await;
+        // A delayed answer must not outlive the intake or grant a former owner permission.
+        let authorized = {
+            let active = self.jobs.ctx().config.borrow();
+            active.discord.owner == Some(self.owner)
+                && (card.kind != Kind::Approval || active.discord.remote_approvals)
         };
-        if let Err(e) = self.rest.callback(&press.id, &press.token, ack).await {
-            // The answer counts only after a successful acknowledgement.
-            log::info("press not acknowledged", &[("error", &e)]);
-            return self.cards.reopen(&card.dialog);
+        {
+            let mut inner = self.cards.lock();
+            let Some(current) = inner.open.get_mut(&card.dialog) else {
+                return false;
+            };
+            if current.message != card.message || current.state != State::Taking {
+                return false;
+            }
+            if result.is_ok() && authorized {
+                // Commit an entire draft edit while we still hold the reservation. A final
+                // answer instead keeps it until submission closes the card.
+                if let Some(changes) = changes {
+                    for (index, value) in changes {
+                        if let Some(slot) = current.draft.get_mut(index) {
+                            *slot = value;
+                        }
+                    }
+                    current.state = State::Open;
+                }
+                return true;
+            }
+            current.state = State::Open;
         }
-        if let Kind::Proof { key, id } = &card.kind {
-            self.submit_proof(&card, key, id, index == 0, &press).await;
-        } else {
-            self.submit(card, index, done).await;
+        if let Err(error) = result {
+            log::info("press not acknowledged", &[("error", &error)]);
+            // A replay of an already acknowledged interaction says nothing about the first
+            // press's outcome. Do not contradict its result.
+            if authorized && error.code != Some(40060) {
+                let seed = format!("unconfirmed:{}:{}", self.bot, press.id);
+                self.question_notice(
+                    card.channel,
+                    Some(press.message),
+                    typed::words(self.language).unconfirmed,
+                    &seed,
+                )
+                .await;
+            }
         }
+        false
     }
 
     /// Submits choice `index` of a taken card and closes the card.
@@ -1524,20 +1571,25 @@ impl<T: Runtime> Intake<T> {
     /// Replies to the owner's message about a typed answer (not taken, or one part taken).
     async fn correct(&self, card: &Card, row: &QueueRow, text: &str) {
         let seed = format!("correction:{}:{}", self.bot, row.message);
+        self.question_notice(card.channel, Snowflake::parse(&row.message), text, &seed)
+            .await;
+    }
+
+    async fn question_notice(
+        &self,
+        channel: Snowflake,
+        message: Option<Snowflake>,
+        text: &str,
+        seed: &str,
+    ) {
         if let crate::relay::PartOutcome::Rejected(e)
         | crate::relay::PartOutcome::Closed(e)
         | crate::relay::PartOutcome::Uncertain(e) = self
             .rest
-            .reply_part(
-                card.channel,
-                Snowflake::parse(&row.message),
-                text,
-                &nonce(&seed, 0),
-                &[],
-            )
+            .reply_part(channel, message, text, &nonce(seed, 0), &[])
             .await
         {
-            log::info("correction not posted", &[("error", &e)]);
+            log::info("question notice not posted", &[("error", &e)]);
         }
     }
 }

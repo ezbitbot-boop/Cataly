@@ -1875,7 +1875,7 @@ impl<T: Runtime> Handler for Arc<Intake<T>> {
                 self.thread_changed(kind, &data).await;
             }
             "INTERACTION_CREATE" => {
-                if let Some(press) = types::Press::parse(&data) {
+                if let Some(press) = types::Press::parse(&data, read_at) {
                     let me = Arc::clone(self);
                     tokio::spawn(async move { me.press(press).await });
                 } else if let Some(interaction) = CommandInteraction::parse(&data) {

@@ -558,6 +558,10 @@ relay destinations, or kept locally. Messenger posts never mention anyone and pa
   a migration the hub writes `VACUUM INTO <state>/backup/cataly-v<N>.db`. Each migration declares whether it is
   additive; the store records the lowest schema a binary must know to open it (`meta.min_reader`). A binary
   older than that refuses to start and names the backup to restore. No down-migrations.
+  Web stores used versions 16 and 17 for different additions. For stores marked by `web_rooms`
+  at a known version, the migrator checks for the missing release steps even if the version
+  already reached the current one. It applies only the missing steps after backup, without
+  resetting the version or removing web tables.
 
 ### 7.3 Schema outline
 

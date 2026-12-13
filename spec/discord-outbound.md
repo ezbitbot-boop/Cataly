@@ -404,9 +404,14 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
     interactions (the application has no interactions endpoint URL); otherwise text-only.
 69. A press is accepted only if it is a component interaction for this application, on this question
     message in this channel, with a known button ID, by the owner, who is not a bot. The daemon
-    acknowledges an accepted press with a deferred update within 2.5 s; the answer counts only if
-    that acknowledgement succeeded. Anyone else gets an ephemeral refusal. While one accepted press
-    is being acknowledged, further presses are ignored.
+    acknowledges an accepted press immediately with a deferred update. Preparation, rate-limit
+    waits and retries of known non-delivery share 2.5 s from Gateway receipt; Discord rejects a
+    callback arriving outside its 3 s window. The daemon waits up to 10 s for the response. Only
+    a confirmed acknowledgement counts, once, while the owner and card are still current. A
+    rejected or uncertain acknowledgement leaves the card and any draft unchanged; the daemon
+    replies to the card asking the owner to try again. An already-acknowledged replay is not a
+    new answer or a reason to post a correction. Anyone else gets an ephemeral refusal. While
+    one accepted press is being acknowledged, further answers by button are ignored.
 70. Text answers: the owner replies (Discord reply) to the question message with a value or a JSON map
     of field name to value. If the form accepts plain text, an ordinary owner message in the same
     channel also counts, but only if exactly one such question is open in that channel and the
@@ -449,8 +454,12 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
     owner message with a short description and two buttons, approve (success style) and deny
     (danger style). Button IDs carry a stamp derived from bot, message and request IDs.
 82. A press counts only if all rule-69 checks pass and the stamp matches. An accepted press is
-    acknowledged by updating the message to remove the buttons; any other press gets an ephemeral
-    refusal. Interaction callbacks use the interaction token and have a 2.5 s budget.
+    acknowledged with a deferred update. Only the closing edit (rule 75) removes the buttons, so
+    an unconfirmed press can be made again. Any other press gets an ephemeral refusal.
+    Interaction callbacks use the interaction token. The same dispatch and response limits apply
+    to the Models picker. A model change requires a confirmed acknowledgement and current
+    authorization. Recovery for an uncertain selection or change edits only that interaction's
+    private reply, never the source menu or the channel.
 83. If the card cannot be posted, the request is denied (fail closed) and the run is cancelled.
     If approval buttons cannot reach the daemon (the application has an interactions endpoint URL),
     deny before posting: approvals have no text-answer fallback. When the run ends for any reason,

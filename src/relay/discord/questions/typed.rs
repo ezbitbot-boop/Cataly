@@ -42,6 +42,8 @@ pub(super) struct Words {
     pub(super) closed: &'static str,
     pub(super) owner_only: &'static str,
     pub(super) not_part: &'static str,
+    /// A press whose acknowledgement Discord did not confirm, so it did not count.
+    pub(super) unconfirmed: &'static str,
     language: Language,
 }
 
@@ -71,6 +73,7 @@ pub(super) const fn words(language: Language) -> Words {
             closed: "이 질문은 닫혔습니다.",
             owner_only: "주인님만 답할 수 있습니다.",
             not_part: "이 버튼은 이 질문에 속하지 않습니다.",
+            unconfirmed: "디스코드가 방금 누른 버튼을 확인해 주지 않아 답으로 받지 못했습니다. 질문은 아직 열려 있으니 다시 눌러 주세요.",
             language,
         },
         Language::English => Words {
@@ -94,6 +97,7 @@ pub(super) const fn words(language: Language) -> Words {
             closed: "This question is closed.",
             owner_only: "Only Master can answer this.",
             not_part: "This button is not part of the question.",
+            unconfirmed: "Discord did not confirm that press, so it did not count. The question is still open: press again.",
             language,
         },
     }
