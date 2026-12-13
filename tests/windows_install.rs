@@ -166,7 +166,7 @@ fn install_for_wizard(hub: &TestHub) -> PathBuf {
 enum WizardAction {
     StopAtInvite,
     #[cfg(feature = "voice")]
-    DownloadTools,
+    DownloadOmp,
     StartAtSignIn,
     #[cfg(feature = "voice")]
     DeclineVoice,
@@ -181,7 +181,7 @@ impl WizardAction {
             Self::Apply(voice) => (voice, "", true),
             Self::StopAtInvite => ("", "", false),
             #[cfg(feature = "voice")]
-            Self::DownloadTools => ("Codex", "off", true),
+            Self::DownloadOmp => ("Codex", "off", true),
             Self::StartAtSignIn => ("", "", true),
             #[cfg(feature = "voice")]
             Self::DeclineVoice => ("OpenAI", "", false),
@@ -223,12 +223,9 @@ fn reply_to_prompt(
         Some(if tools { "yes" } else { "skip" })
     } else if line.starts_with("\x1eP Other chat models:")
         || line.starts_with("\x1eP Chat sign-in:")
+        || line.starts_with("\x1eP Codex CLI required:")
     {
         Some("skip")
-    } else if tools && line.starts_with("\x1eP Codex sign-in:") {
-        // Do not start an OAuth flow on the runner.
-        drop(input.take());
-        None
     } else if line.starts_with("\x1eP Codex sign-in:") {
         Some("")
     } else if line.starts_with("\x1eP Discord voice:") {
@@ -262,7 +259,7 @@ fn reply_to_prompt(
 fn run_wizard(hub: &TestHub, runtime: &Path, action: WizardAction) -> Vec<String> {
     let stop_at_invite = matches!(action, WizardAction::StopAtInvite);
     #[cfg(feature = "voice")]
-    let tools = matches!(action, WizardAction::DownloadTools);
+    let tools = matches!(action, WizardAction::DownloadOmp);
     #[cfg(not(feature = "voice"))]
     let tools = false;
     let (_, _, apply) = action.answers();
@@ -278,9 +275,15 @@ fn run_wizard(hub: &TestHub, runtime: &Path, action: WizardAction) -> Vec<String
     });
     let (tx, rx) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
+        let mut rechecked = false;
         for line in output.lines() {
             let line = line.unwrap();
-            let reply = reply_to_prompt(&line, action, tools, &mut input);
+            let reply = if !rechecked && line.starts_with("\x1eP Codex CLI required:") {
+                rechecked = true;
+                Some("retry")
+            } else {
+                reply_to_prompt(&line, action, tools, &mut input)
+            };
             if tx.send(line).is_err() {
                 break;
             }
@@ -327,7 +330,7 @@ fn run_wizard(hub: &TestHub, runtime: &Path, action: WizardAction) -> Vec<String
     diagnostics.join().unwrap();
     reader.join().unwrap();
     assert!(
-        status.success() == (apply && !tools),
+        status.success() == apply,
         "{status}: {stderr}\n{}",
         lines.join("\n")
     );
@@ -335,9 +338,7 @@ fn run_wizard(hub: &TestHub, runtime: &Path, action: WizardAction) -> Vec<String
     assert!(lines.iter().all(|line| !line.contains(TEST_BOT_TOKEN)));
     assert!(!stderr.contains(VOICE_KEY));
     assert!(lines.iter().all(|line| !line.contains(VOICE_KEY)));
-    if tools {
-        assert!(stderr.contains("Voice sign-in cancelled."), "{stderr}");
-    } else if stop_at_invite {
+    if stop_at_invite {
         assert!(stderr.contains("Discord setup was stopped."), "{stderr}");
     } else if !apply {
         assert!(stderr.contains("Settings were not applied."), "{stderr}");
@@ -527,9 +528,9 @@ fn verify_sign_in_recovery(hub: &TestHub, runtime: &Path) {
 
 #[test]
 #[cfg(feature = "voice")]
-fn windows_setup_downloads_missing_tools_and_reuses_them_before_login() {
+fn windows_setup_installs_only_omp_and_keeps_codex_manual() {
     // Like the stock OMP contract tests, this explicitly opts into external downloads.
-    if std::env::var("CATALY_CONTRACT_WINDOWS_TOOLS").as_deref() != Ok("1") {
+    if std::env::var("CATALY_CONTRACT_WINDOWS_OMP_INSTALL").as_deref() != Ok("1") {
         return;
     }
     let fake = FakeDiscord::start();
@@ -544,36 +545,45 @@ fn windows_setup_downloads_missing_tools_and_reuses_them_before_login() {
         fake.base()
     ));
     let runtime = install_for_wizard(&hub);
-    let before = std::fs::read(hub.config_path()).unwrap();
-    let run = || run_wizard(&hub, &runtime, WizardAction::DownloadTools);
+    let run = || run_wizard(&hub, &runtime, WizardAction::DownloadOmp);
     let first = run();
     assert!(
         first
             .iter()
             .any(|s| s.contains("Downloading and verifying OMP"))
     );
-    assert!(
-        first
-            .iter()
-            .any(|s| s.contains("Downloading and verifying Codex"))
-    );
+    assert!(first.iter().any(|s| s.starts_with("\x1eD ")));
     let omp = hub.root.join("local/omp/omp.exe");
     let codex = hub.root.join("local/Programs/OpenAI/Codex/bin/codex.exe");
-    let stamp = |path: &Path| std::fs::metadata(path).unwrap().modified().unwrap();
-    let original = (stamp(&omp), stamp(&codex));
+    let stamp = || std::fs::metadata(&omp).unwrap().modified().unwrap();
+    let original = stamp();
+    let saved = std::fs::read_to_string(hub.config_path()).unwrap();
+    assert!(!saved.contains("[voice]"));
+    assert!(!codex.exists());
     let second = run();
     assert!(
         !second
             .iter()
             .any(|s| s.contains("Downloading and verifying"))
     );
-    assert!(
-        second
-            .iter()
-            .any(|s| s.contains("Using your existing Codex CLI"))
-    );
-    assert_eq!(original, (stamp(&omp), stamp(&codex)));
-    assert_eq!(std::fs::read(hub.config_path()).unwrap(), before);
+    assert_eq!(original, stamp());
+    assert!(!codex.exists());
+    assert_eq!(std::fs::read_to_string(hub.config_path()).unwrap(), saved);
+    for lines in [first, second] {
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.starts_with("\x1eP Codex CLI required:"))
+                .count(),
+            2
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.contains("Codex sign-in:") || l.contains("Codex auto-join:"))
+        );
+    }
+    stop_installed_hub(&hub);
 }
 
 #[cfg(feature = "voice")]
@@ -680,8 +690,10 @@ fn native_voice_setup_requires_opt_in_and_keeps_separate_provider_keys() {
     }
     let saved = config()["voice"].clone();
     assert_eq!(saved["provider"].as_str(), Some("gemini"));
-    run_wizard(&hub, &runtime, WizardAction::Apply(""));
-    assert_eq!(config()["voice"], saved);
+    for action in [WizardAction::Apply(""), WizardAction::Codex("on")] {
+        run_wizard(&hub, &runtime, action);
+        assert_eq!(config()["voice"], saved);
+    }
     verify_codex_sign_in(&hub, &runtime);
     let subscription = &config()["voice"];
     assert_eq!(subscription["provider"].as_str(), Some("codex"));

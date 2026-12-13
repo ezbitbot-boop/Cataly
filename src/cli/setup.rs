@@ -620,14 +620,6 @@ pub(super) fn run_setup(
         print_summary(paths, &decided.items, creating, pending);
     }
     let go = pending && (p.flag("--yes") || term.is_some_and(|t| t.yes("Apply these changes?")));
-    #[cfg(all(windows, feature = "voice"))]
-    if wizard
-        && (go || !pending)
-        && let Some(input) = term
-        && super::setup_voice::uses_codex(&decided.text)
-    {
-        super::windows_onboarding::prepare_codex(input)?;
-    }
     let mut notes = Vec::new();
     let mut written = before.bytes.clone().unwrap_or_default();
     if go {

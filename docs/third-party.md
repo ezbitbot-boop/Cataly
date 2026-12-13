@@ -71,13 +71,11 @@ servers; dev-dependencies never enter a release build.
 
 The fake `gh` and fake `omp` in `tests/support/` are POSIX shell scripts written here.
 
-## Windows programs installed at run time
+## Windows chat runtime
 
-Setup downloads missing native x64 programs directly from their upstream releases and verifies
-their pinned SHA-256 before installation. Neither executable is bundled with Cataly:
-[OMP 19.6.0](https://github.com/can1357/oh-my-pi/releases/tag/v19.6.0) (MIT) for chat and
-[Codex CLI 0.177.4](https://github.com/openai/codex/releases/tag/rust-v0.177.4) (Apache-2.0)
-for Codex subscription voice.
+When OMP is missing, Setup offers to download the native Windows x64 binary from
+[OMP 19.6.0](https://github.com/can1357/oh-my-pi/releases/tag/v19.6.0) (MIT) and verifies
+its pinned SHA-256 before installation. It is not bundled with Cataly.
 
 ## OMP extensions installed at run time
 

@@ -152,35 +152,31 @@ pub(super) fn chat_catalog(
 }
 
 #[cfg(feature = "voice")]
-pub(super) fn prepare_codex(input: &setup::Terminal) -> Result<(), Failure> {
+pub(super) fn prepare_codex(input: &setup::Terminal) -> Result<bool, Failure> {
     use crate::host::voice;
 
     out::line("Checking Codex CLI and ChatGPT voice sign-in…");
-    if voice::codex_installed().map_err(Failure::Refused)? {
-        out::line("Using your existing Codex CLI. No download needed.");
-    } else {
-        let exe = local_program(r"Programs\OpenAI\Codex\bin\codex.exe")?;
-        out::line("Codex CLI was not found. Downloading and verifying Codex 0.177.4 (389 MB)…");
-        wait_for(
-            input,
-            super::windows_download::install(
-                "https://github.com/openai/codex/releases/download/rust-v0.177.4/codex-x86_64-pc-windows-msvc.exe",
-                "a7e945068d6eee4c2f6ffbaf0e7532fb1f2fbee787f87c967c0303d81a19b03b",
-                389_464_880,
-                &exe,
-            ),
-        )?;
+    loop {
+        match voice::codex_installed() {
+            Ok(true) => break,
+            Ok(false) => out::line("Codex CLI was not found for this Windows account."),
+            Err(reason) => out::line(&reason),
+        }
+        match input.ask("Codex CLI required: Install or repair Codex yourself, then check again. Skip to keep your current voice settings.").as_deref() {
+            Some("retry") => {}
+            Some("skip") => return Ok(false),
+            _ => return Err(Failure::Refused("Voice setup cancelled.".into())),
+        }
     }
+    out::line("Using your existing Codex CLI.");
     if !wait_for(input, voice::codex_signed_in())? {
         input.ask("Codex sign-in: Sign in to ChatGPT for voice in your browser. OMP chat uses a separate login.")
             .ok_or_else(|| Failure::Refused("Voice sign-in cancelled.".into()))?;
         out::line("Finish signing in to ChatGPT in your browser. Keep Setup open.");
         wait_for(input, voice::codex_sign_in())?;
     }
-    frame(
-        'N',
-        "Codex CLI and ChatGPT voice sign-in verified. No test call was placed.",
-    )
+    out::line("Codex CLI and ChatGPT voice sign-in verified.");
+    Ok(true)
 }
 
 fn run(sign_in: bool) -> Result<(), Failure> {
@@ -249,7 +245,7 @@ async fn finish(paths: &Paths, sign_in: bool) -> Result<(), Failure> {
     let panel = check_panel(paths, &cfg).await;
     frame('N', chat_notice(paths, &cfg))?;
     #[cfg(feature = "voice")]
-    check_voice(paths, &cfg)?;
+    check_voice(paths, &cfg).await?;
     match panel {
         Ok(url) => frame('D', &url),
         Err(reason) => frame(
@@ -260,7 +256,7 @@ async fn finish(paths: &Paths, sign_in: bool) -> Result<(), Failure> {
 }
 
 #[cfg(feature = "voice")]
-fn check_voice(paths: &Paths, cfg: &Config) -> Result<(), Failure> {
+async fn check_voice(paths: &Paths, cfg: &Config) -> Result<(), Failure> {
     use crate::config::voice::VoiceConfig;
 
     let on = match &cfg.voice {
@@ -282,6 +278,18 @@ fn check_voice(paths: &Paths, cfg: &Config) -> Result<(), Failure> {
     });
     let provider = on.settings.provider.name();
     let codex = on.settings.provider == cataly_voice::Provider::Codex;
+    if codex {
+        if !matches!(crate::host::voice::codex_signed_in().await, Ok(true)) {
+            return frame(
+                'N',
+                "Codex voice not confirmed. Install Codex CLI separately and select Codex subscription in Setup to check your login.",
+            );
+        }
+        frame(
+            'N',
+            "Codex CLI and ChatGPT voice sign-in verified. No test call was placed.",
+        )?;
+    }
     let ready = status.is_ok_and(|s| {
         s.get("provider").is_some_and(|value| value == provider)
             && s.get("gateway").is_some_and(|value| value == true)

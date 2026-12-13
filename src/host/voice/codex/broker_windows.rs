@@ -91,8 +91,7 @@ pub(super) fn discover(
         local.join(r"Programs\Codex\codex.exe"),
     ];
     let home = codex_home.clone().unwrap_or_else(|| profile.join(".codex"));
-    // An existing selection without a usable image is a broken install, not permission
-    // to install another CLI. Keep looking for a trusted candidate in the usual order.
+    // Distinguish a broken selection from a missing CLI, even if another layout works.
     let mut blocked = match standalone(&home) {
         Ok(release) => {
             candidates.push(release.join(r"bin\codex.exe"));
@@ -148,7 +147,7 @@ pub(super) fn discover(
     Ok(None)
 }
 
-/// Only a missing native installation permits Setup to install Codex.
+/// Check the user's installation without running or changing it.
 pub(crate) fn codex_installed() -> Result<bool, String> {
     Ok(discover(|key| env::var_os(key))?.is_some())
 }

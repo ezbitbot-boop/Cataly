@@ -179,8 +179,11 @@ Windows SSH 워커는 일반 체크아웃과 격리된 빈 작업공간을 모�
 **Off**로 끌 수 있습니다. 채널과 하루 통화 시간(분)을 지정하세요.
 OpenAI와 Gemini는 API 키로 과금됩니다. 가려진 입력란에 키를 넣고 하루 비용 한도(미국 달러)를
 확인하세요. **Codex subscription**은 음성을 지원하는 ChatGPT 구독을 사용합니다.
-기존 Codex CLI를 확인해 없을 때만 설치하고, 음성용 로그인이 필요하면 **Sign in with ChatGPT**를
-표시합니다. 채팅용 OMP와는 로그인이 별개입니다. 자동 입장은 **Automatically join me for
+Codex CLI는 직접 설치해야 합니다. 설치돼 있지 않다면 **Codex installation guide**에서
+[공식 안내](https://developers.openai.com/codex/cli/)를 보고 설치한 뒤 **Check again**을 누르세요.
+**Skip voice changes**를 누르면 기존 음성 설정을 유지하고 채팅 설정만 마칠 수 있습니다.
+음성용 로그인이 필요하면 **Sign in with ChatGPT**를 누르세요. 채팅용 OMP와는 로그인이
+별개입니다. 자동 입장은 **Automatically join me for
 conversation**을 선택하세요. 마지막 화면에서 연결 상태를 확인할 수 있습니다.
 **Apply** 전에 제공자와 한도를 확인하세요. 글로만 대화할 때는 음성 키가 필요 없습니다.
 

@@ -54,10 +54,6 @@ const CHANNEL: &str = "Cataly";
 const GENERAL: [&str; 2] = ["General", "일반"];
 const SECTION: &str = "voice";
 
-#[cfg(all(windows, feature = "voice"))]
-pub(super) fn uses_codex(text: &str) -> bool {
-    enabled(text) && table(text).get("provider").and_then(toml::Value::as_str) == Some("codex")
-}
 #[cfg(unix)]
 const KEY_PROTECTION: &str = "chmod 600";
 #[cfg(windows)]
@@ -107,6 +103,14 @@ fn wizard(
     let Some(provider) = provider else {
         return turn_off(text, items);
     };
+    #[cfg(windows)]
+    if provider == "codex"
+        && out::wizard_active()
+        && !super::windows_onboarding::prepare_codex(term)?
+    {
+        describe_current(&text, planned, items);
+        return Ok((text, None));
+    }
     let mut words = vec!["setup".into(), "--voice-provider".into(), provider.into()];
     for (flag, prompt) in [
         (

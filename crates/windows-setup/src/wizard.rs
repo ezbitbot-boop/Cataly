@@ -79,6 +79,7 @@ enum Stage {
     SecretPrompt,
     Apply,
     Acknowledge,
+    CodexRequired,
     ConnectFailed,
     Unconfirmed,
     Finish,
@@ -233,7 +234,7 @@ impl Wizard {
             ),
             Stage::Connect => (
                 "Connect",
-                "Set up chat and voice or review your saved settings. Setup checks for OMP and Codex before downloading anything.",
+                "Set up chat and voice or review your settings. Codex voice requires a separate Codex CLI installation.",
                 "&Connect Discord",
                 "Skip for now",
             ),
@@ -241,6 +242,12 @@ impl Wizard {
                 "Connect",
                 "Follow the steps below. Keep Setup open while signing in or downloading a program.",
                 "&Continue",
+                "Stop Setup",
+            ),
+            Stage::CodexRequired => (
+                "Connect",
+                "Codex voice needs the official Codex CLI. Setup will not install or update it.",
+                "&Check again",
                 "Stop Setup",
             ),
             Stage::SecretPrompt => (
@@ -299,6 +306,13 @@ impl Wizard {
             } else {
                 "Setup details"
             })?;
+        self.update
+            .hwnd()
+            .SetWindowText(if stage == Stage::CodexRequired {
+                "&Skip voice changes"
+            } else {
+                "&Install / Update"
+            })?;
         self.refresh_controls(!action.is_empty(), !close.is_empty());
         self.update_link()
     }
@@ -311,7 +325,10 @@ impl Wizard {
             .EnableWindow(!matches!(stage, Stage::Installing | Stage::Connecting));
         show(self.close.hwnd(), show_close);
         let can_connect = stage.can_connect();
-        show(self.update.hwnd(), can_connect);
+        show(
+            self.update.hwnd(),
+            can_connect || stage == Stage::CodexRequired,
+        );
         show(
             self.next_steps.hwnd(),
             matches!(stage, Stage::Install | Stage::Connect),
@@ -325,6 +342,7 @@ impl Wizard {
                 | Stage::SecretPrompt
                 | Stage::Apply
                 | Stage::Acknowledge
+                | Stage::CodexRequired
                 | Stage::ConnectFailed
                 | Stage::Unconfirmed
                 | Stage::Stopping
@@ -340,6 +358,7 @@ impl Wizard {
                     | Stage::SecretPrompt
                     | Stage::Apply
                     | Stage::Acknowledge
+                    | Stage::CodexRequired
             ),
         );
         show(self.plain.hwnd(), stage == Stage::PlainPrompt);
@@ -351,6 +370,8 @@ impl Wizard {
     fn update_link(&self) -> win::AnyResult<()> {
         let label = if self.stage == Stage::Finish {
             "Open Discord Panel"
+        } else if self.stage == Stage::CodexRequired {
+            "Codex installation guide"
         } else if self.stage == Stage::Stopping {
             ""
         } else {
@@ -366,6 +387,9 @@ impl Wizard {
     }
 
     fn link_url(&self) -> Option<&str> {
+        if self.stage == Stage::CodexRequired {
+            return Some("https://developers.openai.com/codex/cli/");
+        }
         if self.stage == Stage::Finish {
             if let Some(Completion::Panel(url)) = &self.completion {
                 return Some(url);
@@ -395,6 +419,7 @@ impl Wizard {
             Stage::PlainPrompt | Stage::SecretPrompt => self.answer()?,
             Stage::Apply => self.send_answer("y".into())?,
             Stage::Acknowledge => self.send_answer(String::new())?,
+            Stage::CodexRequired => self.send_answer("retry".into())?,
             Stage::Finish => return Ok(true),
             Stage::Installing | Stage::Connecting | Stage::Stopping => {}
         }
@@ -516,6 +541,9 @@ impl Wizard {
                 (Stage::Choice, text)
             }
             (false, text) if text.starts_with("Codex sign-in:") => (Stage::Acknowledge, text),
+            (false, text) if text.starts_with("Codex CLI required:") => {
+                (Stage::CodexRequired, text)
+            }
             (false, text) if text.starts_with("Discord voice:") => {
                 self.choices
                     .items()
@@ -523,7 +551,7 @@ impl Wizard {
                 self.choices.items().select(Some(0));
                 (
                     Stage::Choice,
-                    "Choose voice. Codex uses your subscription and installs the CLI only if missing. API keys are billed separately.",
+                    "Codex uses your subscription and requires Codex CLI. API keys are billed separately.",
                 )
             }
             (false, text) if text.starts_with("Codex auto-join:") => {
@@ -557,7 +585,7 @@ impl Wizard {
         self.append_log(question);
         self.question.hwnd().SetWindowText(question)?;
         let voice_key = secret && question.contains("voice API key");
-        if voice_key || stage == Stage::Choice {
+        if voice_key || matches!(stage, Stage::Choice | Stage::CodexRequired) {
             self.guide = None;
         }
         self.screen(stage)?;
@@ -939,7 +967,9 @@ pub(super) fn run() -> win::AnyResult<Option<Installation>> {
         let wizard = wizard.clone();
         move || {
             let mut wizard = wizard.borrow_mut();
-            if wizard.stage.can_connect() {
+            if wizard.stage == Stage::CodexRequired {
+                wizard.send_answer("skip".into())?;
+            } else if wizard.stage.can_connect() {
                 wizard.begin_install()?;
             }
             Ok(())

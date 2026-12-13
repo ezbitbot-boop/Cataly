@@ -192,8 +192,9 @@ in that section. Windows SSH workers support both checkouts and isolated empty w
 For optional voice calls, choose a provider during **Connect Discord**, a channel and a
 daily minute limit. The default keeps the current settings. Choose **Off** to disable calls.
 OpenAI and Gemini bill your API key: enter it in the masked field and set a daily USD limit.
-**Codex subscription** needs a ChatGPT account with voice access. Setup reuses the native
-Codex CLI, installs it only if missing and offers **Sign in with ChatGPT** when needed.
+**Codex subscription** needs a ChatGPT account with voice access. Install the
+[Codex CLI](https://developers.openai.com/codex/cli/) yourself, then choose **Check again**
+and **Sign in with ChatGPT** if needed. **Skip voice changes** keeps the previous settings.
 This is separate from OMP chat sign-in. Select **Automatically join me for conversation**
 to opt in. Setup reports connection checks without placing a test call.
 Check the provider and limits before **Apply**. Text chat needs no voice key.
