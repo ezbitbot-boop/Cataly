@@ -103,9 +103,12 @@ function fixture(role: "source" | "sink") {
 		const toolCallId = `call-${rows[0].id}`;
 		const input = toolName === "retain" ? { items: rows.map(row => ({ content: row.text, scope: row.scope })) } : { memory: rows[0].text };
 		if (options.root !== false) await pi.emit("tool_call", { toolName, toolCallId, input, parentToolCallId: options.parent }, ctx);
-		for (const row of rows) put(row.id, row.text, `coding-agent-${toolName}`, {
-			session_id: row.session ?? "s1", cwd, tool: toolName,
-		});
+		// Publish one tool result in one commit, not one disk flush per fixture row.
+		db.transaction(() => {
+			for (const row of rows) put(row.id, row.text, `coding-agent-${toolName}`, {
+				session_id: row.session ?? "s1", cwd, tool: toolName,
+			});
+		})();
 		// Tool completion belongs to the actual calling session. The public search results
 		// expose no session metadata: cross-session results must fail at the event boundary.
 		const session = rows.find(row => row.session)?.session;
