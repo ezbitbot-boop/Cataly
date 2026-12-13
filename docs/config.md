@@ -1255,6 +1255,11 @@ Cataly's model changes three ways: Models changes it live and saves it to the co
 `cataly chat model` changes it only in the running session; the owner's `model.set` saves it
 only for the next start. Saved changes use the section that already configures Cataly.
 
+For a headless Cataly chat, Models and `cataly chat model` wait up to 15 seconds for a busy
+session to become idle. You can still interrupt the turn or answer a dialog. If OMP still
+reports work at the final check, nothing is scheduled: retry once the work has finished.
+Work sessions and terminal sessions still require an idle session at submission.
+
 **📡 Watched channels** opens a private channel picker (text and forum channels, up to 25) with
 the watched channels already chosen. On submit the hub first asks Discord, once per newly picked
 channel and within 2 s in all, whether the bot may view it and read its history; if not, the

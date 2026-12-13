@@ -823,15 +823,30 @@ impl State {
         if let Some(target) = target {
             self.check_model_session(target)?;
         }
+        if self.stopping || self.stop.is_some() {
+            return Err("the session is stopping".into());
+        }
         if self.fault.is_some() || !self.dialogs.is_empty() {
             return Err("the session is held".into());
         }
-        self.latest
+        let state = self
+            .latest
             .as_ref()
-            .filter(|_| self.idle())
-            .ok_or_else(|| {
-                "the session is not idle; retry the model change when the current turn and queued work have finished".into()
-            })
+            .filter(|_| self.fresh)
+            .ok_or("the session state changed; retry after a fresh readback")?;
+        if self.idle() {
+            return Ok(state);
+        }
+        let reason = if state.queued > 0 {
+            "OMP still has queued messages"
+        } else if state.foreground {
+            "OMP is streaming or compacting"
+        } else {
+            "OMP has not reported settlement"
+        };
+        Err(format!(
+            "the session is not idle ({reason}); retry the model change when the current turn and queued work have finished"
+        ))
     }
 }
 
@@ -937,6 +952,8 @@ struct Inner {
     snapshot: watch::Sender<Arc<Snapshot>>,
     events: broadcast::Sender<(u64, SessionEvent)>,
     busy: AtomicBool,
+    /// Only one explicit switch may wait for the lead's turn to finish.
+    model_change: AsyncMutex<()>,
     readback_gate: AsyncMutex<()>,
     readbacks: AtomicU64,
     readback_queued: AtomicBool,
@@ -1045,6 +1062,7 @@ impl Session {
             snapshot: watch::channel(Arc::new(placeholder(&spec, now))).0,
             events: broadcast::channel(EVENT_KEEP).0,
             busy: AtomicBool::new(false),
+            model_change: AsyncMutex::new(()),
             readback_gate: AsyncMutex::new(()),
             readbacks: AtomicU64::new(0),
             readback_queued: AtomicBool::new(false),
@@ -1307,6 +1325,13 @@ impl Session {
         }
     }
 
+    async fn prepare_model(&self, selector: &str) -> Result<(), String> {
+        if selector.len() > 256 || !crate::omp::transcript::model_selector(selector) {
+            return Err("expected provider/id without spaces, at most 256 characters".into());
+        }
+        self.inner.readback().await
+    }
+
     /// Moves the session to what OMP resolves `selector` to (HOST req. 27): the base model, then
     /// the level its suffix requests, each read back. A bridge that cannot resolve it changes
     /// nothing.
@@ -1316,11 +1341,7 @@ impl Session {
         target: Option<ChangeTarget<'_>>,
     ) -> Result<Resolution, String> {
         let inner = &self.inner;
-        if selector.len() > 256 || !crate::omp::transcript::model_selector(selector) {
-            return Err("expected provider/id without spaces, at most 256 characters".into());
-        }
         let exact = target.is_some();
-        inner.readback().await?;
         inner.lock().idle_for_model(target)?;
         let until = tokio::time::Instant::now() + RESPONSE_TIMEOUT;
         let r = match inner
@@ -1338,10 +1359,8 @@ impl Session {
                 return Err(format!("model unverified: {why}; nothing was changed"));
             }
         };
-        if target.is_some() {
-            // Resolution waits on the bridge. Check the live RPC binding again before writing.
-            inner.readback().await?;
-        }
+        // A turn can start while the bridge resolves even a CLI selector.
+        inner.readback().await?;
         self.apply_model(r, target).await
     }
 
@@ -1418,6 +1437,8 @@ impl Session {
         };
         let result = if let Some(primary) = primary {
             self.apply_model(primary, None).await
+        } else if let Err(e) = self.prepare_model(&self.inner.requested_model).await {
+            Err(e)
         } else {
             self.change_model(&self.inner.requested_model, None).await
         };
@@ -2463,7 +2484,41 @@ impl Control for Session {
         selector: &str,
         target: Option<ChangeTarget<'_>>,
     ) -> Result<Resolution, String> {
+        let _switch = self
+            .inner
+            .model_change
+            .try_lock()
+            .map_err(|_| super::CHANGE_IN_FLIGHT)?;
+        let busy = self.begin()?;
+        self.prepare_model(selector).await?;
+        // A lane caller already holds its turn lock and must not wait.
+        if self.inner.role != Role::Lead
+            || !matches!(self.snapshot().status, Status::Working | Status::Unknown)
+        {
+            return self.change_model(selector, target).await;
+        }
+        if let Some(target) = target {
+            self.inner.lock().check_model_session(target)?;
+            target.authorize()?;
+        }
+        // Wait on this request, not in a background queue. Leave interrupt, answers and
+        // shutdown available. The subscription includes the latest state even if we raced it.
+        drop(busy);
+        let mut states = self.states();
+        if let Ok(Err(_)) = tokio::time::timeout(
+            RESPONSE_TIMEOUT,
+            states.wait_for(|s| {
+                s.stop.is_some()
+                    || matches!(s.status, Status::Idle | Status::Blocked | Status::Error)
+            }),
+        )
+        .await
+        {
+            return Err("the session stopped".into());
+        }
+        // Even on timeout, trust a live readback rather than the last notification.
         let _busy = self.begin()?;
+        self.inner.readback().await?;
         self.change_model(selector, target).await
     }
 
@@ -3754,6 +3809,62 @@ mod tests {
             unexpected,
             [("fake/other".to_string(), "fake/primary".to_string())]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_chat_switch_waits_for_the_queue_and_rechecks_its_authority() {
+        let fake = Fake::start();
+        let (session, started) = fake.bind(spec("chat", None)).await.unwrap();
+        for allowed in [false, true] {
+            fake.set(|s| s.follow_ups.push("next".into()));
+            let owner = AtomicBool::new(true);
+            let target = ChangeTarget {
+                session_id: &started.session_id,
+                authorized: &|| owner.load(Ordering::Acquire),
+            };
+            let switch = session.set_model_for("fake/other:low", Some(target));
+            tokio::pin!(switch);
+            let mut states = session.states();
+            tokio::select! {
+                result = &mut switch => panic!("switched before settlement: {result:?}"),
+                _ = states.wait_for(|s| s.status == Status::Working) => {}
+            }
+            assert_eq!(fake.seen("set_model"), Vec::<Value>::new());
+            assert_eq!(
+                session.set_model("fake/third").await.unwrap_err(),
+                super::super::CHANGE_IN_FLIGHT
+            );
+            owner.store(allowed, Ordering::Release);
+            fake.set(|s| s.follow_ups.clear());
+            fake.push(json!({"type":"session_settled"}));
+            let result = tokio::time::timeout(Duration::from_secs(1), switch)
+                .await
+                .unwrap();
+            if allowed {
+                assert_eq!(result.unwrap().model(), "fake/other");
+                assert_eq!(fake.seen("set_model").len(), 1);
+                assert_eq!(session.snapshot().thinking.as_deref(), Some("low"));
+            } else {
+                assert!(result.unwrap_err().contains("no longer authorized"));
+                assert_eq!(fake.seen("set_model"), Vec::<Value>::new());
+                assert_eq!(fake.seen("set_thinking_level"), Vec::<Value>::new());
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_chat_switch_never_writes_while_unsettled_or_after_refusal() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        fake.set(|s| s.awaiting = true);
+        let start = tokio::time::Instant::now();
+        let error = session.set_model("fake/other").await.unwrap_err();
+        assert!(error.contains("not idle"), "{error}");
+        assert!(start.elapsed() >= RESPONSE_TIMEOUT);
+        fake.set(|s| s.awaiting = false);
+        session.refresh().await.unwrap();
+        assert_eq!(session.snapshot().status, Status::Idle);
+        assert_eq!(fake.seen("set_model"), Vec::<Value>::new());
     }
 
     #[tokio::test]

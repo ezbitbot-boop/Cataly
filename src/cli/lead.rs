@@ -174,7 +174,13 @@ pub(super) fn print_tools(report: &crate::proto::ToolCapabilities) {
 }
 
 fn simple(hub: &mut Client, name: &str, params: Value, as_json: bool) -> Result<(), Failure> {
-    let reply = hub.call(name, params, CALL_TIMEOUT)?;
+    // A model switch can wait for the current turn before resolving and verifying the model.
+    let timeout = if name == method::LEAD_MODEL {
+        LIFECYCLE_TIMEOUT
+    } else {
+        CALL_TIMEOUT
+    };
+    let reply = hub.call(name, params, timeout)?;
     show(reply, as_json, |v: Value| match v {
         Value::String(s) => out::line(&s),
         Value::Object(m) if m.is_empty() => out::line("done"),

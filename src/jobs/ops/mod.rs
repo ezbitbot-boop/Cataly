@@ -1047,7 +1047,12 @@ impl Jobs {
         selector: &str,
         authorized: impl Fn() -> bool + Send + Sync,
     ) -> Result<String, String> {
-        let _edit = self.ctx.ops.config_edit.lock().await;
+        let _edit = self
+            .ctx
+            .ops
+            .config_edit
+            .try_lock()
+            .map_err(|_| "busy: a configuration change is in progress")?;
         let config = self.ctx.config();
         let observed = config
             .lead

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixes
+
+- The Models panel and `cataly chat model` now wait up to 15 seconds for an active headless
+  chat to become idle instead of immediately refusing a switch as a turn finishes.
+
 ## 0.2.18 (2026-12-13)
 
 ### Fixes
