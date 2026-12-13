@@ -3494,6 +3494,21 @@ fn several_fields_use_a_select_a_modal_and_submit() {
     );
     fake.interact(OWNER, CH, &qid, 5, &note("ship"));
     assert_eq!(callbacks(&fake, 5)[4].body["type"], 6);
+    // Seeing the callback request does not mean the hub has received its ACK.
+    // Submit is ignored while the draft is reserved (DISC-OUT 69). Reopen Fill in
+    // to observe the committed note before pressing Submit exactly once.
+    let mut next = 5;
+    fake.press(OWNER, CH, &qid, &fill);
+    fake.wait(WAIT, |f| {
+        let replies = f.calls("POST", "/callback");
+        let modal = &replies.get(next)?.body;
+        if modal["data"]["components"][0]["components"][0]["value"] == "ship" {
+            return Some(());
+        }
+        next += 1;
+        f.press(OWNER, CH, &qid, &fill);
+        None
+    });
     fake.press(OWNER, CH, &qid, &submit);
     let answer = fake.wait(WAIT, |f| {
         f.creates()
