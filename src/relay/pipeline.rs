@@ -1825,10 +1825,16 @@ impl<T: Runtime> Core<T> {
             }
         }
         self.mark_seen(&row.room, &row.message);
-        let (recorded, step) = tokio::join!(
-            self.store.relay(handed),
-            self.to_lead(row, text, request_id, read_at)
-        );
+        // A fast model may cite this request before the hand-off is visible to a
+        // reader. Take the guard before either branch can run, and release it as
+        // soon as the write finishes, independently of the lead's response.
+        let pending = self.lead.handoffs.read().await;
+        let record = async {
+            let result = self.store.relay(handed).await;
+            drop(pending);
+            result
+        };
+        let (recorded, step) = tokio::join!(record, self.to_lead(row, text, request_id, read_at));
         recorded.map_err(|e| e.to_string())?;
         step
     }

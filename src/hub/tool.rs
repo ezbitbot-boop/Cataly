@@ -195,6 +195,11 @@ async fn lane(hub: &Arc<Hub>, op: &str, input: &Value) -> Result<String, String>
 
 /// Runs one call; `Err` is shown to the model as a tool error.
 pub(crate) async fn call(hub: &Arc<Hub>, input: &Value) -> Result<String, String> {
+    // Early wake overlaps the relay's commit. Wait only for the pending writes;
+    // the normal store checks still have to prove the citation and its authority.
+    if p::MESSAGE.text(input).is_some() || p::ORIGIN.text(input).is_some() {
+        drop(hub.lead.handoffs.write().await);
+    }
     let op = p::OP.text(input).unwrap_or_default();
     if let Some(work_op) = op.strip_prefix("work.") {
         return lane(hub, work_op, input).await;

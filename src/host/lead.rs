@@ -597,6 +597,9 @@ pub(crate) struct Lead<R: Runtime> {
     launched: AtomicU64,
     startup_cancel: watch::Sender<bool>,
     flushing: AsyncMutex<()>,
+    /// Relays share this guard while committing the proof of an early wake.
+    /// A tool citing that message waits for those commits, not for its own turn.
+    pub(crate) handoffs: tokio::sync::RwLock<()>,
     wake: Notify,
     recovered: AtomicBool,
     overlay: OnceLock<PathBuf>,
@@ -640,6 +643,7 @@ impl<R: Runtime> Lead<R> {
             launched: AtomicU64::new(0),
             startup_cancel: watch::channel(false).0,
             flushing: AsyncMutex::new(()),
+            handoffs: tokio::sync::RwLock::new(()),
             wake: Notify::new(),
             recovered: AtomicBool::new(false),
             overlay: OnceLock::new(),
