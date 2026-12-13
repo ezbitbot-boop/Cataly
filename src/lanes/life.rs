@@ -729,14 +729,6 @@ impl<R: Runtime> Lanes<R> {
         }
     }
 
-    /// After a turn end's readback, so the relay finds the session idle: a work session that
-    /// answers a category's messages wakes the relay to read its answers.
-    fn turn_over(&self, key: &str) {
-        if self.cfg().answers_by_work(Some(key)) {
-            self.answered.notify_one();
-        }
-    }
-
     /// Follows one lane session: lost on an exit not asked for (LANE req. 67), the held-lane turn
     /// notice once per active stretch (LANE req. 47), inbox flushes at turn end, shortly after a user
     /// message and on a beat while a written batch is unconfirmed, oversight wakes, and the lane's
@@ -813,7 +805,8 @@ impl<R: Runtime> Lanes<R> {
                     }
                     self.flush_inbox(&key, &session, false).await;
                     self.nudge.notify_one();
-                    self.turn_over(&key);
+                    // Let the relay see the idle session even if its category changed mid-turn.
+                    self.answered.notify_one();
                 }
                 SessionEvent::DialogOpened { .. } | SessionEvent::DialogClosed { .. } => {
                     self.dialogs_changed();

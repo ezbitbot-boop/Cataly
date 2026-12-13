@@ -9,6 +9,7 @@ use std::path::Path;
 use super::Lanes;
 use super::record::{Record, State};
 use crate::host::{Control, Runtime};
+use crate::relay::discord::intake::NAME;
 
 impl<R: Runtime> Lanes<R> {
     /// The work session that takes the owner's message in Discord `room` for its category
@@ -16,7 +17,7 @@ impl<R: Runtime> Lanes<R> {
     /// file is read; else Cataly takes it (`None`).
     pub(crate) async fn answer_work_for(&self, room: &str) -> Option<String> {
         let cfg = self.cfg();
-        if !cfg.answers_by_work(None) {
+        if !cfg.answers_by_work() {
             return None;
         }
         let category = self.env.threads.category(room).await?;
@@ -25,18 +26,34 @@ impl<R: Runtime> Lanes<R> {
         answers(&rec).then_some(key)
     }
 
-    /// The work sessions that answer a category's messages now, with their records.
-    pub(crate) async fn answering(&self) -> Vec<Record> {
-        let cfg = self.cfg();
+    /// Reconstruct the original hand-off when a restart left it without an inbox receipt.
+    /// A work session's own thread needs no instruction to answer in another room.
+    pub(crate) async fn external_handoff(&self, key: &str, room: &str) -> Result<bool, String> {
+        let (rec, _) = self.load(key).await?;
+        let external = rec.discord_thread() != Some(room);
+        if !rec.open() || (external && !answers(&rec)) {
+            return Err(format!("work session {key} cannot take its hand-off"));
+        }
+        Ok(external)
+    }
+
+    /// The work sessions that still owe a reply, even after a category setting changes.
+    pub(crate) async fn answering(&self) -> Result<Vec<Record>, String> {
+        let keys = self
+            .env
+            .store
+            .read(|r| r.answering_work(NAME))
+            .await
+            .map_err(|e| e.to_string())?;
         let mut out = Vec::new();
-        for key in cfg.answer_works() {
-            if let Ok((rec, _)) = self.load(key).await
+        for key in keys {
+            if let Ok((rec, _)) = self.load(&key).await
                 && answers(&rec)
             {
                 out.push(rec);
             }
         }
-        out
+        Ok(out)
     }
 
     /// The live session of work session `key`, as it stands now.
@@ -52,7 +69,7 @@ impl<R: Runtime> Lanes<R> {
         rec: &Record,
         message: Option<crate::host::AssistantMessage>,
     ) -> bool {
-        if !self.cfg().answers_by_work(Some(&rec.key)) {
+        if rec.worker.is_some() || rec.runtime != crate::config::session::RuntimeKind::Headless {
             return false;
         }
         let (Some(file), Some(message)) = (rec.session_file.clone(), message) else {
@@ -67,20 +84,32 @@ impl<R: Runtime> Lanes<R> {
         else {
             return false;
         };
-        let own = rec.discord_thread().map(str::to_string);
-        let prefix = format!("[{} ", crate::relay::discord::intake::NAME);
-        tokio::task::spawn_blocking(move || {
-            crate::omp::transcript::takes_request(
+        let Ok(Ok(Some(tag))) = tokio::task::spawn_blocking(move || {
+            crate::omp::transcript::reply_request(
                 Path::new(&file),
                 &message,
-                &prefix,
-                own.as_deref(),
+                &format!("[{NAME} "),
                 &bounds,
             )
-            .unwrap_or(false)
         })
         .await
-        .unwrap_or(false)
+        else {
+            return false;
+        };
+        let Some((_, room, message)) = crate::hub::owner::cited(&tag) else {
+            return false;
+        };
+        if rec.discord_thread() == Some(room) {
+            return false;
+        }
+        // The relay may already have posted this answer. Check the hand-off, not its progress.
+        let (room, message) = (room.to_owned(), message.to_owned());
+        self.env
+            .store
+            .read(move |r| r.handoff(NAME, &room, &message))
+            .await
+            .map(|h| h.is_some_and(|h| h.target == rec.key))
+            .unwrap_or(true)
     }
 }
 

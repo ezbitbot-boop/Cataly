@@ -262,8 +262,7 @@ pub(crate) struct Lanes<R: Runtime> {
     pub(crate) nudge: Notify,
     /// Wakes the Discord relay when a lane's dialog opens or closes, for its eval approval cards.
     pub(crate) approvals: Notify,
-    /// Wakes the Discord relay when a turn of a work session that answers a category's messages
-    /// ends, for the answers it gave.
+    /// Wakes the Discord relay after turn readback to check outstanding hand-offs.
     pub(crate) answered: Notify,
     /// Spawn to kickoff confirmed (plan milestone 3a measure).
     pub(crate) start_latency: Latency,
@@ -3001,6 +3000,51 @@ mod tests {
             lanes.newest_reports(2, 350).await.unwrap(),
             [new.as_str(), omega.as_str()].join("\n")
         );
+    }
+
+    /// The relay can finish posting before the work session's turn-end task gets to its words.
+    #[tokio::test]
+    async fn only_a_matching_external_handoff_owns_the_turn_even_after_posting() {
+        let (store, _writer, dir) = crate::store::tests::open_temp("desk-words");
+        let (lanes, mut rec) = registration_lane(store, &dir).await;
+        let path = dir.join("desk.jsonl");
+        rec.session_file = Some(path.display().to_string());
+        rec.thread = Some("discord:own".into());
+        let db = rusqlite::Connection::open(dir.join("cataly.db")).unwrap();
+        for (room, target, answer, expected) in [
+            ("room", "registration", "waiting", true),
+            ("room", "registration", "posting", true),
+            ("room", "registration", "posted", true),
+            ("room", "registration", "abandoned", true),
+            ("room", "other", "posted", false),
+            ("own", "registration", "waiting", false),
+            ("missing", "", "", false),
+        ] {
+            if !target.is_empty() {
+                db.execute(
+                    "INSERT OR REPLACE INTO handoffs (relay, room, message, seq, target, request_id,
+                     digest, state, answer, created_ms, updated_ms)
+                     VALUES ('discord', ?1, '1', 1, ?2, 'id', 'digest', 'delivered', ?3, 1, 1)",
+                    [room, target, answer],
+                )
+                .unwrap();
+            }
+            let request = json!({"type":"message","message":{"role":"user",
+                "content":format!("[discord {room}/1] request from the owner, room {room}")}});
+            let final_word = json!({"type":"message","message":{"role":"assistant",
+                "timestamp":42, "stopReason":"stop", "content":[{"type":"text","text":"Answer"}]}});
+            std::fs::write(&path, format!("{request}\n{final_word}\n")).unwrap();
+            let assistant = crate::host::AssistantMessage {
+                timestamp: 42,
+                response: None,
+                stop: "stop".into(),
+            };
+            assert_eq!(
+                lanes.relay_answers(&rec, Some(assistant)).await,
+                expected,
+                "{room}, {target}, {answer}"
+            );
+        }
     }
 
     #[tokio::test]

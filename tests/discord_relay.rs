@@ -2068,6 +2068,9 @@ fn a_desk_answer_cut_off_before_its_post_is_posted_once_after_the_restart() {
     let held = fake.hold_create(CH);
     hub.fixture("omp", "release", Some(""));
     fake.wait(WAIT, |f| posts_with(f, CH, "GAP_ANSWER").pop());
+    // A change after the post began must not redirect it or cancel its retry.
+    category_answer_restart::set_desk(&hub, None);
+    assert!(hub.cli(&["config", "reload"]).status.success());
     // A graceful stop would wait for the post: the hub dies with it on the wire.
     hub.crash();
     drop(held);
@@ -2090,6 +2093,7 @@ fn a_desk_answer_cut_off_before_its_post_is_posted_once_after_the_restart() {
     desk_idle(&hub);
     assert_eq!(posts_with(&fake, CH, "GAP_ANSWER").len(), 1);
     assert!(hub.stop().success());
+    assert!(posts_with(&fake, source, "GAP_ANSWER").is_empty());
 }
 
 /// With `follow_threads = false` the hub reads no threads, so the answer stays in the channel and

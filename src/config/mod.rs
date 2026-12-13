@@ -334,19 +334,11 @@ impl Config {
             .as_deref()
     }
 
-    /// Some category hands its messages to a work session (`answer_work`), or names this `key`.
-    pub(crate) fn answers_by_work(&self, key: Option<&str>) -> bool {
-        self.answer_works().any(|k| key.is_none_or(|key| key == k))
-    }
-
-    /// The work sessions categories hand their messages to (`answer_work`), each once.
-    pub(crate) fn answer_works(&self) -> impl Iterator<Item = &str> {
-        let mut seen = std::collections::BTreeSet::new();
+    /// Some category hands new messages to a work session (`answer_work`).
+    pub(crate) fn answers_by_work(&self) -> bool {
         self.lead
-            .iter()
-            .flat_map(|l| l.categories.values())
-            .filter_map(|c| c.answer_work.as_deref())
-            .filter(move |k| seen.insert(*k))
+            .as_ref()
+            .is_some_and(|l| l.categories.values().any(|c| c.answer_work.is_some()))
     }
 
     /// A destination by name; [`HOME_DESTINATION`] is the owner's home room when a relay has one.
@@ -1522,15 +1514,14 @@ dry_run = true
             parse("[cataly]\nmodel = 'a/b'\n[cataly.categories.700000000000000001]\n").unwrap();
         assert!(!only_empty.lane_threads_by_category());
         assert!(!only_empty.lead_takes_some_lane_threads());
-        assert!(!only_empty.answers_by_work(None));
+        assert!(!only_empty.answers_by_work());
         let desk = parse(
             "[cataly]\nmodel = 'a/b'\n[cataly.categories.700000000000000001]\nanswer_work = 'desk-1'\n",
         )
         .unwrap();
         assert_eq!(desk.answer_work(research.unwrap()), Some("desk-1"));
         assert_eq!(desk.answer_work(dev.unwrap()), None);
-        assert!(desk.answers_by_work(None) && desk.answers_by_work(Some("desk-1")));
-        assert!(!desk.answers_by_work(Some("other")));
+        assert!(desk.answers_by_work());
         assert!(!desk.lane_threads_by_category());
         for (text, path) in [
             (

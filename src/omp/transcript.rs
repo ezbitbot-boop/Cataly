@@ -1930,32 +1930,21 @@ fn answered_tags<'a>(text: &'a str, prefix: &'a str) -> impl Iterator<Item = &'a
     })
 }
 
-/// Whether the turn containing `message` took a request of `prefix` from a room other than
-/// `own` as its latest input, so that request's relay posts the turn's final message as its
-/// answer ([`replies`]). Do not carry a request across a recorded run end or process start:
-/// an autonomous run after that uses the work session's own destination. Only the newest
-/// 8 MiB of `path` are read.
-pub(crate) fn takes_request(
+/// The request tag that [`replies`] would associate with this assistant message. The caller
+/// checks who took that exact hand-off. Only the newest 8 MiB of `path` are read.
+pub(crate) fn reply_request(
     path: &Path,
     message: &AssistantMessage,
     prefix: &str,
-    own: Option<&str>,
     bounds: &AnswerBounds,
-) -> Result<bool> {
+) -> Result<Option<String>> {
     let entries = recent_messages(path)?;
     let Some((end, _)) = find_assistant(&entries, message) else {
-        return Ok(false);
+        return Ok(None);
     };
     Ok(
-        latest_reply_request(entries.get(..end).unwrap_or_default(), prefix, bounds).is_some_and(
-            |tag| {
-                let room = tag
-                    .get(prefix.len()..)
-                    .and_then(|t| t.split_once('/'))
-                    .map(|(room, _)| room);
-                room.is_some() && room != own
-            },
-        ),
+        latest_reply_request(entries.get(..end).unwrap_or_default(), prefix, bounds)
+            .map(str::to_owned),
     )
 }
 
@@ -2668,13 +2657,15 @@ mod tests {
                 response: Some(response.into()),
                 stop: "stop".into(),
             };
-            let own = Some("800000000000000301");
-            let takes = |ts, response| {
-                takes_request(&path, &message(ts, response), "[discord ", own, &bounds)
-            };
-            assert!(takes(at + 50, "fx-1").unwrap(), "{version}: the reply");
+            let takes =
+                |ts, response| reply_request(&path, &message(ts, response), "[discord ", &bounds);
+            assert_eq!(
+                takes(at + 50, "fx-1").unwrap().as_deref(),
+                Some(tag),
+                "{version}: the reply"
+            );
             assert!(
-                !takes(at + 2_178, "fx-2").unwrap(),
+                takes(at + 2_178, "fx-2").unwrap().is_none(),
                 "{version}: the late steer's answer goes to the work thread"
             );
             assert_eq!(

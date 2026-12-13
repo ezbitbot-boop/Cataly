@@ -68,6 +68,169 @@ fn desk_working(hub: &TestHub) {
     });
 }
 
+pub(super) fn set_desk(hub: &TestHub, key: Option<&str>) {
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    let old = "answer_work = \"w-3\"";
+    assert!(config.contains(old));
+    let new = key.map_or_else(String::new, |k| format!("answer_work = \"{k}\""));
+    hub.write_config(&config.replace(old, &new));
+}
+
+/// Hold the answer across a real reload. Even with two live work sessions, the old request
+/// belongs to the first one and only the next request follows the new setting.
+#[test]
+fn a_reload_changes_only_the_next_category_handoff() {
+    for next in [None, Some("w-4"), Some("w-3")] {
+        let fake = FakeDiscord::start();
+        let thread = "800000000000000304";
+        let other = "800000000000000305";
+        let (mut hub, file, first) = desk_hub(&fake, thread);
+        desk_idle(&hub);
+        fake.put(FakeDiscord::message(
+            CH,
+            other.parse().unwrap(),
+            OWNER,
+            "second",
+        ));
+        fake.start_thread(CH, other, BOT);
+        hub.call(
+            "lane",
+            json!({"op":"open", "key":"w-4", "title":"Second desk", "request":"Take questions.",
+                "checks":[{"kind":"command","argv":["true"]}], "cwd":hub.root.join("work"),
+                "thread":format!("discord:{other}")}),
+        )
+        .unwrap();
+        let lanes = hub.json(&["status", "work", "--all", "--json"]);
+        let second = lanes
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["key"] == "w-4")
+            .unwrap();
+        let other_file = second["session_file"].as_str().unwrap();
+        in_file(&hub, other_file, "\"assistant\"");
+
+        hub.fixture("omp", "hold", Some("BEFORE_RELOAD"));
+        hub.fixture("omp", "hold-busy", Some(""));
+        hub.fixture("omp", "lane-answer.json", Some("\"FIRST_REPLY\""));
+        fake.say(FakeDiscord::message(CH, first, OWNER, "BEFORE_RELOAD"));
+        in_file(&hub, &file, "BEFORE_RELOAD");
+        desk_working(&hub);
+        set_desk(&hub, next);
+        assert!(hub.cli(&["config", "reload"]).status.success());
+        hub.fixture("omp", "release", Some(""));
+        fake.wait(WAIT, |f| {
+            [CH, thread, other]
+                .iter()
+                .find_map(|room| posts_with(f, room, "FIRST_REPLY").pop())
+        });
+        assert_eq!(
+            replies_to(&fake, CH, "FIRST_REPLY"),
+            [first.to_string()],
+            "{next:?}"
+        );
+        desk_idle(&hub);
+
+        hub.fixture("omp", "lane-answer.json", Some("\"NEXT_REPLY\""));
+        let id = now_id();
+        fake.say(FakeDiscord::message(CH, id, OWNER, "AFTER_RELOAD"));
+        let reply = if next.is_some() {
+            "NEXT_REPLY"
+        } else {
+            "lead answer"
+        };
+        fake.wait(WAIT, |f| posts_with(f, CH, reply).pop());
+        assert_eq!(replies_to(&fake, CH, reply), [id.to_string()]);
+        for (who, path) in [
+            (Some("w-3"), PathBuf::from(&file)),
+            (Some("w-4"), PathBuf::from(other_file)),
+            (None, session_file(&hub)),
+        ] {
+            let inputs = requests_in(&path);
+            assert_eq!(
+                inputs.iter().any(|t| t.contains("BEFORE_RELOAD")),
+                who == Some("w-3")
+            );
+            assert_eq!(
+                inputs.iter().any(|t| t.contains("AFTER_RELOAD")),
+                who == next
+            );
+        }
+        local_turn(&hub, &fake, &[thread], "BACK_IN_THREAD");
+        assert!(hub.stop().success());
+        for room in [thread, other] {
+            assert!(posts_with(&fake, room, "FIRST_REPLY").is_empty());
+            assert!(posts_with(&fake, room, reply).is_empty());
+        }
+        assert_eq!(replies_to(&fake, CH, "FIRST_REPLY"), [first.to_string()]);
+        assert!(posts_with(&fake, CH, "BACK_IN_THREAD").is_empty());
+    }
+}
+
+/// A stop between recording the hand-off and admitting it to the inbox leaves a queued
+/// message with a target but no receipt. A new setting must not redirect the retry.
+#[test]
+fn a_restart_before_the_inbox_receipt_keeps_the_original_desk() {
+    let fake = FakeDiscord::start();
+    let thread = "800000000000000306";
+    let (mut hub, file, first) = desk_hub(&fake, thread);
+    desk_idle(&hub);
+    fake.say(FakeDiscord::message(CH, first, OWNER, BODY));
+    fake.wait(WAIT, |f| posts_with(f, CH, "lane words").pop());
+    hub.until(WAIT, || {
+        (answer_state(&hub, &first.to_string()) == "posted").then_some(())
+    });
+    assert!(hub.stop().success());
+
+    // Same body, different message: use the digest of the real hand-off above.
+    let id = now_id();
+    let pending = FakeDiscord::message(CH, id, OWNER, BODY);
+    let raw = pending.to_string();
+    fake.put(pending);
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    db.execute(
+        "INSERT INTO arrival_queue (relay, room, message, seq, position_at, raw, bytes, created_ms)
+         VALUES ('discord', ?1, ?2, ?2, ?3, ?4, length(?4), unixepoch() * 1000)",
+        rusqlite::params![CH, id.to_string(), first.to_string(), raw],
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute(
+            "INSERT INTO handoffs (relay, room, message, seq, target, request_id, digest, state,
+             answer, created_ms, updated_ms) SELECT relay, room, ?1, ?1, target, ?2, digest,
+             'handed', 'waiting', created_ms, updated_ms FROM handoffs
+             WHERE relay = 'discord' AND room = ?3 AND message = ?4",
+            rusqlite::params![
+                id.to_string(),
+                format!("discord:{CH}:{id}"),
+                CH,
+                first.to_string()
+            ],
+        )
+        .unwrap(),
+        1
+    );
+    drop(db);
+    set_desk(&hub, None);
+    hub.fixture("omp", "lane-answer.json", Some("\"RESUMED_REPLY\""));
+    hub.start();
+    ready(&hub);
+    let tag = format!("[discord {CH}/{id}]");
+    hub.until(WAIT, || (queued(&hub, id) == 0).then_some(()));
+    assert!(!requests(&hub).iter().any(|r| r.contains(&tag)));
+    assert_eq!(
+        requests_in(file.as_ref())
+            .iter()
+            .filter(|r| r.contains(&tag))
+            .count(),
+        1
+    );
+    fake.wait(WAIT, |f| posts_with(f, CH, "RESUMED_REPLY").pop());
+    assert!(hub.stop().success());
+    assert_eq!(replies_to(&fake, CH, "RESUMED_REPLY"), [id.to_string()]);
+    assert!(posts_with(&fake, thread, "RESUMED_REPLY").is_empty());
+}
+
 /// Only the answer to the category request goes back to its room. Once that turn ends, OMP's
 /// background results belong to the work thread, including after the same session resumes.
 #[test]

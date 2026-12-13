@@ -10,6 +10,7 @@ fn reply_destination_matches_the_rule_table_for_four_entries() {
     #[derive(Clone, Copy, Debug)]
     enum Step {
         Owner,
+        OtherRoom,
         WorkThread,
         LeadSteer,
         Background,
@@ -17,9 +18,9 @@ fn reply_destination_matches_the_rule_table_for_four_entries() {
         RunEnd,
         Restart,
     }
-    use Step::{Background, Final, LeadSteer, Owner, Restart, RunEnd, WorkThread};
+    use Step::{Background, Final, LeadSteer, OtherRoom, Owner, Restart, RunEnd, WorkThread};
     let kinds = [
-        Owner, WorkThread, LeadSteer, Background, Final, RunEnd, Restart,
+        Owner, OtherRoom, WorkThread, LeadSteer, Background, Final, RunEnd, Restart,
     ];
     for sequence in kinds.into_iter().flat_map(|a| {
         kinds.into_iter().flat_map(move |b| {
@@ -38,9 +39,11 @@ fn reply_destination_matches_the_rule_table_for_four_entries() {
         for (i, step) in sequence.into_iter().enumerate() {
             let id = i.to_string();
             let line = match step {
-                Owner | WorkThread => {
+                Owner | OtherRoom | WorkThread => {
                     let (tag, text) = if matches!(step, Owner) {
                         ("[d category/1]", "Which result?")
+                    } else if matches!(step, OtherRoom) {
+                        ("[d other/3]", "Which result?")
                     } else {
                         ("[d work/2]", "In the work thread")
                     };

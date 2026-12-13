@@ -1393,10 +1393,23 @@ impl<T: Runtime> Core<T> {
         if taken_as_stop || (found.is_none() && self.stop_word(inbound)) {
             return self.stop(row, inbound, read_at).await;
         }
+        let saved = found.filter(|_| self.discord_room(&row.room).is_some());
+        // Discord can recover before the work session. With no live session the inbox would
+        // admit the retry as pending, with no turn end to flush it. Leave it queued instead.
+        if let Some(h) = saved
+            && h.target != inbox::LEAD
+            && self.lanes.resumed.get().is_none()
+            && self.lanes.snapshot(&h.target).is_none()
+        {
+            return Ok(Step::Deferred);
+        }
         let mut text = self.spill(inbound, self.text_for(inbound).await);
         self.remember(&inbound.room, &inbound.message, "owner", &inbound.text)
             .await;
-        let request_id = self.request_id(&row.room, &row.message);
+        let request_id = saved.map_or_else(
+            || self.request_id(&row.room, &row.message),
+            |h| h.request_id.clone(),
+        );
         let bounded = |text: &str| -> String {
             let mut units = 0;
             text.chars()
@@ -1422,8 +1435,8 @@ impl<T: Runtime> Core<T> {
                     .map(|(control, _)| bounded(control)),
             }
         };
-        // Lanes never answer the owner, so no reply is owed for a message handed to one (OPC-57).
-        let lane = match self.lane_route(&row.room, &mut text).await {
+        // Only a message handed to Cataly needs a lead reminder (OPC-57).
+        let lane = match self.lane_route(&row.room, &mut text, saved).await {
             Err(why) => return self.hold(&row.room, &row.message, &why).await,
             Ok(lane) => lane,
         };
@@ -1461,7 +1474,26 @@ impl<T: Runtime> Core<T> {
     /// The work session that takes the owner's message in `room`, adding to `text` what the taker
     /// must know; `None`: Cataly takes it; `Err`: the room is held. A thread one open lane names
     /// goes to that lane; two claimants hold the room (DISC-IN req. 41-42).
-    async fn lane_route(&self, room: &str, text: &mut String) -> Result<Option<String>, String> {
+    async fn lane_route(
+        &self,
+        room: &str,
+        text: &mut String,
+        saved: Option<&HandoffRow>,
+    ) -> Result<Option<String>, String> {
+        // A restart can leave a Discord hand-off recorded but not yet in the inbox. Retry that
+        // exact target: the category settings now in force apply only to new hand-offs.
+        if let Some(h) = saved {
+            if h.target == inbox::LEAD {
+                if let Some(owner) = self.lanes.owner(self.name, room).await? {
+                    text.push_str(&lane_line(owner));
+                }
+                return Ok(None);
+            }
+            if self.lanes.external_handoff(&h.target, room).await? {
+                text.push_str(ANSWER_WORK_LINE);
+            }
+            return Ok(Some(h.target.clone()));
+        }
         // A failed read is "no work session" as before, but never hands the room to `answer_work`.
         let owner = self.lanes.owner(self.name, room).await;
         let read = owner.is_ok();
@@ -2180,8 +2212,13 @@ impl<T: Runtime> Core<T> {
             .await
             .map_err(|e| e.to_string())?;
         let mut open = HashSet::new();
-        for answerer in self.answerers(turn_over).await {
-            self.store_answers_of(&answerer, &mut open).await?;
+        let answerers = self.answerers(turn_over).await?;
+        self.reply_offsets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|key, _| answerers.iter().any(|a| a.target == *key));
+        for answerer in &answerers {
+            self.store_answers_of(answerer, &mut open).await?;
         }
         // Lookups are kept while their request's answer is open.
         self.lookups
@@ -2191,9 +2228,9 @@ impl<T: Runtime> Core<T> {
         Ok(restart_results)
     }
 
-    /// Cataly, and on Discord each work session a category hands its messages to now
-    /// (`answer_work`), with where its session file is and whether it is idle.
-    async fn answerers(&self, turn_over: bool) -> Vec<Answerer> {
+    /// Cataly and the work sessions with outstanding Discord replies, with where each session
+    /// file is and whether the session is idle.
+    async fn answerers(&self, turn_over: bool) -> Result<Vec<Answerer>, String> {
         let lead = self.lead.snapshot();
         let mut out = vec![Answerer {
             target: inbox::LEAD.into(),
@@ -2209,9 +2246,9 @@ impl<T: Runtime> Core<T> {
             tracked_ends: lead.as_ref().is_some_and(|s| s.runtime == "headless"),
         }];
         if self.name != crate::relay::discord::intake::NAME {
-            return out;
+            return Ok(out);
         }
-        for rec in self.lanes.answering().await {
+        for rec in self.lanes.answering().await? {
             let snap = self.lanes.snapshot(&rec.key);
             out.push(Answerer {
                 except: rec.discord_thread().map(str::to_string),
@@ -2227,7 +2264,7 @@ impl<T: Runtime> Core<T> {
                 target: rec.key,
             });
         }
-        out
+        Ok(out)
     }
 
     /// [`Self::store_answers`] for one answerer. The messages of its open answers are added to

@@ -388,6 +388,8 @@ const POSITION_COLUMNS: &str = "room, position, parent, held";
 const QUEUE_COLUMNS: &str = "room, message, seq, parent, position_at, raw, created_ms";
 const HANDOFF_COLUMNS: &str =
     "room, message, seq, target, request_id, digest, state, answer, created_ms";
+const OPEN_ANSWER: &str = "h.answer IN ('waiting', 'posting') AND \
+    (h.state IN ('handed', 'delivered') OR (h.state = 'in_doubt' AND h.answer = 'posting'))";
 
 fn position_from_row(r: &Row<'_>) -> rusqlite::Result<PositionRow> {
     Ok(PositionRow {
@@ -1505,13 +1507,24 @@ impl Reads {
         except: Option<&str>,
     ) -> rusqlite::Result<Vec<HandoffRow>> {
         let mut stmt = self.0.prepare(&format!(
-            "SELECT {HANDOFF_COLUMNS} FROM handoffs WHERE relay = ?1 AND target = ?2 \
-             AND (?3 IS NULL OR room <> ?3) AND answer IN ('waiting', 'posting') \
-             AND (state IN ('handed', 'delivered') OR (state = 'in_doubt' AND answer = 'posting')) \
+            "SELECT {HANDOFF_COLUMNS} FROM handoffs h WHERE relay = ?1 AND target = ?2 \
+             AND (?3 IS NULL OR room <> ?3) AND {OPEN_ANSWER} \
              ORDER BY created_ms, seq"
         ))?;
         stmt.query_map(params![relay, target, except], handoff_from_row)?
             .collect()
+    }
+
+    /// Work sessions with an open reply outside their own thread. Ordinary thread hand-offs
+    /// also stay `waiting`, but the work session itself posts those words. A session with no
+    /// thread can still answer a category.
+    pub(crate) fn answering_work(&self, relay: &str) -> rusqlite::Result<Vec<String>> {
+        let mut stmt = self.0.prepare(&format!(
+            "SELECT DISTINCT h.target FROM handoffs h JOIN lanes l ON l.key = h.target \
+             WHERE h.relay = ?1 AND {OPEN_ANSWER} \
+             AND l.state <> 'closed' AND l.thread IS NOT (?1 || ':' || h.room)"
+        ))?;
+        stmt.query_map([relay], |r| r.get(0))?.collect()
     }
 
     /// The answers being posted, of every answerer, oldest request first.
