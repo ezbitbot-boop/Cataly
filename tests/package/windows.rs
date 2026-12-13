@@ -127,15 +127,13 @@ fn npm_restarts_on_the_new_package_and_bun_leaves_the_answering_hub_alone() {
             &format!("v{version}"),
             release(&hub.root.join("assets"), &new, &version),
         );
-        hub.child = Some(
-            hub.sandboxed(&exe)
-                .arg("hub")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap(),
-        );
+        let mut command = hub.sandboxed(&exe);
+        command
+            .arg("hub")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        hub.child = Some(crate::support::contract::spawn_stock(command).unwrap());
         hub.wait_ready();
         let bridge = hub.root.join("home/.omp/agent/extensions/cataly.ts");
         let update = || {
