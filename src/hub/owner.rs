@@ -1045,6 +1045,7 @@ mod tests {
         assert_eq!(store.lead(arm.clone()).await.unwrap(), LeadDone::Count(0));
         store
             .relay(RelayWrite::Outbox {
+                recall: None,
                 relay: relay.clone(),
                 room: room.clone(),
                 source: message.clone(),

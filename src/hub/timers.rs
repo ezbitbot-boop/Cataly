@@ -1101,6 +1101,7 @@ mod tests {
         for (source, text) in [("13", "I'll check in an hour."), ("13~f", "Found it.")] {
             store
                 .relay(RelayWrite::Outbox {
+                    recall: None,
                     relay: "discord".into(),
                     room: "c".into(),
                     source: source.into(),

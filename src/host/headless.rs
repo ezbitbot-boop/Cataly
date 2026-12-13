@@ -150,10 +150,6 @@ fn delivery_text(text: String, workflow: Option<Workflow>, managed: bool) -> Str
 /// The `source` of OMP's cost-gate notices: `level: "error"` when it refused a request at the cost
 /// cap, `level: "warning"` when spending passed the warning threshold (which refuses nothing).
 const COST_GATE: &str = "cost-gate";
-/// Numbered events kept per session (HOST req. 76).
-const EVENT_KEEP: usize = 256;
-/// Event page size on demand (HOST req. 76).
-pub(crate) const EVENT_PAGE: usize = 40;
 /// Message text in events (HOST req. 77).
 const MESSAGE_CUT: usize = 1536;
 /// Largest delivery (HOST req. 50).
@@ -772,8 +768,7 @@ struct State {
     /// When the last delivery's line was written, until its turn starts.
     wake_written: Option<Instant>,
     workflows: Vec<Workflow>,
-    seq: u64,
-    log: VecDeque<(u64, SessionEvent)>,
+    log: super::EventLog,
     updated_ms: i64,
 }
 
@@ -1051,7 +1046,7 @@ impl Session {
                 ..State::default()
             }),
             snapshot: watch::channel(Arc::new(placeholder(&spec, now))).0,
-            events: broadcast::channel(EVENT_KEEP).0,
+            events: broadcast::channel(super::EVENT_KEEP).0,
             busy: AsyncMutex::new(()),
             model_change: AsyncMutex::new(()),
             readback_gate: AsyncMutex::new(()),
@@ -1558,18 +1553,13 @@ impl Inner {
             recent: st.ring.recent(),
             view: self.view,
             stop: st.stop.clone(),
-            last_event: st.seq,
+            last_event: st.log.last(),
         };
         self.snapshot.send_replace(Arc::new(snapshot));
     }
 
     fn emit(&self, st: &mut State, event: SessionEvent) {
-        st.seq += 1;
-        st.log.push_back((st.seq, event.clone()));
-        while st.log.len() > EVENT_KEEP {
-            st.log.pop_front();
-        }
-        let _ = self.events.send((st.seq, event));
+        st.log.emit(&self.events, event);
     }
 
     /// Faults the session: its status becomes error and nothing more is delivered (HOST req. 33).
@@ -2357,18 +2347,7 @@ impl Control for Session {
     }
 
     fn events_after(&self, after: u64, limit: usize) -> EventPage {
-        let st = self.inner.lock();
-        let oldest = st.log.front().map_or(st.seq + 1, |(n, _)| *n);
-        EventPage {
-            missed: after + 1 < oldest,
-            events: st
-                .log
-                .iter()
-                .filter(|(n, _)| *n > after)
-                .take(limit.clamp(1, EVENT_PAGE))
-                .cloned()
-                .collect(),
-        }
+        self.inner.lock().log.page(after, limit)
     }
 
     fn alive(&self) -> bool {
@@ -2482,6 +2461,38 @@ impl Control for Session {
 
     fn place(&self) -> crate::worker::Place {
         crate::worker::Place::of(self.inner.worker.as_deref())
+    }
+
+    async fn model_picker(&self, limit: usize) -> Vec<super::model::PickerModel> {
+        let command = rpc::command("get_model_picker", &[("limit", json!(limit))]);
+        let reply = self.inner.rpc.call(command, Duration::from_secs(2)).await;
+        let Some(data) = reply.ok().filter(|r| r.success).and_then(|r| r.data) else {
+            return Vec::new();
+        };
+        data.get("rows")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .take(limit)
+            .filter(|row| row.get("overContext") != Some(&Value::Bool(true)))
+            .filter_map(|row| {
+                let provider = row.get("provider")?.as_str()?;
+                let id = row.get("id")?.as_str()?;
+                let thinking = row
+                    .get("thinking")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .filter(|level| crate::config::session::THINKING.contains(level))
+                    .map(str::to_owned)
+                    .collect();
+                Some(super::model::PickerModel {
+                    selector: format!("{provider}/{id}"),
+                    thinking,
+                })
+            })
+            .collect()
     }
 
     async fn resolve_model(

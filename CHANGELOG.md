@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The Discord Models menu adds suggestions and thinking levels from the selected
+  headless OMP session. Settings also accept `persistent` for OMP versions that support it.
+- Status reports the digest of the settings actually applied, even if the file has
+  changed since. Earlier-conversation lookup no longer records a reply before it
+  reaches the outbox or repeats it when the same write is retried.
 - Pull requests run the required Linux checks by default. Failed CI jobs no longer
   retry automatically unless enabled. Intel Mac checks are optional for release,
   and releases still ship the Intel Mac binary.

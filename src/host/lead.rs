@@ -353,6 +353,16 @@ pub(crate) enum Lease {
     TimedOut,
 }
 
+impl Lease {
+    pub(crate) fn from_reply(reply: &crate::omp::usage::Lease, id: &str) -> Self {
+        match reply.free(id) {
+            Some(true) => Self::Free,
+            Some(false) => Self::Held,
+            None => Self::Unknown,
+        }
+    }
+}
+
 /// Decides fresh or resume from the resolver's proven binding (HOST req. 81-82, 86-88).
 pub(crate) fn plan(
     last: Option<&SessionRow>,
@@ -908,9 +918,7 @@ impl<R: Runtime> Lead<R> {
             return Lease::Unknown;
         };
         let lease = match crate::omp::usage::lease_once(&path, &[id]).await {
-            Ok(Some(lease)) if lease.held.iter().any(|h| h == id) => Lease::Held,
-            Ok(Some(lease)) if lease.unknown.iter().any(|u| u == id) => Lease::Unknown,
-            Ok(Some(_)) => Lease::Free,
+            Ok(Some(lease)) => Lease::from_reply(&lease, id),
             Ok(None) => {
                 log::warn("lease check timed out", &[("session", &id)]);
                 Lease::TimedOut
@@ -2469,7 +2477,7 @@ impl<R: Runtime> Lead<R> {
         Ok(self
             .current()
             .ok_or("no Cataly session")?
-            .events_after(after, super::headless::EVENT_PAGE))
+            .events_after(after, super::EVENT_PAGE))
     }
 
     /// Stops the lead; refused while it works or has a dialog unless forced (HOST req. 83). With no

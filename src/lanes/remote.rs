@@ -442,15 +442,10 @@ impl<R: Runtime> Lanes<R> {
             })
             .await
             .ok()?;
-        if !done.success() || done.timed_out {
+        if !done.success() || done.truncated {
             return None;
         }
-        match crate::omp::usage::parse_lease(&done.stdout) {
-            Ok(l) if l.held.iter().any(|h| h == id) => Some(false),
-            Ok(l) if l.unknown.iter().any(|u| u == id) => None,
-            Ok(_) => Some(true),
-            Err(_) => None,
-        }
+        crate::omp::usage::parse_lease(&done.stdout).ok()?.free(id)
     }
 
     /// The folder a lane's session file must stay inside: on a worker, the one its OMP wrote it

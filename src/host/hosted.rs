@@ -112,6 +112,10 @@ impl Control for Hosting {
         each!(self, s => s.interrupt(turn).await)
     }
 
+    async fn model_picker(&self, limit: usize) -> Vec<super::model::PickerModel> {
+        each!(self, s => s.model_picker(limit).await)
+    }
+
     async fn resolve_model(
         &self,
         selector: &str,

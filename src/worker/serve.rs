@@ -1434,12 +1434,8 @@ async fn lease_of(worker: &Worker, id: &str) -> Lease {
     })
     .await;
     match done {
-        Ok(d) if d.success() && !d.truncated => match crate::omp::usage::parse_lease(&d.stdout) {
-            Ok(l) if l.held.iter().any(|h| h == id) => Lease::Held,
-            Ok(l) if l.unknown.iter().any(|u| u == id) => Lease::Unknown,
-            Ok(_) => Lease::Free,
-            Err(_) => Lease::Unknown,
-        },
+        Ok(d) if d.success() && !d.truncated => crate::omp::usage::parse_lease(&d.stdout)
+            .map_or(Lease::Unknown, |reply| Lease::from_reply(&reply, id)),
         _ => Lease::Unknown,
     }
 }

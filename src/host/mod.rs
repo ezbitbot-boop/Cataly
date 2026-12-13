@@ -533,6 +533,41 @@ pub(crate) struct EventPage {
     pub(crate) missed: bool,
 }
 
+/// Both runtimes publish and replay the same numbered stream (HOST req. 76).
+const EVENT_KEEP: usize = 256;
+const EVENT_PAGE: usize = 40;
+
+#[derive(Default)]
+struct EventLog(std::collections::VecDeque<(u64, SessionEvent)>);
+
+impl EventLog {
+    fn last(&self) -> u64 {
+        self.0.back().map_or(0, |(n, _)| *n)
+    }
+
+    fn emit(&mut self, tx: &broadcast::Sender<(u64, SessionEvent)>, event: SessionEvent) {
+        let item = (self.last() + 1, event);
+        if self.0.len() == EVENT_KEEP {
+            self.0.pop_front();
+        }
+        self.0.push_back(item.clone());
+        let _ = tx.send(item);
+    }
+
+    fn page(&self, after: u64, limit: usize) -> EventPage {
+        EventPage {
+            missed: self.0.front().is_some_and(|(n, _)| after < n - 1),
+            events: self
+                .0
+                .iter()
+                .filter(|(n, _)| *n > after)
+                .take(limit.clamp(1, EVENT_PAGE))
+                .cloned()
+                .collect(),
+        }
+    }
+}
+
 /// Starts sessions of one runtime (DESIGN 4.1).
 pub(crate) trait Runtime: Send + Sync + 'static {
     type Session: Control;
@@ -587,6 +622,10 @@ pub(crate) trait Control: Send + Sync + 'static {
     /// Interrupts the running turn; with `turn`, only while the turn running is still that one
     /// ([`running_turn`]), checked once the state is read back, right before the abort.
     fn interrupt(&self, turn: Option<i64>) -> impl Future<Output = Result<String, String>> + Send;
+    /// Ranked live suggestions when the runtime exposes OMP's RPC picker.
+    fn model_picker(&self, _limit: usize) -> impl Future<Output = Vec<model::PickerModel>> + Send {
+        std::future::ready(Vec::new())
+    }
     /// Resolves a selector against this session's OMP without changing its model or saved pin.
     fn resolve_model(
         &self,

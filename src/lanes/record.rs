@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use super::checks::{self, Signal};
 use crate::config::lanes::LaneSettings;
-use crate::config::session::THINKING;
+use crate::config::session::thinking_suffix;
 use crate::omp::transcript::model_selector;
 
 /// Words no lane key may be (LANE req. 3, COORD-48).
@@ -391,11 +391,7 @@ pub(crate) fn key_error(key: &str) -> Option<String> {
 /// One exact `provider/id`, optionally `:thinking` (LANE req. 14). Aliases, lists and wildcards are
 /// refused.
 pub(crate) fn model_error(model: &str) -> Option<String> {
-    let (base, thinking) = match model.rsplit_once(':') {
-        Some((b, t)) if THINKING.contains(&t) => (b, Some(t)),
-        _ => (model, None),
-    };
-    let _ = thinking;
+    let base = thinking_suffix(model).map_or(model, |(base, _)| base);
     if !model_selector(base) || base.contains(['*', ',', '?', '[']) || base.ends_with('/') {
         return Some(format!(
             "'{model}' is not one exact provider/model (aliases, lists and wildcards are refused)"
@@ -547,9 +543,9 @@ fn model(input: &OpenInput, settings: &LaneSettings) -> Result<(String, Option<S
     if let Some(e) = model_error(&model) {
         return Err(e);
     }
-    Ok(match model.rsplit_once(':') {
-        Some((b, t)) if THINKING.contains(&t) => (b.to_string(), Some(t.to_string())),
-        _ => (model, None),
+    Ok(match thinking_suffix(&model) {
+        Some((b, t)) => (b.to_string(), Some(t.to_string())),
+        None => (model, None),
     })
 }
 

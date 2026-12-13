@@ -1185,6 +1185,7 @@ mod tests {
         .await
         .unwrap();
         let out = |source: &str| RelayWrite::Outbox {
+            recall: None,
             relay: "discord".into(),
             room: "c".into(),
             source: source.into(),
@@ -1349,6 +1350,7 @@ mod tests {
         );
         store
             .relay(RelayWrite::Outbox {
+                recall: None,
                 relay: "discord".into(),
                 room: "restart".into(),
                 source: "201~restart".into(),

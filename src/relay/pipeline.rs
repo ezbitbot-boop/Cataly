@@ -35,7 +35,7 @@ use crate::store::Store;
 use crate::store::lead::SuperkitSource;
 use crate::store::relay::{
     Arrived, HandoffRow, OWED_WINDOW_MS, OwedReply, PartRow, QueueKey, QueueRow,
-    RESTART_RESULT_SUFFIX, RelayDone, RelayWrite, STOP_TARGET, SUPERKIT_TARGET, done_mark,
+    RESTART_RESULT_SUFFIX, Recall, RelayDone, RelayWrite, STOP_TARGET, SUPERKIT_TARGET, done_mark,
 };
 use crate::sys::latency::Latency;
 use crate::sys::{now_ms, secrets};
@@ -626,10 +626,13 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         files: Option<String>,
     ) -> Result<String, String> {
         let count = parts.len();
-        let posting = self
-            .core
-            .store_first_answer(h, parts, text, to, files)
+        self.core
+            .store_first_answer(&h, parts, text, to, files)
             .await?;
+        let posting = HandoffRow {
+            answer: "posting".into(),
+            ..h
+        };
         self.post_parts(&posting, &posting.message, true).await?;
         self.core.first_answer_outcome(&posting, count).await
     }
@@ -1202,27 +1205,24 @@ impl<T: Runtime> Core<T> {
         text
     }
 
-    /// Stores one owner message or lead reply for the earlier-conversation lookup when it is on
-    /// (DISC-IN req. 55-56); the space is the room's listed parent, else the room.
-    async fn remember(&self, room: &str, message: &str, who: &str, text: &str) {
-        let settings = self.config.borrow().context.clone();
-        if !settings.lookup {
-            return;
-        }
-        let (name, room_key) = (self.name, room.to_string());
-        let space = self
-            .store
-            .read(move |r| r.recall_space(name, &room_key))
-            .await
-            .unwrap_or_else(|_| room.to_string());
-        let write = RelayWrite::Recall {
-            relay: self.name.into(),
-            space,
-            who: who.into(),
-            conversation: room.into(),
-            message: message.into(),
+    /// Capture the lookup policy and mask the text before passing it to the writer.
+    fn recall(&self, message: String, text: &str) -> Option<Recall> {
+        let settings = &self.config.borrow().context;
+        settings.lookup.then(|| Recall {
+            message,
             text: context::stored(text),
             keep_ms: settings.lookup_days * 86_400_000,
+        })
+    }
+
+    async fn remember_owner(&self, inbound: &Inbound) {
+        let Some(entry) = self.recall(inbound.message.clone(), &inbound.text) else {
+            return;
+        };
+        let write = RelayWrite::Recall {
+            relay: self.name.into(),
+            room: inbound.room.clone(),
+            entry,
         };
         if let Err(e) = self.store.relay(write).await {
             log::warn("earlier conversation not stored", &[("error", &e)]);
@@ -1407,8 +1407,7 @@ impl<T: Runtime> Core<T> {
             return self.stop(row, inbound, read_at).await;
         }
         let mut text = self.spill(inbound, self.text_for(inbound).await);
-        self.remember(&inbound.room, &inbound.message, "owner", &inbound.text)
-            .await;
+        self.remember_owner(inbound).await;
         let request_id = self.request_id(&row.room, &row.message);
         let bounded = |text: &str| -> String {
             let mut units = 0;
@@ -2349,16 +2348,15 @@ impl<T: Runtime> Core<T> {
             .map_err(|e| e.to_string())
     }
 
-    /// The first answer stored in the outbox, so it is posted like an auto answer: `h` as it is
-    /// being posted.
+    /// Tool and automatic answers use the same outbox entry, nonces and history key.
     async fn store_first_answer(
         &self,
-        h: HandoffRow,
+        h: &HandoffRow,
         parts: Vec<super::text::SplitPart>,
         text: &str,
         to: Option<&str>,
         files: Option<String>,
-    ) -> Result<HandoffRow, String> {
+    ) -> Result<(), String> {
         if let Some(to) = to {
             let target = Target {
                 room: Some(to.to_string()),
@@ -2380,6 +2378,7 @@ impl<T: Runtime> Core<T> {
         self.stored_now(&h.message);
         self.store
             .relay(RelayWrite::Outbox {
+                recall: self.recall(format!("{}:answer", h.message), text),
                 relay: self.name.into(),
                 room: h.room.clone(),
                 source: h.message.clone(),
@@ -2389,14 +2388,7 @@ impl<T: Runtime> Core<T> {
             })
             .await
             .map_err(|e| e.to_string())?;
-        // Kept for the earlier-conversation lookup once the answer is stored, so a call repeated
-        // after a failed store keeps it once.
-        self.remember(&h.room, &format!("{}:answer", h.message), "lead", text)
-            .await;
-        Ok(HandoffRow {
-            answer: "posting".into(),
-            ..h
-        })
+        Ok(())
     }
 
     /// What came of the first answer to `posting`, `count` parts, once they were tried.
@@ -2495,6 +2487,7 @@ impl<T: Runtime> Core<T> {
                 .collect();
             self.store
                 .relay(RelayWrite::Outbox {
+                    recall: self.recall(format!("{}:answer{suffix}", h.message), text),
                     relay: self.name.into(),
                     room: h.room.clone(),
                     source: source.clone(),
@@ -2506,14 +2499,6 @@ impl<T: Runtime> Core<T> {
                 })
                 .await
                 .map_err(|e| e.to_string())?;
-            // Kept for the earlier-conversation lookup like the answer, once (DISC-IN req. 55).
-            self.remember(
-                &h.room,
-                &format!("{}:answer{suffix}", h.message),
-                "lead",
-                text,
-            )
-            .await;
         } else if stored.iter().all(|p| p.state == "confirmed") {
             return Ok(FollowUp::Posted(format!(
                 "this follow-up to {tag} is already posted: nothing posted again"
@@ -2615,31 +2600,7 @@ impl<T: Runtime> Core<T> {
         match reply {
             Reply::Answer { text, more, .. } => match self.relay.parts(&secrets::mask(&text)) {
                 Ok(parts) => {
-                    self.remember(&h.room, &format!("{}:answer", h.message), "lead", &text)
-                        .await;
-                    let parts = parts
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, p)| {
-                            (
-                                self.relay.nonce(&h.room, &h.message, i),
-                                p.text,
-                                p.newline_after,
-                            )
-                        })
-                        .collect();
-                    self.stored_now(&h.message);
-                    self.store
-                        .relay(RelayWrite::Outbox {
-                            relay: self.name.into(),
-                            room: h.room.clone(),
-                            source: h.message.clone(),
-                            parts,
-                            to: None,
-                            files: None,
-                        })
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    self.store_first_answer(h, parts, &text, None, None).await?;
                     self.store_later(h, &more).await?;
                 }
                 Err(why) => {
@@ -2728,13 +2689,6 @@ impl<T: Runtime> Core<T> {
                     continue;
                 }
             };
-            self.remember(
-                &h.room,
-                &format!("{}:answer:{turn}", h.message),
-                "lead",
-                text,
-            )
-            .await;
             let parts = (start..)
                 .zip(split)
                 .map(|(idx, p)| {
@@ -2749,6 +2703,7 @@ impl<T: Runtime> Core<T> {
             let count = i64::try_from(parts.len()).unwrap_or(i64::MAX);
             self.store
                 .relay(RelayWrite::Continue {
+                    recall: self.recall(format!("{}:answer:{turn}", h.message), text),
                     relay: self.name.into(),
                     room: h.room.clone(),
                     source: h.message.clone(),

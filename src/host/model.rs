@@ -5,6 +5,13 @@ use serde_json::{Map, Value, json};
 
 use super::dialogs::same_model;
 use crate::config::Language;
+use crate::config::session::thinking_suffix;
+
+/// A live picker entry. Efforts are display hints, never appended to literal catalog IDs.
+pub(crate) struct PickerModel {
+    pub(crate) selector: String,
+    pub(crate) thinking: Vec<String>,
+}
 
 /// The legacy bridge sends its own classification. Version 2 sends OMP's underlying facts.
 pub(crate) const VERSION: u64 = 1;
@@ -55,7 +62,7 @@ impl Selection<'_> {
         // it could discard part of an ID, silently unpin a route, or miss a configured auto mode.
         let colon_requires_proof = selector.rsplit_once(':').is_some_and(|(base, suffix)| {
             base.split_once('/').is_some_and(|(_, id)| id.contains(':'))
-                || suffix == "auto"
+                || matches!(suffix, "auto" | "persistent")
                 || !crate::config::session::THINKING.contains(&suffix)
         });
         if supports_change_proof
@@ -285,23 +292,17 @@ fn selector_effort<'a>(
         Some(route) => selector.strip_suffix(route)?.strip_suffix('@'),
         None => Some(selector),
     };
-    let effort = |selector: &'a str| {
-        let (base, level) = selector.rsplit_once(':')?;
-        crate::config::session::THINKING
-            .contains(&level)
-            .then_some((base, level))
-    };
     if let Some(base) = without_route(selector) {
         if matches(base) {
             return Some(SelectorEffort::Inherited);
         }
-        if let Some((base, level)) = effort(base)
+        if let Some((base, level)) = thinking_suffix(base)
             && matches(base)
         {
             return Some(SelectorEffort::Explicit(level));
         }
     }
-    let (base, level) = effort(selector)?;
+    let (base, level) = thinking_suffix(selector)?;
     (upstream.is_some() && without_route(base).is_some_and(matches))
         .then_some(SelectorEffort::Explicit(level))
 }
@@ -360,10 +361,7 @@ impl Resolution {
         if let Some(at) = name.find('@') {
             return name.get(at..).is_some_and(|tail| self.preserved_tail(tail));
         }
-        !changing
-            || !name
-                .rsplit_once(':')
-                .is_some_and(|(_, level)| crate::config::session::THINKING.contains(&level))
+        !changing || thinking_suffix(name).is_none()
     }
 
     fn selector_suffix<'a>(

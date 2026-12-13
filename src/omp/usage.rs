@@ -401,6 +401,19 @@ pub(crate) struct Lease {
     pub(crate) unknown: Vec<String>,
 }
 
+impl Lease {
+    /// Only a complete reply omitting the ID from both lists proves it free.
+    pub(crate) fn free(&self, id: &str) -> Option<bool> {
+        if self.held.iter().any(|h| h == id) {
+            Some(false)
+        } else if self.unknown.iter().any(|u| u == id) {
+            None
+        } else {
+            Some(true)
+        }
+    }
+}
+
 /// Parses `{held, unknown}` (verified against omp 19.1.1).
 pub(crate) fn parse_lease(bytes: &[u8]) -> Result<Lease, String> {
     let root: Value =
@@ -551,10 +564,7 @@ pub(crate) async fn lease_once(omp: &Path, ids: &[&str]) -> Result<Option<Lease>
 pub(crate) fn parse_default_model(bytes: &[u8]) -> Option<String> {
     let v: Value = serde_json::from_slice(bytes).ok()?;
     let model = v.get("value")?.get("default")?.as_str()?.trim();
-    let model = match model.rsplit_once(':') {
-        Some((m, level)) if crate::config::session::THINKING.contains(&level) => m,
-        _ => model,
-    };
+    let model = crate::config::session::thinking_suffix(model).map_or(model, |(base, _)| base);
     super::transcript::model_selector(model).then(|| model.to_string())
 }
 

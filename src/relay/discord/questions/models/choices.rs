@@ -68,7 +68,7 @@ impl<T: Runtime> Intake<T> {
             Place::Local => self.jobs.ctx().omp.path(),
             Place::Worker(_) => Some("omp".into()),
         };
-        let (lead, omp_models) = tokio::join!(
+        let (lead, omp_models, picker) = tokio::join!(
             async {
                 match &config.lead {
                     Some(lead) => configured_lead(session.as_ref(), lead).await.map(Some),
@@ -80,7 +80,8 @@ impl<T: Runtime> Intake<T> {
                     Some(omp) => model_suggestions(omp, &place, Path::new(&snapshot.cwd)).await,
                     None => Vec::new(),
                 }
-            }
+            },
+            session.model_picker(super::render::PICKER_MAX + 1)
         );
         let mut suggestions = Vec::new();
         match lead {
@@ -116,6 +117,6 @@ impl<T: Runtime> Intake<T> {
                 None
             }
         }));
-        Ok(ui::choices(&current, &suggestions, lang))
+        Ok(ui::choices(&current, &suggestions, &picker, lang))
     }
 }

@@ -16,7 +16,7 @@
 //!
 //! The state mutex is only ever held for synchronous updates, never across an await.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -72,8 +72,6 @@ const LOST_AFTER: Duration = Duration::from_secs(45);
 const BRIDGE_TEXT_MAX: usize = 64 * 1024;
 /// Largest delivery (HOST req. 50).
 const TEXT_MAX: usize = 256 * 1024;
-/// Kept events (HOST req. 76).
-const EVENT_KEEP: usize = 256;
 const MESSAGE_CUT: usize = 1536;
 
 /// How the hub opens terminal sessions.
@@ -386,8 +384,7 @@ struct State {
     wake_written: Option<std::time::Instant>,
     pending: HashMap<u64, oneshot::Sender<Value>>,
     next: u64,
-    seq: u64,
-    log: VecDeque<(u64, SessionEvent)>,
+    log: super::EventLog,
     updated_ms: i64,
     attached: Option<oneshot::Sender<()>>,
 }
@@ -563,7 +560,7 @@ impl Port {
                 last_event: 0,
             }))
             .0,
-            events: broadcast::channel(EVENT_KEEP).0,
+            events: broadcast::channel(super::EVENT_KEEP).0,
             busy: AtomicBool::new(false),
             settling: AtomicBool::new(false),
             block: tokio::sync::Mutex::new(None),
@@ -650,18 +647,13 @@ impl Port {
             recent: st.ring.recent(),
             view: self.view,
             stop: st.stop.clone(),
-            last_event: st.seq,
+            last_event: st.log.last(),
         };
         self.snapshot.send_replace(Arc::new(snapshot));
     }
 
     fn emit(&self, st: &mut State, event: SessionEvent) {
-        st.seq += 1;
-        st.log.push_back((st.seq, event.clone()));
-        while st.log.len() > EVENT_KEEP {
-            st.log.pop_front();
-        }
-        let _ = self.events.send((st.seq, event));
+        st.log.emit(&self.events, event);
     }
 
     fn notice(st: &mut State, text: String) {
@@ -1399,18 +1391,7 @@ impl Control for Session {
     }
 
     fn events_after(&self, after: u64, limit: usize) -> EventPage {
-        let st = self.port.lock();
-        let oldest = st.log.front().map_or(st.seq + 1, |(n, _)| *n);
-        EventPage {
-            missed: after + 1 < oldest,
-            events: st
-                .log
-                .iter()
-                .filter(|(n, _)| *n > after)
-                .take(limit.clamp(1, super::headless::EVENT_PAGE))
-                .cloned()
-                .collect(),
-        }
+        self.port.lock().log.page(after, limit)
     }
 
     fn alive(&self) -> bool {
