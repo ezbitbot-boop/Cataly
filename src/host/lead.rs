@@ -2533,7 +2533,13 @@ impl<R: Runtime> Lead<R> {
         };
         let handle = session.snapshot().handle.clone();
         self.closing.store(true, Ordering::Release);
-        match tokio::time::timeout(STOP_BUDGET, session.close(true)).await {
+        // As for sleep and rollover, let an in-flight delivery release the session's
+        // change guard before closing it. The wait shares the shutdown budget.
+        let close = async {
+            let _flush = self.flushing.lock().await;
+            session.close(true).await
+        };
+        match tokio::time::timeout(STOP_BUDGET, close).await {
             Ok(Ok(record)) => {
                 self.update(SessionUpdate {
                     handle,
