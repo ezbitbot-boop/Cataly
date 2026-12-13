@@ -350,29 +350,25 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           target: ${{ matrix.target }}
+      - name: Restore stock OMP
+        id: omp_cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/omp/omp-${{ matrix.target }}${{ matrix.exe }}
+          key: stock-omp-v1-${{ matrix.target }}-${{ matrix.omp }}
       - name: Install stock OMP, checked against SHA256SUMS.txt
-        shell: bash
+        id: install_omp
         env:
-          GH_TOKEN: ${{ github.token }}
           TAG: ${{ matrix.omp }}
-        run: |
-          set -euo pipefail
-          asset="omp-${{ matrix.target }}${{ matrix.exe }}"
-          dir="$RUNNER_TEMP/omp"
-          if [ "$RUNNER_OS" = Windows ]; then dir="$(cygpath -u "$dir")"; fi
-          mkdir -p "$dir"
-          echo "OMP release: $TAG"
-          gh release download "$TAG" --repo can1357/oh-my-pi --dir "$dir" \
-            --pattern "$asset" --pattern SHA256SUMS.txt
-          cd "$dir"
-          # Match the exact stock asset name and require one digest. Normalize CRLF for sha256sum.
-          awk -v asset="$asset" '{ sub(/\r$/, ""); if ($2 == asset || $2 == "*" asset) print }' SHA256SUMS.txt > expected.txt
-          test "$(wc -l < expected.txt)" -eq 1
-          if command -v sha256sum > /dev/null; then sha256sum -c expected.txt; else shasum -a 256 -c expected.txt; fi
-          chmod 755 "$asset"
-          "./$asset" --version
-          if [ "$RUNNER_OS" = Windows ]; then dir="$(pwd -W)"; fi
-          printf 'CATALY_CONTRACT_OMP_PATH=%s/%s\n' "$dir" "$asset" >> "$GITHUB_ENV"
+          ASSET: omp-${{ matrix.target }}${{ matrix.exe }}
+        run: bash scripts/ci-omp.sh
+      # PRs read the default branch's cache instead of saving a copy per PR.
+      - name: Cache verified stock OMP
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.omp_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/omp/omp-${{ matrix.target }}${{ matrix.exe }}
+          key: ${{ steps.omp_cache.outputs.cache-primary-key }}
       # Every contract binary (`contract*`), in release as they are run by hand; one failing binary
       # does not hide the others.
       - name: Contract tests
@@ -380,7 +376,7 @@ jobs:
           CATALY_CONTRACT_OMP: "1"
         run: cargo test --locked --release --no-fail-fast --test 'contract*' -- --nocapture
       - name: Verify a Discord reply after native Windows model selection
-        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        if: ${{ !cancelled() && steps.install_omp.outcome == 'success' && runner.os == 'Windows' }}
         env:
           CATALY_CONTRACT_OMP: "1"
         run: >-
@@ -389,7 +385,7 @@ jobs:
       # The lead's sleep against stock OMP needs a 4 s idle time, which only a debug hub takes
       # (`CATALY_IDLE_SLEEP`); release keeps the 5-minute minimum, too slow for five cycles here.
       - name: Contract test of the lead's sleep (debug)
-        if: success() || failure()
+        if: ${{ !cancelled() && steps.install_omp.outcome == 'success' }}
         env:
           CATALY_CONTRACT_OMP: "1"
         run: >-
