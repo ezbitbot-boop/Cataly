@@ -1132,11 +1132,10 @@ impl Session {
         }
     }
 
-    async fn handshake(
+    async fn initial_state(
         &self,
-        spec: &StartSpec,
         deadline: tokio::time::Instant,
-    ) -> Result<Started, BindFailure> {
+    ) -> Result<ReadState, BindFailure> {
         let inner = &self.inner;
         let call = |kind, fields: &[(&str, Value)]| {
             inner.rpc.call(
@@ -1175,6 +1174,16 @@ impl Session {
                 "OMP reported a transcript path that is not absolute".into(),
             ));
         }
+        Ok(first)
+    }
+
+    async fn handshake(
+        &self,
+        spec: &StartSpec,
+        deadline: tokio::time::Instant,
+    ) -> Result<Started, BindFailure> {
+        let inner = &self.inner;
+        let first = self.initial_state(deadline).await?;
         // A worker's session file is recorded with its worker; the worker resolved its paths.
         let reported_file = inner.recorded(&first.session_file);
         if let (Some(expected), Target::Resume(file)) = (&spec.expected_id, &spec.target) {

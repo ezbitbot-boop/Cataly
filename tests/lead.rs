@@ -2237,7 +2237,7 @@ fn a_resume_that_exits_before_bridge_proof_keeps_the_queue_and_anchor() {
         first["session"]["session_id"]
     );
     assert_eq!(user_entries(file, "BEFORE-PROOF"), 0);
-    assert!(told(&w.hub, "chat.slow").is_empty());
+    assert_eq!(told(&w.hub, "chat.slow"), Vec::<Value>::new());
     w.hub.fixture("omp", "no-bridge", None);
     assert!(w.hub.cli(&["chat", "start"]).status.success());
     let back = live(&w.hub, &Value::Null);

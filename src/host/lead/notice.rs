@@ -477,23 +477,11 @@ async fn one(env: &Env, notice: Notice) -> Result<(), String> {
             session,
             pending,
         } => {
-            if pending.strong_count() == 0 {
-                return Ok(());
-            }
             let active = episode
                 .as_ref()
                 .filter(|e| e.state == "active" && session.as_deref() == Some(&e.session_id));
-            let key = active.map_or_else(
-                || format!("attempt:{handle}"),
-                |e| format!("episode:{}:{}", e.session_id, e.started_ms),
-            );
-            if said == Some(key.as_str()) {
+            if !claim_slow_notice(env, &handle, active, said, &pending).await? {
                 return Ok(());
-            }
-            remember(env, SLOW, Some(key)).await?;
-            if pending.strong_count() == 0 {
-                // A later retry in this episode still deserves its own first notice.
-                return remember(env, SLOW, None).await;
             }
             let attempt = active.map_or(1, |e| e.retries.saturating_add(1));
             let text = slow_text(language, session.as_deref(), attempt);
@@ -544,6 +532,29 @@ async fn one(env: &Env, notice: Notice) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+async fn claim_slow_notice(
+    env: &Env,
+    handle: &str,
+    active: Option<&Episode>,
+    said: Option<&str>,
+    pending: &std::sync::Weak<()>,
+) -> Result<bool, String> {
+    let key = active.map_or_else(
+        || format!("attempt:{handle}"),
+        |e| format!("episode:{}:{}", e.session_id, e.started_ms),
+    );
+    if pending.strong_count() == 0 || said == Some(key.as_str()) {
+        return Ok(false);
+    }
+    remember(env, SLOW, Some(key)).await?;
+    if pending.strong_count() == 0 {
+        // A later retry in this episode still deserves its own first notice.
+        remember(env, SLOW, None).await?;
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// Records what was told before it is said: a crash in between loses one notice, never repeats one.
