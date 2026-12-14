@@ -13,7 +13,7 @@ pub(super) fn parse(
     destinations: &BTreeMap<String, Destination>,
 ) -> Option<String> {
     let mut d = root.table(errors, "decisions")?;
-    let destination = match d.string(errors, "destination") {
+    let destination = match d.string(errors, "destination").map(str::trim) {
         None | Some("") => None,
         Some(name) if matches!(destinations.get(name), Some(Destination::Discord { .. })) => {
             Some(name.to_string())
@@ -46,8 +46,14 @@ mod tests {
         assert_eq!(config::parse(ROOM).unwrap().decisions, None);
         let on = config::parse(&format!("{ROOM}[decisions]\ndestination = \"decisions\"\n"));
         assert_eq!(on.unwrap().decisions.as_deref(), Some("decisions"));
+        let trimmed = config::parse(&format!(
+            "{ROOM}[decisions]\ndestination = \" decisions \"\n"
+        ));
+        assert_eq!(trimmed.unwrap().decisions.as_deref(), Some("decisions"));
         let off = config::parse(&format!("{ROOM}[decisions]\ndestination = \"\"\n"));
         assert_eq!(off.unwrap().decisions, None);
+        let blank = config::parse(&format!("{ROOM}[decisions]\ndestination = \"   \"\n"));
+        assert_eq!(blank.unwrap().decisions, None);
         let telegram = "[destinations.tg]\nkind = \"telegram\"\nchat = 5\n\
                         [decisions]\ndestination = \"tg\"\n";
         let errors = config::parse(telegram).unwrap_err();
