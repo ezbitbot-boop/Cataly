@@ -40,6 +40,42 @@ fn remove_tree(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Back-off delays (total ~9.76 s) for lingering Windows handles during test directory teardown.
+#[cfg(test)]
+#[cfg_attr(not(windows), allow(dead_code))]
+const WINDOWS_CLEANUP_RETRY_MS: [u64; 10] = [20, 40, 80, 160, 320, 640, 1000, 1500, 2500, 3500];
+
+/// Windows error codes (`ERROR_ACCESS_DENIED`, `ERROR_SHARING_VIOLATION`, `ERROR_DIR_NOT_EMPTY`)
+/// observed while a terminating child process or delete-pending handle drains from a directory tree.
+#[cfg(test)]
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_transient_windows_cleanup_error(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(5 | 32 | 145))
+}
+
+#[cfg(test)]
+#[cfg_attr(not(windows), allow(dead_code))]
+fn retry_transient_cleanup<R, S>(
+    initial: std::io::Result<()>,
+    delays_ms: &[u64],
+    mut remove: R,
+    mut sleep: S,
+) -> std::io::Result<()>
+where
+    R: FnMut() -> std::io::Result<()>,
+    S: FnMut(u64),
+{
+    let mut result = initial;
+    for &ms in delays_ms {
+        if !matches!(&result, Err(e) if is_transient_windows_cleanup_error(e)) {
+            break;
+        }
+        sleep(ms);
+        result = remove();
+    }
+    result
+}
+
 /// Removes a test's directory once the test is done with it and every process it started has
 /// stopped. A failed test's directory stays when `CATALY_TEST_KEEP=1`, and its path is printed. A
 /// directory that cannot be removed fails a test that passed, so none is left behind unnoticed.
@@ -51,25 +87,102 @@ pub(crate) fn release(dir: &Path) {
         return;
     }
     let result = remove_tree(dir);
-    // Even after the Windows job is empty, a delete-pending file can briefly
-    // deny access or sharing. Only test cleanup waits for those handles.
+    // Even after the Windows job is empty, a delete-pending file or directory can briefly
+    // deny access, sharing, or non-empty removal. Only test cleanup waits for those handles.
     #[cfg(windows)]
-    let result = {
-        let mut result = result;
-        for ms in [20, 40, 80, 160, 320, 640] {
-            if !matches!(&result, Err(e) if matches!(e.raw_os_error(), Some(5 | 32))) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(ms));
-            result = remove_tree(dir);
-        }
-        result
-    };
+    let result = retry_transient_cleanup(
+        result,
+        &WINDOWS_CLEANUP_RETRY_MS,
+        || remove_tree(dir),
+        |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
+    );
     if let Err(e) = result {
         if failed {
             eprintln!("test directory left behind: {}: {e}", dir.display());
         } else {
             panic!("test directory left behind: {}: {e}", dir.display());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os_err(code: i32) -> std::io::Result<()> {
+        Err(std::io::Error::from_raw_os_error(code))
+    }
+
+    #[test]
+    fn clean_first_try_sleeps_zero_times() {
+        let mut slept = Vec::new();
+        let mut calls = 0;
+        let out = retry_transient_cleanup(
+            Ok(()),
+            &WINDOWS_CLEANUP_RETRY_MS,
+            || {
+                calls += 1;
+                Ok(())
+            },
+            |ms| slept.push(ms),
+        );
+        assert!(out.is_ok());
+        assert_eq!(calls, 0);
+        assert_eq!(slept, Vec::<u64>::new());
+    }
+
+    #[test]
+    fn retries_and_recovers_from_windows_transient_errors() {
+        for code in [5, 32, 145] {
+            let mut slept = Vec::new();
+            let mut remaining_failures = 2;
+            let out = retry_transient_cleanup(
+                os_err(code),
+                &WINDOWS_CLEANUP_RETRY_MS,
+                || {
+                    if remaining_failures > 0 {
+                        remaining_failures -= 1;
+                        os_err(code)
+                    } else {
+                        Ok(())
+                    }
+                },
+                |ms| slept.push(ms),
+            );
+            assert!(out.is_ok(), "code {code} should recover: {out:?}");
+            assert_eq!(slept, vec![20, 40, 80]);
+        }
+    }
+
+    #[test]
+    fn stops_immediately_on_non_transient_error() {
+        let mut slept = Vec::new();
+        let mut calls = 0;
+        let out = retry_transient_cleanup(
+            os_err(2),
+            &WINDOWS_CLEANUP_RETRY_MS,
+            || {
+                calls += 1;
+                Ok(())
+            },
+            |ms| slept.push(ms),
+        );
+        assert_eq!(out.err().and_then(|e| e.raw_os_error()), Some(2));
+        assert_eq!(calls, 0);
+        assert_eq!(slept, Vec::<u64>::new());
+    }
+
+    #[test]
+    fn returns_last_error_after_exhausting_budget() {
+        let mut slept = Vec::new();
+        let out = retry_transient_cleanup(
+            os_err(5),
+            &WINDOWS_CLEANUP_RETRY_MS,
+            || os_err(145),
+            |ms| slept.push(ms),
+        );
+        assert_eq!(out.err().and_then(|e| e.raw_os_error()), Some(145));
+        assert_eq!(slept.as_slice(), WINDOWS_CLEANUP_RETRY_MS.as_slice());
+        assert_eq!(slept.iter().sum::<u64>(), 9_760);
     }
 }
