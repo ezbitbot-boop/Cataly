@@ -65,3 +65,30 @@ async fn only_acknowledged_reaped_attempts_are_forgotten() {
     link.mux.close();
     assert_eq!(serving.await.unwrap(), crate::cli::exit::OK);
 }
+
+#[tokio::test]
+async fn concurrent_forget_on_reaped_attempt_is_idempotent() {
+    let root = crate::sys::fs::tests::scratch("worker-forget-raced");
+    let (link, serving) = served(&root);
+    let cwd = root.display().to_string();
+    let argv = vec!["omp".into(), "-c".into(), "exec cat >/dev/null".into()];
+    let mut raced = link
+        .spawn(&argv, &cwd, &[], "raced", None, None)
+        .await
+        .unwrap();
+    raced.stream.shutdown().await.unwrap();
+    assert!(matches!(
+        raced.exit.wait().await,
+        AttemptState::Reaped { .. }
+    ));
+
+    let attempts = super::attempt::Attempts::new(&root);
+    let (first, second) = tokio::join!(attempts.forget("raced"), attempts.forget("raced"));
+    assert_eq!(first, Ok(()));
+    assert_eq!(second, Ok(()));
+    assert_eq!(attempts.forget("raced").await, Ok(()));
+    assert!(!root.join("attempts/raced.json").exists());
+
+    link.mux.close();
+    assert_eq!(serving.await.unwrap(), crate::cli::exit::OK);
+}
