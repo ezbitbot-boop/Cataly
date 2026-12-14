@@ -154,6 +154,14 @@ pub(crate) enum Arrived {
     Full,
 }
 
+/// Optional, masked earlier-conversation text for one message or answer.
+#[derive(Debug, Clone)]
+pub(crate) struct Recall {
+    pub(crate) message: String,
+    pub(crate) text: String,
+    pub(crate) keep_ms: i64,
+}
+
 /// Every relay mutation.
 #[derive(Debug, Clone)]
 pub(crate) enum RelayWrite {
@@ -261,6 +269,7 @@ pub(crate) enum RelayWrite {
     /// `to` names the room the parts go to, stored as the first part's destination until a post
     /// pins one; `files` go with the last part.
     Outbox {
+        recall: Option<Recall>,
         relay: String,
         room: String,
         source: String,
@@ -272,6 +281,7 @@ pub(crate) enum RelayWrite {
     /// of the turns before it; nothing when that turn is stored already or the earlier ones are
     /// not. Its hand-off is posting again until they are posted.
     Continue {
+        recall: Option<Recall>,
         relay: String,
         room: String,
         source: String,
@@ -328,16 +338,11 @@ pub(crate) enum RelayWrite {
     },
     /// Replaces the relay's state document (Telegram's offset, batch time and guard).
     State { relay: String, doc: String },
-    /// Stores one earlier-conversation row and deletes the space's rows older than `keep_ms`
-    /// (DISC-IN req. 55-56); the text is already masked and cut.
+    /// Owner messages have no outbox. Answers carry their recall with the parts instead.
     Recall {
         relay: String,
-        space: String,
-        who: String,
-        conversation: String,
-        message: String,
-        text: String,
-        keep_ms: i64,
+        room: String,
+        entry: Recall,
     },
 }
 
@@ -371,6 +376,57 @@ pub(crate) struct RecallRow {
     pub(crate) text: String,
 }
 
+/// The listed parent of the room, or the room itself, in the same transaction as the write.
+fn recall_space(db: &rusqlite::Connection, relay: &str, room: &str) -> rusqlite::Result<String> {
+    db.query_row(
+        "SELECT COALESCE((SELECT parent FROM positions WHERE relay = ?1 AND room = ?2), ?2)",
+        params![relay, room],
+        |r| r.get(0),
+    )
+}
+
+impl Recall {
+    fn store(
+        &self,
+        tx: &Transaction<'_>,
+        relay: &str,
+        room: &str,
+        who: &str,
+        now: i64,
+    ) -> rusqlite::Result<()> {
+        let space = recall_space(tx, relay, room)?;
+        tx.execute(
+            "DELETE FROM recall WHERE relay = ?1 AND space = ?2 AND at_ms < ?3",
+            params![relay, space, now - self.keep_ms],
+        )?;
+        tx.execute(
+            "INSERT INTO recall (relay, space, at_ms, who, conversation, message, text) \
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 WHERE NOT EXISTS (\
+                 SELECT 1 FROM recall WHERE relay = ?1 AND space = ?2 AND who = ?4 \
+                 AND conversation = ?5 AND message = ?6)",
+            params![relay, space, now, who, room, self.message, self.text],
+        )?;
+        Ok(())
+    }
+
+    /// A failed optional lookup write must not undo the durable answer. A lost transaction
+    /// still fails the request: rolling back to the savepoint must itself succeed.
+    fn answer(
+        &self,
+        tx: &Transaction<'_>,
+        relay: &str,
+        room: &str,
+        now: i64,
+    ) -> rusqlite::Result<()> {
+        tx.execute_batch("SAVEPOINT answer_recall")?;
+        if let Err(e) = self.store(tx, relay, room, "lead", now) {
+            tx.execute_batch("ROLLBACK TO answer_recall")?;
+            crate::log::warn("earlier conversation not stored", &[("error", &e)]);
+        }
+        tx.execute_batch("RELEASE answer_recall")
+    }
+}
+
 fn write_state(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite::Result<RelayDone> {
     match change {
         RelayWrite::State { relay, doc } => {
@@ -380,24 +436,8 @@ fn write_state(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite:
                 params![relay, doc, now],
             )?;
         }
-        RelayWrite::Recall {
-            relay,
-            space,
-            who,
-            conversation,
-            message,
-            text,
-            keep_ms,
-        } => {
-            tx.execute(
-                "DELETE FROM recall WHERE relay = ?1 AND space = ?2 AND at_ms < ?3",
-                params![relay, space, now - keep_ms],
-            )?;
-            tx.execute(
-                "INSERT INTO recall (relay, space, at_ms, who, conversation, message, text) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![relay, space, now, who, conversation, message, text],
-            )?;
+        RelayWrite::Recall { relay, room, entry } => {
+            entry.store(tx, relay, room, "owner", now)?;
         }
         _ => {}
     }
@@ -832,6 +872,7 @@ fn write_superkit(
             write_replies(
                 tx,
                 &RelayWrite::Outbox {
+                    recall: None,
                     relay: relay.clone(),
                     room: room.clone(),
                     source: message.clone(),
@@ -1040,6 +1081,7 @@ fn write_replies(
 ) -> rusqlite::Result<RelayDone> {
     match change {
         RelayWrite::Outbox {
+            recall,
             relay,
             room,
             source,
@@ -1077,6 +1119,9 @@ fn write_replies(
                         files.as_ref().filter(|_| idx + 1 == parts.len()),
                         newline_after,
                     ])?;
+                }
+                if let Some(entry) = recall.as_ref().filter(|_| !parts.is_empty()) {
+                    entry.answer(tx, relay, room, now)?;
                 }
             }
             // A late answer to a request let go with nothing stored is its answer all the same.
@@ -1130,6 +1175,25 @@ fn write_replies(
         }
         _ => Ok(RelayDone::Done),
     }
+}
+
+/// Only a new turn immediately after the stored parts can extend an open answer.
+fn can_continue(
+    tx: &Transaction<'_>,
+    relay: &str,
+    room: &str,
+    source: &str,
+    turn: i64,
+    start: i64,
+) -> rusqlite::Result<bool> {
+    let (last_idx, last_turn, open): (Option<i64>, Option<i64>, bool) = tx.query_row(
+        "SELECT MAX(idx), MAX(turn), EXISTS (SELECT 1 FROM handoffs WHERE relay = ?1 \
+         AND room = ?2 AND message = ?3 AND answer IN ('posting', 'posted', 'abandoned')) \
+         FROM outbox_parts WHERE relay = ?1 AND room = ?2 AND source = ?3",
+        params![relay, room, source],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    Ok(open && last_turn.is_some_and(|t| t < turn) && last_idx == start.checked_sub(1))
 }
 
 fn write_marks(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite::Result<RelayDone> {
@@ -1190,6 +1254,7 @@ fn write_marks(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite:
             Ok(RelayDone::Done)
         }
         RelayWrite::Continue {
+            recall,
             relay,
             room,
             source,
@@ -1197,14 +1262,7 @@ fn write_marks(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite:
             start,
             parts,
         } => {
-            let (last_idx, last_turn, open): (Option<i64>, Option<i64>, bool) = tx.query_row(
-                "SELECT MAX(idx), MAX(turn), EXISTS (SELECT 1 FROM handoffs WHERE relay = ?1 \
-                 AND room = ?2 AND message = ?3 AND answer IN ('posting', 'posted', 'abandoned')) \
-                 FROM outbox_parts WHERE relay = ?1 AND room = ?2 AND source = ?3",
-                params![relay, room, source],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?;
-            if !open || last_turn.is_none_or(|t| t >= *turn) || last_idx != Some(start - 1) {
+            if parts.is_empty() || !can_continue(tx, relay, room, source, *turn, *start)? {
                 return Ok(RelayDone::Done);
             }
             for (i, (nonce, text, newline_after)) in parts.iter().enumerate() {
@@ -1224,6 +1282,9 @@ fn write_marks(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite:
                         newline_after,
                     ],
                 )?;
+            }
+            if let Some(entry) = recall {
+                entry.answer(tx, relay, room, now)?;
             }
             tx.execute(
                 "UPDATE handoffs SET answer = 'posting', updated_ms = ?4 WHERE relay = ?1 AND room = ?2 \
@@ -1245,14 +1306,12 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
          json_extract(doc, '$.relay') || ':' || json_extract(doc, '$.room') || '/' || \
          json_extract(doc, '$.message') END END FROM coord WHERE kind IN (?2, ?3))";
     let old = now - KEEP_MS;
-    // A lane answers in its own thread, so a lane hand-off's answer stays 'waiting'. A hand-off
-    // a timer or promise answers stays while the watch lasts, with its answer's parts (where
-    // the answer went), so the follow-up can be posted there.
+    // An ordinary work-thread hand-off stays 'waiting'. In contrast, every 'posting'
+    // hand-off (including a category reply) still owns an outbox that must be resumed.
     tx.execute(
         &format!(
             "{WATCHED} DELETE FROM handoffs AS h WHERE h.updated_ms < ?1 AND h.state = 'delivered' \
-             AND (h.target <> ?4 OR h.answer NOT IN ('waiting', 'posting')) \
-             AND (h.target <> ?6 OR h.answer <> 'posting') \
+             AND h.answer <> 'posting' AND (h.target <> ?4 OR h.answer <> 'waiting') \
              AND NOT EXISTS (SELECT 1 FROM arrival_queue q \
              WHERE q.relay = h.relay AND q.room = h.room AND q.message = h.message) \
              AND NOT EXISTS (SELECT 1 FROM outbox_parts p WHERE p.relay = h.relay AND p.room = h.room \
@@ -1267,8 +1326,7 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
             super::coord::TIMER,
             super::coord::PROMISE,
             inbox::LEAD,
-            RESTART_RESULT_SUFFIX,
-            SUPERKIT_TARGET
+            RESTART_RESULT_SUFFIX
         ],
     )?;
     tx.execute(
@@ -1289,6 +1347,7 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
         ],
     )?;
     super::promise::maintain(tx, old)?;
+    lead::prune_answer_bounds(tx)?;
     tx.execute("DELETE FROM read_marks WHERE at_ms < ?1", [old])?;
     tx.execute(
         &format!(
@@ -1434,15 +1493,6 @@ impl Reads {
             .optional()
     }
 
-    /// The earlier-conversation space of one room: its listed parent, else the room itself.
-    pub(crate) fn recall_space(&self, relay: &str, room: &str) -> rusqlite::Result<String> {
-        self.0.query_row(
-            "SELECT COALESCE((SELECT parent FROM positions WHERE relay = ?1 AND room = ?2), ?2)",
-            params![relay, room],
-            |r| r.get(0),
-        )
-    }
-
     /// The newest `limit` earlier-conversation rows of a space since `since_ms`, newest first.
     pub(crate) fn recall(
         &self,
@@ -1547,37 +1597,45 @@ impl Reads {
     /// answers in its own thread, so its hand-offs never get a lead answer. One in doubt counts
     /// only while an answer the lead gave to it is being posted.
     pub(crate) fn answers_open(&self, relay: &str) -> rusqlite::Result<Vec<HandoffRow>> {
-        self.answers_open_for(relay, inbox::LEAD, None)
-    }
-
-    /// [`Self::answers_open`] for the answerer `target` (the lead, or a work session a category
-    /// hands its messages to), leaving out the requests in room `except` (a work session's own
-    /// thread, whose messages its turn's words answer).
-    pub(crate) fn answers_open_for(
-        &self,
-        relay: &str,
-        target: &str,
-        except: Option<&str>,
-    ) -> rusqlite::Result<Vec<HandoffRow>> {
         let mut stmt = self.0.prepare(&format!(
-            "SELECT {HANDOFF_COLUMNS} FROM handoffs h WHERE relay = ?1 AND target = ?2 \
-             AND (?3 IS NULL OR room <> ?3) AND {OPEN_ANSWER} \
+            "SELECT {HANDOFF_COLUMNS} FROM handoffs h WHERE relay = ?1 AND target = ?2 AND {OPEN_ANSWER} \
              ORDER BY created_ms, seq"
         ))?;
-        stmt.query_map(params![relay, target, except], handoff_from_row)?
+        stmt.query_map(params![relay, inbox::LEAD], handoff_from_row)?
             .collect()
     }
 
-    /// Work sessions with an open reply outside their own thread. Ordinary thread hand-offs
-    /// also stay `waiting`, but the work session itself posts those words. A session with no
-    /// thread can still answer a category.
-    pub(crate) fn answering_work(&self, relay: &str) -> rusqlite::Result<Vec<String>> {
+    /// An external reply can have finished posting before the lane watch sees the turn end.
+    /// Keep completed hand-offs from this turn, not every reply retained for a week.
+    pub(crate) fn has_external_handoff(
+        &self,
+        relay: &str,
+        target: &str,
+        own: Option<&str>,
+        after: i64,
+    ) -> rusqlite::Result<bool> {
+        self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM handoffs WHERE relay = ?1 AND target = ?2 \
+             AND room IS NOT ?3 AND (answer IN ('waiting', 'posting') OR updated_ms >= ?4))",
+            params![relay, target, own, after],
+            |r| r.get(0),
+        )
+    }
+
+    /// Read all category requests together. A stored reply can outlive the work session;
+    /// an ordinary thread hand-off stays `waiting` but is not a category request.
+    pub(crate) fn work_answers_open(&self, relay: &str) -> rusqlite::Result<Vec<HandoffRow>> {
         let mut stmt = self.0.prepare(&format!(
-            "SELECT DISTINCT h.target FROM handoffs h JOIN lanes l ON l.key = h.target \
-             WHERE h.relay = ?1 AND {OPEN_ANSWER} \
-             AND l.state <> 'closed' AND l.thread IS NOT (?1 || ':' || h.room)"
+            "SELECT {HANDOFF_COLUMNS} FROM handoffs h WHERE relay = ?1 AND {OPEN_ANSWER} \
+             AND target NOT IN (?2, ?3) AND (answer = 'posting' OR EXISTS (\
+                 SELECT 1 FROM lanes l WHERE l.key = h.target AND l.thread IS NOT (?1 || ':' || h.room))) \
+             ORDER BY created_ms, seq"
         ))?;
-        stmt.query_map([relay], |r| r.get(0))?.collect()
+        stmt.query_map(
+            params![relay, inbox::LEAD, SUPERKIT_TARGET],
+            handoff_from_row,
+        )?
+        .collect()
     }
 
     /// The answers being posted, of every answerer, oldest request first.
@@ -1591,24 +1649,21 @@ impl Reads {
             .collect()
     }
 
-    /// The newest hand-off to `target` with an answer stored, leaving out the requests in room
-    /// `except` ([`Self::answers_open_for`]): only the last request's turns can still go on, as
-    /// the next input ends them.
+    /// The newest hand-off to `target` with an answer stored: only the last request's turns can
+    /// still go on, as the next input ends them.
     pub(crate) fn answer_newest(
         &self,
         relay: &str,
         target: &str,
-        except: Option<&str>,
     ) -> rusqlite::Result<Option<HandoffRow>> {
         self.0
             .query_row(
                 &format!(
                     "SELECT {HANDOFF_COLUMNS} FROM handoffs WHERE relay = ?1 AND target = ?2 \
-                     AND (?3 IS NULL OR room <> ?3) \
                      AND answer IN ('posting', 'posted', 'abandoned') AND state IN ('handed', 'delivered') \
                      ORDER BY created_ms DESC, seq DESC LIMIT 1"
                 ),
-                params![relay, target, except],
+                params![relay, target],
                 handoff_from_row,
             )
             .optional()
@@ -1865,7 +1920,7 @@ mod tests {
         ] {
             assert_eq!(
                 store
-                    .read(move |r| r.recall_space(relay, room))
+                    .read(move |r| recall_space(&r.0, relay, room))
                     .await
                     .unwrap(),
                 expected
@@ -2003,6 +2058,7 @@ mod tests {
         let (store, _writer, _dir) = open_temp("part-retry");
         store
             .relay(RelayWrite::Outbox {
+                recall: None,
                 relay: "discord".into(),
                 room: "c".into(),
                 source: "12".into(),
@@ -2054,6 +2110,7 @@ mod tests {
         .await
         .unwrap();
         r(RelayWrite::Outbox {
+            recall: None,
             relay: "discord".into(),
             room: "c".into(),
             source: "12".into(),
@@ -2131,6 +2188,7 @@ mod tests {
         .await
         .unwrap();
         let later = |turn, start| RelayWrite::Continue {
+            recall: None,
             relay: "discord".into(),
             room: "c".into(),
             source: "12".into(),
@@ -2141,6 +2199,7 @@ mod tests {
         // Nothing before the answer is stored.
         r(later(1, 0)).await.unwrap();
         r(RelayWrite::Outbox {
+            recall: None,
             relay: "discord".into(),
             room: "c".into(),
             source: "12".into(),

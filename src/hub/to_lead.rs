@@ -318,7 +318,7 @@ pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Res
             let to_lead = routed(e, false)
                 || (some_threads
                     && e.kind == EventKind::LaneAlert.name()
-                    && hub.lanes.cataly_takes_lane(&e.subject).await);
+                    && hub.lanes.cataly_takes_lane(&e.subject).await?);
             if !to_lead {
                 continue;
             }

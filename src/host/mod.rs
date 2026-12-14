@@ -61,6 +61,7 @@ pub(crate) async fn note_process_start(store: &crate::store::Store, target: &Tar
     if crate::worker::split_remote(file).is_some() {
         return;
     }
+    let _recording = store.recording_turn(&file.display().to_string());
     let path = file.clone();
     let tail = tokio::task::spawn_blocking(move || crate::omp::transcript::last_message_id(&path))
         .await

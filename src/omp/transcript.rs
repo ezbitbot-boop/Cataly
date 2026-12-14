@@ -1195,6 +1195,7 @@ pub(crate) const TOOL_REQUEST_NAME: &str =
 /// One message entry: role, visible text, whether it calls a tool, and the stop reason.
 struct Said {
     id: Option<String>,
+    parent: Option<String>,
     assistant: Option<AssistantMessage>,
     offset: u64,
     user: bool,
@@ -1202,6 +1203,13 @@ struct Said {
     tool_call: bool,
     stop: Option<String>,
     recovered: bool,
+}
+
+impl Said {
+    /// A hand-off starts a line, unlike a reminder or a quoted message naming it.
+    fn carries(&self, tag: &str) -> bool {
+        self.user && self.text.lines().any(|line| line.starts_with(tag))
+    }
 }
 
 /// The custom message type the terminal runtime's bridge delivers with (EXT req. 25).
@@ -1227,6 +1235,36 @@ fn said(entry: &Value, offset: u64) -> Option<Said> {
         }
         _ => return None,
     };
+    let (text, tool_call) = message_content(content);
+    let field = |name| message.and_then(|m| m.get(name));
+    Some(Said {
+        id: entry.get("id").and_then(Value::as_str).map(str::to_string),
+        parent: entry
+            .get("parentId")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        assistant: message.and_then(AssistantMessage::of),
+        offset,
+        user,
+        text,
+        tool_call,
+        stop: field("stopReason")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        recovered: field("retryRecovery")
+            .and_then(|info| info.get("status"))
+            .and_then(Value::as_str)
+            == Some("recovered"),
+    })
+}
+
+/// The same content rules apply to the assistant in an RPC event and in the journal.
+pub(crate) fn has_final_text(message: &Value) -> bool {
+    let (text, tool_call) = message_content(message.get("content"));
+    !tool_call && !text.trim().is_empty()
+}
+
+fn message_content(content: Option<&Value>) -> (String, bool) {
     let mut text = String::new();
     let mut tool_call = false;
     match content {
@@ -1252,22 +1290,7 @@ fn said(entry: &Value, offset: u64) -> Option<Said> {
         }
         _ => {}
     }
-    let field = |name| message.and_then(|m| m.get(name));
-    Some(Said {
-        id: entry.get("id").and_then(Value::as_str).map(str::to_string),
-        assistant: message.and_then(AssistantMessage::of),
-        offset,
-        user,
-        text,
-        tool_call,
-        stop: field("stopReason")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        recovered: field("retryRecovery")
-            .and_then(|info| info.get("status"))
-            .and_then(Value::as_str)
-            == Some("recovered"),
-    })
+    (text, tool_call)
 }
 
 /// The three fields that decide whether an entry is read at all, taken from its line without
@@ -1576,12 +1599,7 @@ fn finish_messages(
 ) -> Result<Vec<Said>> {
     let missing: Vec<&str> = tags
         .iter()
-        .filter(|tag| {
-            !tail
-                .entries
-                .iter()
-                .any(|entry| entry.user && entry.text.contains(tag.as_str()))
-        })
+        .filter(|tag| !tail.entries.iter().any(|entry| entry.carries(tag)))
         .map(String::as_str)
         .collect();
     if missing.is_empty() {
@@ -1610,10 +1628,7 @@ fn finish_messages(
         }
     };
     for tag in missing {
-        let position = if let Some(request) = head
-            .entries
-            .iter()
-            .rfind(|entry| entry.user && entry.text.contains(tag))
+        let position = if let Some(request) = head.entries.iter().rfind(|entry| entry.carries(tag))
         {
             ReplyPosition::Request(request.offset)
         } else {
@@ -1676,8 +1691,7 @@ fn message_lines(
         trim_newline(&mut line);
         if let Some(s) = said_line(&line, at) {
             if !keeping {
-                keeping = s.user
-                    && after.is_some_and(|tags| tags.iter().any(|tag| s.text.contains(*tag)));
+                keeping = after.is_some_and(|tags| tags.iter().any(|tag| s.carries(tag)));
             }
             if keeping {
                 out.entries.push(s);
@@ -1736,7 +1750,7 @@ fn replies_from_entries(
                 .iter()
                 .enumerate()
                 .rev()
-                .find(|(_, e)| e.user && e.text.contains(tag.as_str()))
+                .find(|(_, e)| e.carries(tag))
             else {
                 return match offsets.tags.get(tag) {
                     Some(
@@ -1789,7 +1803,21 @@ fn replies_from_entries(
                 return Reply::Pending;
             };
             let turn = span.get(..answer).unwrap_or_default();
-            if turn.iter().any(|e| unresolved_error(e, bounds)) {
+            // A crash or upgrade may leave no RPC outcome. A final answer immediately
+            // parented by the error in this process proves a retry without another input.
+            // Never infer a retry from a later answer across an abort or unrelated turn.
+            if let Some((i, failed)) = turn
+                .iter()
+                .enumerate()
+                .find(|(_, e)| unresolved_error(e, bounds))
+                && !(i + 1 == answer
+                    && failed.stop.as_deref() == Some("error")
+                    && span.get(answer).is_some_and(|a| a.parent == failed.id))
+            {
+                if gone {
+                    offsets.tags.remove(tag);
+                    return Reply::Cut;
+                }
                 offsets.remember(tag, ReplyPosition::Request(request.offset));
                 return Reply::Pending;
             }
@@ -1931,14 +1959,20 @@ fn answered_tags<'a>(text: &'a str, prefix: &'a str) -> impl Iterator<Item = &'a
 }
 
 /// The request tag that [`replies`] would associate with this assistant message. The caller
-/// checks who took that exact hand-off. Only the newest 8 MiB of `path` are read.
+/// checks who took that exact hand-off. Search before the tail under the relay's
+/// usual bounds too: a long tool result must not make a reply appear in both rooms.
 pub(crate) fn reply_request(
     path: &Path,
     message: &AssistantMessage,
     prefix: &str,
     bounds: &AnswerBounds,
 ) -> Result<Option<String>> {
-    let entries = recent_messages(path)?;
+    let entries = match message_entries(path, &[prefix.into()], &mut ReplyOffsets::default()) {
+        Ok(Some(entries)) => entries,
+        Ok(None) => return Ok(None),
+        Err(TranscriptError::TooLarge) => recent_messages(path)?,
+        Err(e) => return Err(e),
+    };
     let Some((end, _)) = find_assistant(&entries, message) else {
         return Ok(None);
     };

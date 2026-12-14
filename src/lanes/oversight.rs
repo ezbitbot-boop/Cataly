@@ -320,7 +320,7 @@ impl<R: Runtime> Lanes<R> {
         let Ok((rec, _)) = self.load(key).await else {
             return;
         };
-        if !rec.open() || self.relay_answers(&rec, turn.assistant).await {
+        if !rec.open() {
             return;
         }
         let (k, run) = (rec.key.clone(), rec.run_id.clone());
@@ -332,7 +332,7 @@ impl<R: Runtime> Lanes<R> {
             .read(move |r| r.reported_between(&k, &run, after, until))
             .await
             .unwrap_or(true);
-        if reported {
+        if reported || self.relay_answers(&rec, after, turn.assistant).await {
             return;
         }
         // Without a thread the words reach nobody unless Cataly hears them; like a report that

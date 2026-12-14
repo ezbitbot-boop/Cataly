@@ -295,6 +295,7 @@ pub(crate) struct Store {
 struct ReaderPool {
     path: PathBuf,
     idle: Mutex<Vec<Reads>>,
+    turn_writes: tokio::sync::watch::Sender<std::collections::BTreeMap<String, usize>>,
     #[cfg(windows)]
     _storage: Vec<std::fs::File>,
     #[cfg(test)]
@@ -353,6 +354,7 @@ impl Store {
         let readers = Arc::new(ReaderPool {
             path: db.to_path_buf(),
             idle: Mutex::new(Vec::new()),
+            turn_writes: tokio::sync::watch::Sender::new(std::collections::BTreeMap::new()),
             #[cfg(windows)]
             _storage: storage,
             #[cfg(test)]

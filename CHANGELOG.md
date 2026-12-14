@@ -2,15 +2,60 @@
 
 ## Unreleased
 
-### Added
-
 - Set `work_threads = "work"` or `"cataly"` in `[cataly.categories.<id>]` to choose who
   answers in that Discord category's work threads. Reports, last words, alerts and Cataly's
   answer to the starting message follow the same choice. Other threads keep the global setting.
   Set `answer_work = "<key>"` to have an open local headless work session answer the category's
   other messages in the rooms they came from. Changing or removing that setting affects only
-  new hand-offs. Before rolling back to 0.2.18 or earlier, remove the category tables:
-  those versions refuse the unknown setting.
+  new hand-offs. Before rolling back, remove the category tables, reload the config and
+  let pending work replies finish posting.
+- The Discord Models menu adds suggestions and thinking levels from the selected
+  headless OMP session. Settings also accept `persistent` for OMP versions that support it.
+- Status reports the digest of the settings actually applied, even if the file has
+  changed since. Earlier-conversation lookup no longer records a reply before it
+  reaches the outbox or repeats it when the same write is retried.
+- Pull requests run the required Linux checks by default. Failed CI jobs no longer
+  retry automatically unless enabled. Intel Mac checks are optional for release,
+  and releases still ship the Intel Mac binary.
+- A phone media write failure is reported as a stopped stream, not a closed model.
+  On Unix, releasing an install or hub lock no longer waits for an unrelated child to exec.
+
+## 0.2.19 (2026-12-13)
+
+### Windows Setup
+
+- Setup offers to install missing OMP and opens ChatGPT sign-in for chat. Choosing Codex
+  voice checks for a user-installed CLI and offers browser sign-in. If missing, follow
+  the official installation guide and check again, or skip voice changes.
+- Updating through Setup restarts a running hub on the new release. Review Discord, voice
+  and automatic joining after updating. New installations offer start at Windows sign-in
+  by default. The final screen reports the connection checks without making a test call.
+
+### Fixes
+
+- Waking an existing conversation rechecks ownership once if OMP's first check times out.
+  A timeout no longer tells you to close another OMP. A busy or unverified conversation
+  stays on hold with its messages queued.
+- Hosted language servers exit with their OMP session instead of staying warm in a shared
+  daemon. On Linux, a tool killed by the kernel for lack of memory no longer takes down the
+  whole systemd service. The hub itself still restarts on failure.
+- If OMP exits while Cataly is still opening a conversation, Cataly reports the failed
+  start without waiting for the bridge. The conversation and queued messages are kept.
+- The Unix bridge finishes short writes in order and the hub answers heartbeats, so large
+  commands and quiet turns no longer lose their connection for those reasons. Shutdown
+  gives queued frames up to 500 ms to drain. Switching sessions invalidates pending
+  command and model checks even when returning to the original session.
+- Discord questions and approvals wait for Discord's response to an acknowledgement sent
+  within the interaction window. An unconfirmed press does not submit an answer or remove
+  the buttons. A delayed response no longer silently consumes a typed answer or cancels
+  a configured default. The Models panel also waits for confirmation before changing a session.
+- Opening a store from the web branch restores missing delivery retry fields and restart
+  follow-ups when the two branches used the same schema numbers for different changes.
+- Saved reset requests use the account names from `[ops.accounts]` and distinguish saved
+  resets from usable ones. Cataly waits for OMP's result instead of timing out after one
+  minute and does not treat a missing reply as proof that nothing was spent.
+- The Models panel and `cataly chat model` now wait up to 15 seconds for an active headless
+  chat to become idle, including when an interrupt is still finishing after OMP reports idle.
 
 ## 0.2.18 (2026-12-13)
 

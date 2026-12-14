@@ -32,6 +32,72 @@ pub(crate) enum TurnBoundary {
     Answered,
 }
 
+/// End events keep flowing while an ambiguous outcome is matched to its journal
+/// entry. Only readers of that journal must wait for the write, including on retry.
+pub(crate) struct Recording {
+    store: super::Store,
+    file: String,
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        self.store.readers.turn_writes.send_modify(|pending| {
+            if let Some(n) = pending.get_mut(&self.file) {
+                *n -= 1;
+                if *n == 0 {
+                    pending.remove(&self.file);
+                }
+            }
+        });
+    }
+}
+
+impl super::Store {
+    /// A second SQL read is necessary only when a boundary write overlapped a scan.
+    pub(crate) fn boundary_changes(&self) -> impl Fn() -> bool + use<> {
+        let writes = self.readers.turn_writes.subscribe();
+        move || writes.has_changed().unwrap_or(true)
+    }
+
+    pub(crate) fn recording_turn(&self, file: &str) -> Recording {
+        self.readers.turn_writes.send_modify(|pending| {
+            *pending.entry(file.into()).or_default() += 1;
+        });
+        Recording {
+            store: self.clone(),
+            file: file.into(),
+        }
+    }
+
+    pub(crate) async fn answer_bounds(
+        &self,
+        file: String,
+    ) -> Result<AnswerBounds, super::StoreError> {
+        if self.readers.turn_writes.borrow().contains_key(&file) {
+            let mut writes = self.readers.turn_writes.subscribe();
+            writes
+                .wait_for(|pending| !pending.contains_key(&file))
+                .await
+                .map_err(|_| super::StoreError::WriterGone)?;
+        }
+        self.read(move |r| r.answer_bounds(&file)).await
+    }
+}
+
+/// Session maintenance keeps current and resumable bindings. Drop the journal metadata
+/// with the last attempt, unless retained delivery evidence still names that file.
+pub(super) fn prune_answer_bounds(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM meta WHERE (key GLOB ?1 OR key GLOB ?2) AND \
+         substr(key, instr(key, ':') + 1) NOT IN (\
+             SELECT session_file FROM sessions WHERE session_file IS NOT NULL \
+             UNION SELECT expected_file FROM sessions WHERE expected_file IS NOT NULL \
+             UNION SELECT session_file FROM deliveries)",
+        params![format!("{PROCESS_STARTS}*"), format!("{TURN_ENDS}*")],
+    )
+    .map(drop)
+}
+
 /// Reminders per owed reply the stop gate gives (DESIGN 12.2 C8).
 pub(crate) const REMINDERS_MAX: i64 = 3;
 /// The `once_ids` target of owner messages spent on owner-bound ops; no lane key or inbox
@@ -529,7 +595,7 @@ impl Reads {
             .optional()
     }
 
-    pub(crate) fn answer_bounds(&self, file: &str) -> rusqlite::Result<AnswerBounds> {
+    fn answer_bounds(&self, file: &str) -> rusqlite::Result<AnswerBounds> {
         Ok(AnswerBounds {
             starts: boundaries_of(self.meta(&format!("{PROCESS_STARTS}{file}"))?.as_deref()),
             ends: boundaries_of(self.meta(&format!("{TURN_ENDS}{file}"))?.as_deref()),

@@ -492,8 +492,9 @@ The hub resumes an interrupted post after a restart. If the turn itself ended wi
 message, the next turn does not answer for it. Cataly sends no reminder when the work session
 stays silent. The hub forgets a message the session has not taken in within a day.
 
-Remove the category tables before rolling back to 0.2.18 or earlier. Those versions reject
-`[cataly.categories]` as an unknown setting.
+Before rolling back to a version without category routing, remove the category tables,
+reload the config and let pending work replies finish posting. Older versions reject
+`[cataly.categories]` and do not resume those replies.
 
 Memory normally follows [`[sessions]`](#sessions). `worker_memory = true` selects a different store
 for Cataly chat, in `cataly-worker-memory/` under the OMP agent directory where the bridge is

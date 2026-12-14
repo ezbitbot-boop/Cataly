@@ -28,32 +28,26 @@ impl<R: Runtime> Lanes<R> {
 
     /// Reconstruct the original hand-off when a restart left it without an inbox receipt.
     /// A work session's own thread needs no instruction to answer in another room.
-    pub(crate) async fn external_handoff(&self, key: &str, room: &str) -> Result<bool, String> {
-        let (rec, _) = self.load(key).await?;
+    pub(crate) async fn external_handoff(
+        &self,
+        key: &str,
+        room: &str,
+    ) -> Result<Option<bool>, String> {
+        let Some((rec, _)) = self.open_row(key).await? else {
+            return Ok(None);
+        };
         let external = rec.discord_thread() != Some(room);
         if !rec.open() || (external && !answers(&rec)) {
-            return Err(format!("work session {key} cannot take its hand-off"));
+            return Ok(None);
         }
-        Ok(external)
+        Ok(Some(external))
     }
 
-    /// The work sessions that still owe a reply, even after a category setting changes.
-    pub(crate) async fn answering(&self) -> Result<Vec<Record>, String> {
-        let keys = self
-            .env
-            .store
-            .read(|r| r.answering_work(NAME))
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut out = Vec::new();
-        for key in keys {
-            if let Ok((rec, _)) = self.load(&key).await
-                && answers(&rec)
-            {
-                out.push(rec);
-            }
-        }
-        Ok(out)
+    /// Closing prevents new hand-offs, not the readback of an answer already written.
+    pub(crate) async fn answering(&self, key: &str) -> Result<Option<Record>, String> {
+        Ok(self.open_row(key).await?.map(|(rec, _)| rec).filter(|rec| {
+            rec.worker.is_none() && rec.runtime == crate::config::session::RuntimeKind::Headless
+        }))
     }
 
     /// The live session of work session `key`, as it stands now.
@@ -67,6 +61,7 @@ impl<R: Runtime> Lanes<R> {
     pub(super) async fn relay_answers(
         &self,
         rec: &Record,
+        after: i64,
         message: Option<crate::host::AssistantMessage>,
     ) -> bool {
         if rec.worker.is_some() || rec.runtime != crate::config::session::RuntimeKind::Headless {
@@ -75,13 +70,17 @@ impl<R: Runtime> Lanes<R> {
         let (Some(file), Some(message)) = (rec.session_file.clone(), message) else {
             return false;
         };
-        let journal = file.clone();
-        let Ok(bounds) = self
+        let key = rec.key.clone();
+        let own = rec.discord_thread().map(str::to_owned);
+        let Ok(true) = self
             .env
             .store
-            .read(move |r| r.answer_bounds(&journal))
+            .read(move |r| r.has_external_handoff(NAME, &key, own.as_deref(), after))
             .await
         else {
+            return false;
+        };
+        let Ok(bounds) = self.env.store.answer_bounds(file.clone()).await else {
             return false;
         };
         let Ok(Ok(Some(tag))) = tokio::task::spawn_blocking(move || {
@@ -108,7 +107,7 @@ impl<R: Runtime> Lanes<R> {
             .store
             .read(move |r| r.handoff(NAME, &room, &message))
             .await
-            .map_or(true, |h| h.is_some_and(|h| h.target == rec.key))
+            .is_ok_and(|h| h.is_some_and(|h| h.target == rec.key))
     }
 }
 

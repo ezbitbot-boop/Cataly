@@ -2369,17 +2369,17 @@ impl<R: Runtime> Lanes<R> {
         cfg.lead_takes_lane_threads(category)
     }
 
-    /// [`Self::cataly_takes`] for the thread of the work session `key`. A session without a
-    /// Discord thread, or one that cannot be read, follows `[cataly]`.
-    pub(crate) async fn cataly_takes_lane(&self, key: &str) -> bool {
-        let rec = self
-            .row(key)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|row| serde_json::from_str::<Record>(&row.record).ok());
-        let thread = rec.as_ref().and_then(Record::discord_thread);
-        self.cataly_takes(thread).await
+    /// A missing thread follows the global rule. A failed read must not advance the
+    /// event cursor past a lane alert whose destination is still unknown.
+    pub(crate) async fn cataly_takes_lane(&self, key: &str) -> Result<bool, String> {
+        let cfg = self.cfg();
+        if !cfg.lane_threads_by_category() {
+            return Ok(cfg.lead_takes_lane_threads(None));
+        }
+        let thread = self.row(key).await?.and_then(|row| row.thread);
+        Ok(self
+            .cataly_takes(thread.as_deref().and_then(|t| t.strip_prefix("discord:")))
+            .await)
     }
 
     /// Owner messages in a thread go to the one open lane that names it (DISC-IN req. 41-42).
@@ -3038,7 +3038,7 @@ mod tests {
                 stop: "stop".into(),
             };
             assert_eq!(
-                lanes.relay_answers(&rec, Some(assistant)).await,
+                lanes.relay_answers(&rec, 1, Some(assistant)).await,
                 expected,
                 "{room}, {target}, {answer}"
             );
