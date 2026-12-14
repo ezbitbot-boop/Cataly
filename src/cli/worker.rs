@@ -247,13 +247,17 @@ fn add_options(p: &Parsed) -> Result<(u32, Vec<String>), Failure> {
         None => 1,
     };
     let repos = match p.value("--repo") {
-        Some(list) => list
-            .split(',')
-            .map(|r| {
-                crate::config::workers::normalise_origin(r)
-                    .ok_or_else(|| Failure::Usage(format!("--repo: '{r}' is not a Git origin")))
-            })
-            .collect::<Result<Vec<_>, _>>()?,
+        Some(list) => {
+            let mut repos = Vec::new();
+            for r in list.split(',') {
+                let normalised = crate::config::workers::normalise_origin(r)
+                    .ok_or_else(|| Failure::Usage(format!("--repo: '{r}' is not a Git origin")))?;
+                if !repos.contains(&normalised) {
+                    repos.push(normalised);
+                }
+            }
+            repos
+        }
         None => Vec::new(),
     };
     Ok((lanes, repos))
@@ -311,6 +315,24 @@ async fn add(p: &Parsed, paths: &Paths) -> Result<(), Failure> {
     pin_and_write(&enrolment, expected, key, paths, as_json).await
 }
 
+fn init_again_command(e: &Enrolment, name: Option<&str>) -> String {
+    let mut cmd = format!("cataly worker add {}", e.typed);
+    if e.tailscale {
+        cmd.push_str(" --tailscale");
+    }
+    if let Some(n) = name {
+        let _ = write!(cmd, " --name {n}");
+    }
+    if e.lanes != 1 {
+        let _ = write!(cmd, " --work {}", e.lanes);
+    }
+    if !e.repos.is_empty() {
+        let _ = write!(cmd, " --repo {}", e.repos.join(","));
+    }
+    cmd.push_str(" --host-key SHA256:…");
+    cmd
+}
+
 /// The first step's answer: the line to run on the worker, then the second step here.
 fn print_init(e: &Enrolment, public: &str, from: &[String], name: Option<&str>, as_json: bool) {
     let from_arg = if from.is_empty() {
@@ -319,12 +341,7 @@ fn print_init(e: &Enrolment, public: &str, from: &[String], name: Option<&str>, 
         format!(" --from {}", from.join(","))
     };
     let init = format!("cataly worker init --hub-key '{public}'{from_arg}");
-    let again = format!(
-        "cataly worker add {}{}{} --host-key SHA256:…",
-        e.typed,
-        if e.tailscale { " --tailscale" } else { "" },
-        name.map_or_else(String::new, |n| format!(" --name {n}"))
-    );
+    let again = init_again_command(e, name);
     if as_json {
         out::json(&json!({ "name": e.name, "init": init, "then": again }));
     } else {
@@ -626,4 +643,58 @@ async fn this_host() -> String {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "this-host".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::args::{self, Invocation};
+    use super::*;
+
+    fn parse_worker_add(extra: &[&str]) -> Parsed {
+        let mut words = vec!["worker".to_string(), "add".to_string()];
+        words.extend(extra.iter().map(|s| (*s).to_string()));
+        match args::parse(&words).unwrap() {
+            Invocation::Run(p) => p,
+            Invocation::Help(_) => panic!("unexpected help"),
+        }
+    }
+
+    #[test]
+    fn add_options_deduplicates_normalised_repos() {
+        let parsed = parse_worker_add(&[
+            "alice@box",
+            "--repo",
+            "github.com/org/one,https://github.com/org/one.git,github.com/org/two",
+            "--work",
+            "3",
+        ]);
+        let Ok((lanes, repos)) = add_options(&parsed) else {
+            panic!("unexpected add_options error");
+        };
+        assert_eq!(lanes, 3);
+        assert_eq!(
+            repos,
+            vec![
+                "github.com/org/one".to_string(),
+                "github.com/org/two".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn init_again_command_preserves_work_and_repos() {
+        let enrolment = Enrolment {
+            name: "box".into(),
+            typed: "alice@box".into(),
+            machine: "box".into(),
+            dest: Destination::parse("alice@box").unwrap(),
+            tailscale: true,
+            lanes: 4,
+            repos: vec!["github.com/org/one".into(), "github.com/org/two".into()],
+        };
+        assert_eq!(
+            init_again_command(&enrolment, Some("buildbox")),
+            "cataly worker add alice@box --tailscale --name buildbox --work 4 --repo github.com/org/one,github.com/org/two --host-key SHA256:…"
+        );
+    }
 }
