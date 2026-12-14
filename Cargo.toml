@@ -121,6 +121,8 @@ strip = "symbols"
 # real-time voice codecs, cryptography primitives and SQLite at their own settings.
 [profile.release.package]
 bytes.opt-level = "z"
+# Optimize the voice adapter for size without changing Opus, WebRTC or crypto.
+cataly-voice.opt-level = "s"
 data-encoding.opt-level = "z"
 flate2.opt-level = "z"
 futures-util.opt-level = "z"

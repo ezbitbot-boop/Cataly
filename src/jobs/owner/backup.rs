@@ -115,7 +115,9 @@ fn local_path(url: &str) -> bool {
     #[cfg(windows)]
     {
         use std::path::{Component, Prefix};
-        let path = Path::new(url);
+        // Git for Windows also accepts file://C:/path. Require a local drive
+        // after the scheme, not a host name or a UNC share.
+        let path = Path::new(url.strip_prefix("file://").unwrap_or(url));
         path.is_absolute()
             && matches!(
                 path.components().next(),
