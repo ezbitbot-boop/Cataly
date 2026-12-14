@@ -126,6 +126,20 @@ async fn visibility(repo: &str) -> Result<Visibility, String> {
     }
 }
 
+fn resolve_repo(repo: Option<&str>, login: &str) -> Result<String, String> {
+    match repo {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if valid_repo(trimmed) {
+                Ok(trimmed.to_string())
+            } else {
+                Err("expected --backup-repo as owner/name".into())
+            }
+        }
+        None => Ok(format!("{login}/{REPO}")),
+    }
+}
+
 /// Reads the `gh` login and the repository (`repo`, else `<login>/cataly-home`); refuses a public
 /// one.
 pub(super) async fn plan(repo: Option<&str>, paths: &Paths) -> Result<Home, String> {
@@ -141,7 +155,7 @@ pub(super) async fn plan(repo: Option<&str>, paths: &Paths) -> Result<Home, Stri
         .filter(|l| valid_repo(&format!("{l}/{REPO}")))
         .ok_or("gh did not report a usable login")?
         .to_string();
-    let repo = repo.map_or_else(|| format!("{login}/{REPO}"), str::to_string);
+    let repo = resolve_repo(repo, &login)?;
     let visibility = visibility(&repo).await?;
     let name = user
         .get("name")
@@ -278,5 +292,30 @@ impl Home {
             text.push('\n');
         }
         crate::sys::fs::write_atomic(&path, text.as_bytes()).map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_repo_defaults_and_rejects_malformed_backup_repo() {
+        assert_eq!(resolve_repo(None, "alice").unwrap(), "alice/cataly-home");
+        assert_eq!(
+            resolve_repo(Some("  org/backup-repo "), "alice").unwrap(),
+            "org/backup-repo"
+        );
+        for bad in [
+            "",
+            "   ",
+            "only-owner",
+            "org/repo/extra",
+            "org/repo?x=1",
+            "../evil",
+            "org/.hidden",
+        ] {
+            assert!(resolve_repo(Some(bad), "alice").is_err(), "{bad}");
+        }
     }
 }
