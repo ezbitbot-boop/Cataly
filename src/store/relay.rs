@@ -1299,28 +1299,25 @@ fn write_marks(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite:
 
 /// Retention (DISC-IN req. 52, DISC-OUT req. 29, 34).
 pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
-    // The requests named by live timers and promises, read once per statement. A timer stores
-    // the whole reference; a promise stores the original relay route in its anchor.
-    const WATCHED: &str = "WITH watched(ref) AS (SELECT CASE WHEN json_valid(doc) THEN \
+    let old = now - KEEP_MS;
+    // A lane answers in its own thread, so its hand-off stays 'waiting'. A live watch keeps
+    // the hand-off: a timer stores the whole reference, a promise the route in its anchor.
+    tx.execute(
+        "WITH watched(ref) AS (SELECT CASE WHEN json_valid(doc) THEN \
          CASE WHEN kind = ?2 THEN json_extract(doc, '$.message') ELSE \
          json_extract(doc, '$.relay') || ':' || json_extract(doc, '$.room') || '/' || \
-         json_extract(doc, '$.message') END END FROM coord WHERE kind IN (?2, ?3))";
-    let old = now - KEEP_MS;
-    // An ordinary work-thread hand-off stays 'waiting'. In contrast, every 'posting'
-    // hand-off (including a category reply) still owns an outbox that must be resumed.
-    tx.execute(
-        &format!(
-            "{WATCHED} DELETE FROM handoffs AS h WHERE h.updated_ms < ?1 AND h.state = 'delivered' \
-             AND h.answer <> 'posting' AND (h.target <> ?4 OR h.answer <> 'waiting') \
-             AND NOT EXISTS (SELECT 1 FROM arrival_queue q \
-             WHERE q.relay = h.relay AND q.room = h.room AND q.message = h.message) \
-             AND NOT EXISTS (SELECT 1 FROM outbox_parts p WHERE p.relay = h.relay AND p.room = h.room \
-                            AND p.source = h.message || ?5 AND p.state = 'pending') \
-             AND EXISTS (SELECT 1 FROM positions p WHERE p.relay = h.relay AND p.room = h.room \
-             AND p.position >= h.seq) \
-             AND h.relay || ':' || h.room || '/' || h.message \
-             NOT IN (SELECT ref FROM watched WHERE ref IS NOT NULL)"
-        ),
+         json_extract(doc, '$.message') END END FROM coord WHERE kind IN (?2, ?3)) \
+         DELETE FROM handoffs AS h WHERE h.updated_ms < ?1 AND h.state = 'delivered' \
+         AND (h.target <> ?4 OR h.answer NOT IN ('waiting', 'posting')) \
+         AND (h.target <> ?6 OR h.answer <> 'posting') \
+         AND NOT EXISTS (SELECT 1 FROM arrival_queue q \
+         WHERE q.relay = h.relay AND q.room = h.room AND q.message = h.message) \
+         AND NOT EXISTS (SELECT 1 FROM outbox_parts p WHERE p.relay = h.relay AND p.room = h.room \
+                        AND p.source = h.message || ?5 AND p.state = 'pending') \
+         AND EXISTS (SELECT 1 FROM positions p WHERE p.relay = h.relay AND p.room = h.room \
+         AND p.position >= h.seq) \
+         AND h.relay || ':' || h.room || '/' || h.message \
+         NOT IN (SELECT ref FROM watched WHERE ref IS NOT NULL)",
         params![
             old,
             super::coord::TIMER,
@@ -1329,22 +1326,16 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
             RESTART_RESULT_SUFFIX
         ],
     )?;
+    // A surviving hand-off needs the answer's route and every follow-up's deduplication key.
+    // As in outbox_posted_part, only a follow-up suffix contains '~', never the message ID.
     tx.execute(
-        &format!(
-            "{WATCHED} DELETE FROM outbox_parts AS p WHERE p.updated_ms < ?1 AND NOT EXISTS \
-             (SELECT 1 FROM outbox_parts o WHERE o.relay = p.relay AND o.room = p.room \
-             AND o.source = p.source AND o.state = 'pending') AND NOT EXISTS (SELECT 1 FROM \
-             restart_follow_ups f WHERE f.relay = p.relay AND f.room = p.room \
-             AND (p.source = f.message OR p.source = f.message || ?4)) \
-             AND p.relay || ':' || p.room || '/' || p.source \
-             NOT IN (SELECT ref FROM watched WHERE ref IS NOT NULL)"
-        ),
-        params![
-            old,
-            super::coord::TIMER,
-            super::coord::PROMISE,
-            RESTART_RESULT_SUFFIX
-        ],
+        "DELETE FROM outbox_parts AS p WHERE p.updated_ms < ?1 \
+         AND NOT EXISTS (SELECT 1 FROM outbox_parts o WHERE o.relay = p.relay AND o.room = p.room \
+                         AND o.source = p.source AND o.state = 'pending') \
+         AND NOT EXISTS (SELECT 1 FROM handoffs h WHERE h.relay = p.relay AND h.room = p.room \
+                         AND h.message = CASE WHEN instr(p.source, '~') > 0 \
+                         THEN substr(p.source, 1, instr(p.source, '~') - 1) ELSE p.source END)",
+        [old],
     )?;
     super::promise::maintain(tx, old)?;
     lead::prune_answer_bounds(tx)?;
@@ -2371,10 +2362,9 @@ mod tests {
         assert_eq!(lead.answer, "waiting");
     }
 
-    /// An answered lead hand-off goes with retention, unless one of Cataly's timers names it: then
-    /// it stays while the timer lasts, so the timer's follow-up can still be posted.
+    /// A live timer keeps its request and receipts: retrying an old occurrence must not post again.
     #[tokio::test]
-    async fn retention_keeps_a_hand_off_a_timer_answers() {
+    async fn retention_keeps_a_timers_hand_off_and_follow_up_receipts() {
         use crate::store::coord::{CoordWrite, TIMER};
         let (store, _w, _dir) = open_temp("relay-keep-timer");
         let r = |w| store.relay(w);
@@ -2408,14 +2398,29 @@ mod tests {
             })
             .await
             .unwrap();
-            r(RelayWrite::Answer {
-                relay: "discord".into(),
-                room: "c".into(),
-                message: seq.to_string(),
-                answer: "posted".into(),
-            })
-            .await
-            .unwrap();
+            for source in [seq.to_string(), format!("{seq}~abcdef012345")] {
+                r(RelayWrite::Outbox {
+                    recall: None,
+                    relay: "discord".into(),
+                    room: "c".into(),
+                    source: source.clone(),
+                    parts: vec![("n".into(), "answer".into(), false)],
+                    to: Some("thread".into()),
+                    files: None,
+                })
+                .await
+                .unwrap();
+                r(RelayWrite::PartDone {
+                    relay: "discord".into(),
+                    room: "c".into(),
+                    source,
+                    idx: 0,
+                    remote: "100".into(),
+                    linked: false,
+                })
+                .await
+                .unwrap();
+            }
         }
         let timer = |message: &str| CoordWrite::Put {
             kind: TIMER.into(),
@@ -2439,6 +2444,14 @@ mod tests {
         let row = |m: &'static str| store.read(move |q| q.handoff("discord", "c", m));
         assert!(row("12").await.unwrap().is_none(), "no timer names 12");
         assert!(row("13").await.unwrap().is_some(), "the timer keeps 13");
+        let parts = |source: &'static str| store.read(move |q| q.parts("discord", "c", source));
+        assert_eq!(parts("12~abcdef012345").await.unwrap(), [] as [PartRow; 0]);
+        for source in ["13", "13~abcdef012345"] {
+            assert!(
+                matches!(parts(source).await.unwrap().as_slice(), [p] if p.state == "confirmed"),
+                "lost the receipt for {source}"
+            );
+        }
         store
             .coord(CoordWrite::Delete {
                 kind: TIMER.into(),
@@ -2448,6 +2461,7 @@ mod tests {
             .unwrap();
         store.maintain(later).await.unwrap();
         assert!(row("13").await.unwrap().is_none(), "gone with the timer");
+        assert_eq!(parts("13~abcdef012345").await.unwrap(), [] as [PartRow; 0]);
     }
 
     #[tokio::test]
