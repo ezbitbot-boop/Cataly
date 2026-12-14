@@ -123,6 +123,7 @@ async fn run(hub: &Hub, word: &Word, writing: &AtomicBool) -> Result<String, Str
 /// override `[discord] api_base`, that one address.
 fn from_discord(base: &Base, api: Option<&Base>) -> bool {
     (base.is_tls()
+        && base.port() == 443
         && CDN_HOSTS
             .iter()
             .any(|h| base.host().eq_ignore_ascii_case(h)))
@@ -168,14 +169,23 @@ fn attachment(raw: &Value, owner: Snowflake, message: Snowflake) -> Result<Strin
 fn is_image(attachment: &Value) -> bool {
     let kind = ["original_content_type", "content_type"]
         .iter()
-        .find_map(|k| attachment.get(*k).and_then(Value::as_str));
+        .find_map(|k| {
+            attachment
+                .get(*k)
+                .and_then(Value::as_str)
+                .and_then(|v| v.split(';').next())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
     let name = attachment
         .get("filename")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_ascii_lowercase();
     match kind {
-        Some(kind) => matches!(kind, "image/jpeg" | "image/png" | "image/gif"),
+        Some(kind) => ["image/jpeg", "image/png", "image/gif"]
+            .iter()
+            .any(|expected| kind.eq_ignore_ascii_case(expected)),
         None => [".jpg", ".jpeg", ".png", ".gif"]
             .iter()
             .any(|ext| name.ends_with(ext)),
@@ -364,6 +374,35 @@ mod tests {
         assert!(from_discord(&base("http://127.0.0.1:4000"), Some(&api)));
         assert!(!from_discord(&base("http://127.0.0.1:4001"), Some(&api)));
         assert!(!from_discord(&base("http://localhost:4000"), Some(&api)));
+    }
+
+    #[test]
+    fn from_discord_requires_port_443_on_cdn_hosts() {
+        let base = |url: &str| Base::parse(url).unwrap();
+        assert!(from_discord(&base("https://cdn.discordapp.com"), None));
+        assert!(!from_discord(
+            &base("https://cdn.discordapp.com:8443"),
+            None
+        ));
+    }
+
+    #[test]
+    fn is_image_normalizes_mime_parameters_whitespace_and_case() {
+        assert!(is_image(&serde_json::json!({
+            "content_type": " Image/PNG; charset=utf-8 "
+        })));
+        assert!(is_image(&serde_json::json!({
+            "original_content_type": "  ",
+            "content_type": "image/jpeg"
+        })));
+        assert!(is_image(&serde_json::json!({
+            "original_content_type": "",
+            "filename": "avatar.jpg"
+        })));
+        assert!(!is_image(&serde_json::json!({
+            "content_type": "text/plain; charset=utf-8",
+            "filename": "avatar.png"
+        })));
     }
 
     #[test]
