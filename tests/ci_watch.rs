@@ -9,7 +9,6 @@
 
 mod support;
 
-use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
 use serde_json::{Value, json};
@@ -29,8 +28,7 @@ impl Fake {
     fn new() -> Self {
         let root = TempRoot::new("ciw");
         let gh = root.join("gh");
-        std::fs::copy(format!("{ROOT}/tests/support/fake-gh"), &gh).unwrap();
-        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(format!("{ROOT}/tests/support/fake-gh"), &gh).unwrap();
         std::fs::create_dir(root.join("gh-data")).unwrap();
         std::fs::write(root.join("gh-data/calls.log"), "").unwrap();
         let fake = Self { root };
@@ -263,5 +261,30 @@ fn main_cancelled_or_in_progress_changes_nothing() {
         fake.main_run(status, conclusion, 1);
         fake.open_issue(TITLE);
         assert_eq!(fake.commands(), Vec::<String>::new(), "{status}");
+    }
+}
+
+#[test]
+fn parallel_invocations_use_symlinked_fake_gh() {
+    let sample = Fake::new();
+    assert!(
+        std::fs::symlink_metadata(sample.root.join("gh"))
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "fake gh must be a symlink so parallel fork/exec never hits ETXTBSY"
+    );
+
+    let handles: Vec<_> = (0..16)
+        .map(|_| {
+            std::thread::spawn(|| {
+                let fake = Fake::new();
+                fake.main_run("completed", Some("failure"), 1);
+                assert_eq!(fake.commands(), [RERUN]);
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().unwrap();
     }
 }
