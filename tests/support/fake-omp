@@ -218,7 +218,7 @@ turn() {
     [ -f "$dir/noentry" ] && return
     mv "$dir/noentry-once" "$dir/noentry-once.used" 2>/dev/null && return
     if [ -f "$dir/busy" ]; then
-        printf '%s\n' "$1" >> "$dir/queued"
+        printf '%s\n' "$1" >> "$queued"
         return
     fi
     msg=$(printf '%s' "$1" | sed -nE 's/.*"message":("([^"\\]|\\.)*").*/\1/p')
@@ -357,16 +357,16 @@ turn() {
 busy_end() {
     # Stock OMP stops streaming before it emits agent_end, so a readback the end events trigger
     # shows the session idle, unless follow-ups wait to run next.
-    [ -f "$dir/queued" ] || rm -f "$dir/busy"
+    [ -f "$queued" ] || rm -f "$dir/busy"
     finish "$1" "$2"
     rm -f "$dir/busy"
-    if [ -f "$dir/queued" ]; then
-        mv "$dir/queued" "$dir/queued.run"
+    if [ -f "$queued" ]; then
+        mv "$queued" "$queued.run"
         while IFS= read -r next; do
             nid=$(printf '%s' "$next" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
             turn "$next" "$nid"
-        done < "$dir/queued.run"
-        rm -f "$dir/queued.run"
+        done < "$queued.run"
+        rm -f "$queued.run"
     fi
 }
 
@@ -457,7 +457,8 @@ rpc() {
         file=
     fi
     # What an earlier process of this session held died with it.
-    rm -f "$dir/held-$id" "$dir"/steer-"$id".*
+    queued="$dir/queued-$id"
+    rm -f "$queued" "$dir/held-$id" "$dir"/steer-"$id".*
     echo $$ >> "$dir/pids"
     printf '%s\n' "$*" >> "$dir/argv"
     if [ -n "$file" ]; then
@@ -533,9 +534,9 @@ rpc() {
             steering=$(for next in "$dir"/steer-"$id".[0-9]*; do
                 [ -f "$next" ] && sed -nE 's/.*"message":("([^"\\]|\\.)*").*/\1/p' "$next"
             done | paste -sd, -)
-            followup=$([ -f "$dir/queued" ] && sed -nE 's/.*"message":("([^"\\]|\\.)*").*/\1/p' "$dir/queued" | paste -sd, -)
+            followup=$([ -f "$queued" ] && sed -nE 's/.*"message":("([^"\\]|\\.)*").*/\1/p' "$queued" | paste -sd, -)
             count=$(ls "$dir" | grep -c "^steer-$id\.[0-9]")
-            [ -f "$dir/queued" ] && count=$((count + $(wc -l < "$dir/queued")))
+            [ -f "$queued" ] && count=$((count + $(wc -l < "$queued")))
             [ "$count" -gt 0 ] && settled=false
             data=$(printf '{%s}' "$current" | sed "s/\"isStreaming\":false/\"isStreaming\":$streaming/; s/\"isSettled\":true/\"isSettled\":$settled/; s/\"goal\":null/\"goal\":$goal/; s/\"queuedMessageCount\":0/\"queuedMessageCount\":$count/")
             data=$(printf '%s,"queuedMessages":{"steering":[%s],"followUp":[%s]}}' "${data%\}}" "$steering" "$followup")

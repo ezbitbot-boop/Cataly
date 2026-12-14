@@ -1300,16 +1300,15 @@ fn write_marks(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite:
 /// Retention (DISC-IN req. 52, DISC-OUT req. 29, 34).
 pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
     let old = now - KEEP_MS;
-    // A lane answers in its own thread, so its hand-off stays 'waiting'. A live watch keeps
-    // the hand-off: a timer stores the whole reference, a promise the route in its anchor.
+    // Ordinary thread hand-offs stay 'waiting'. Every 'posting' hand-off, including
+    // a category reply, still owns an outbox that must be resumed.
     tx.execute(
         "WITH watched(ref) AS (SELECT CASE WHEN json_valid(doc) THEN \
          CASE WHEN kind = ?2 THEN json_extract(doc, '$.message') ELSE \
          json_extract(doc, '$.relay') || ':' || json_extract(doc, '$.room') || '/' || \
          json_extract(doc, '$.message') END END FROM coord WHERE kind IN (?2, ?3)) \
          DELETE FROM handoffs AS h WHERE h.updated_ms < ?1 AND h.state = 'delivered' \
-         AND (h.target <> ?4 OR h.answer NOT IN ('waiting', 'posting')) \
-         AND (h.target <> ?6 OR h.answer <> 'posting') \
+         AND h.answer <> 'posting' AND (h.target <> ?4 OR h.answer <> 'waiting') \
          AND NOT EXISTS (SELECT 1 FROM arrival_queue q \
          WHERE q.relay = h.relay AND q.room = h.room AND q.message = h.message) \
          AND NOT EXISTS (SELECT 1 FROM outbox_parts p WHERE p.relay = h.relay AND p.room = h.room \

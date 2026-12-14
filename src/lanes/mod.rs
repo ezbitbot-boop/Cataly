@@ -2384,12 +2384,13 @@ impl<R: Runtime> Lanes<R> {
     /// The category is read only while a category sets `work_threads`; `None` (no Discord room)
     /// follows `[cataly]`.
     pub(crate) async fn cataly_takes(&self, room: Option<&str>) -> bool {
-        let cfg = self.cfg();
-        let category = match room {
-            Some(room) if cfg.lane_threads_by_category() => self.env.threads.category(room).await,
-            _ => None,
-        };
-        cfg.lead_takes_lane_threads(category)
+        if let Some(room) = room
+            && self.cfg().lane_threads_by_category()
+        {
+            let category = self.env.threads.category(room).await;
+            return self.cfg().lead_takes_lane_threads(category);
+        }
+        self.cfg().lead_takes_lane_threads(None)
     }
 
     /// A missing thread follows the global rule. A failed read must not advance the

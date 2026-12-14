@@ -263,14 +263,23 @@ impl DiscordThreads {
         {
             return category;
         }
-        let (found, fresh) = match self.read_category(room).await {
-            Ok(found) => (found, CATEGORY_FRESH),
-            Err(_) => (kept.and_then(|(_, category)| category), CATEGORY_RETRY),
-        };
+        let result = self.read_category(room).await;
         let mut categories = self
             .categories
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let (found, fresh) = if let Ok(found) = result {
+            (found, CATEGORY_FRESH)
+        } else {
+            // Another lookup may have refreshed the category while ours was in flight.
+            let current = categories.get(&room).copied();
+            if let Some((until, category)) = current
+                && Instant::now() < until
+            {
+                return category;
+            }
+            (current.and_then(|(_, category)| category), CATEGORY_RETRY)
+        };
         if categories.len() >= CATEGORIES_MAX && !categories.contains_key(&room) {
             categories.clear();
         }

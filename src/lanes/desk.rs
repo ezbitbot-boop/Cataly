@@ -15,15 +15,22 @@ impl<R: Runtime> Lanes<R> {
     /// The work session that takes the owner's message in Discord `room` for its category
     /// (`answer_work`): only while it is open, not closing and on this machine, where its session
     /// file is read; else Cataly takes it (`None`).
-    pub(crate) async fn answer_work_for(&self, room: &str) -> Option<String> {
-        let cfg = self.cfg();
-        if !cfg.answers_by_work() {
-            return None;
+    pub(crate) async fn answer_work_for(&self, room: &str) -> Result<Option<String>, String> {
+        if !self.cfg().answers_by_work() {
+            return Ok(None);
         }
-        let category = self.env.threads.category(room).await?;
-        let key = cfg.answer_work(category)?.to_string();
-        let (rec, _) = self.load(&key).await.ok()?;
-        answers(&rec).then_some(key)
+        let Some(category) = self.env.threads.category(room).await else {
+            return Ok(None);
+        };
+        // A config reload can finish during the Discord lookup.
+        let Some(key) = self.cfg().answer_work(category).map(str::to_owned) else {
+            return Ok(None);
+        };
+        let record = self.open_row(&key).await?;
+        if self.cfg().answer_work(category) != Some(key.as_str()) {
+            return Err("the category's work assignment changed during lookup".into());
+        }
+        Ok(record.filter(|(rec, _)| answers(rec)).map(|_| key))
     }
 
     /// Reconstruct the original hand-off when a restart left it without an inbox receipt.

@@ -1453,9 +1453,7 @@ fn a_lane_hand_off_is_left_to_the_lane_while_the_lead_works() {
     });
     assert_eq!(answer_state(&hub, &lane.to_string()), "waiting");
     assert_eq!(answer_state(&hub, long), "waiting");
-    // The lead's turn ends, so the hub stops promptly. The lane's input queued in the shared fake
-    // is dropped first: the lead's process would run it in its own transcript.
-    hub.fixture("omp", "queued", None);
+    // Only the lead drains its follow-ups when this turn ends.
     hub.fixture("omp", "release", Some(""));
     hub.until(WAIT, || {
         (answer_state(&hub, long) == "posted").then_some(())

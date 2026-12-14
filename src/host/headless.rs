@@ -2101,6 +2101,36 @@ impl Inner {
         }
     }
 
+    fn on_agent_end(self: &Arc<Self>, frame: &Value) {
+        let awaiting = frame.get("awaitingAsyncWork") == Some(&Value::Bool(true));
+        let will_continue = frame.get("isTerminal") == Some(&Value::Bool(false)) || awaiting;
+        // The lead's first background result can still answer the request. A work
+        // session posts background results in its own thread.
+        self.note_turn_end(
+            frame,
+            will_continue && (!awaiting || self.role == Role::Lead),
+        );
+        let mut st = self.lock();
+        st.fresh = false;
+        st.awaiting = awaiting;
+        st.turn_done = (!will_continue).then(|| Self::terminal_requires_file(frame));
+        self.emit(
+            &mut st,
+            SessionEvent::TurnEnded {
+                will_continue,
+                awaiting,
+                at_ms: now_ms(),
+            },
+        );
+        self.publish(&mut st);
+        let waiting = st.background_pending();
+        drop(st);
+        self.queue_readback();
+        if waiting {
+            self.watch_settle();
+        }
+    }
+
     async fn on_frame(self: &Arc<Self>, frame: &Value) {
         let kind = frame
             .get("type")
@@ -2125,36 +2155,7 @@ impl Inner {
                 // follow-ups, steering and the busy guards.
                 self.queue_readback();
             }
-            "agent_end" => {
-                let awaiting = frame.get("awaitingAsyncWork") == Some(&Value::Bool(true));
-                let will_continue =
-                    frame.get("isTerminal") == Some(&Value::Bool(false)) || awaiting;
-                // Cataly's first background result may still answer a request with no
-                // final text. A work session posts background results in its own thread.
-                self.note_turn_end(
-                    frame,
-                    will_continue && (!awaiting || self.role == Role::Lead),
-                );
-                let mut st = self.lock();
-                st.fresh = false;
-                st.awaiting = awaiting;
-                st.turn_done = (!will_continue).then(|| Self::terminal_requires_file(frame));
-                self.emit(
-                    &mut st,
-                    SessionEvent::TurnEnded {
-                        will_continue,
-                        awaiting,
-                        at_ms: now_ms(),
-                    },
-                );
-                self.publish(&mut st);
-                let waiting = st.background_pending();
-                drop(st);
-                self.queue_readback();
-                if waiting {
-                    self.watch_settle();
-                }
-            }
+            "agent_end" => self.on_agent_end(frame),
             "message_end" => self.on_message(frame),
             "available_commands_update" if self.settings.workflow_store.is_some() => {
                 self.lock().workflows = advertised_workflows(frame, &self.settings.workflow_flags);

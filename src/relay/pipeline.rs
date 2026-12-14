@@ -1389,6 +1389,32 @@ impl<T: Runtime> Core<T> {
             .map_err(|e| e.to_string())
     }
 
+    fn owed_reply(&self, row: &QueueRow, inbound: &Inbound) -> OwedReply {
+        let bounded = |text: &str| -> String {
+            let mut units = 0;
+            text.chars()
+                .take_while(|c| {
+                    units += c.len_utf16();
+                    units <= OWED_UNITS
+                })
+                .collect()
+        };
+        let proof = if inbound.authenticated_owner && !inbound.edited {
+            self.relay
+                .control_text(row, &inbound.text)
+                .zip(self.relay.sent_ms(row))
+        } else {
+            None
+        };
+        OwedReply {
+            text: bounded(&inbound.text),
+            original_owner_sent_ms: proof.map(|(_, sent)| sent),
+            superkit_text: proof
+                .filter(|(control, _)| *control != inbound.text.as_str())
+                .map(|(control, _)| bounded(control)),
+        }
+    }
+
     /// Hands a queued owner message to the lead (DISC-IN req. 46-47). `read_at` is its frame's read
     /// time when it came live, for the wake latency; `found` is its hand-off record as the caller
     /// just read it (`None`: it has none).
@@ -1439,31 +1465,6 @@ impl<T: Runtime> Core<T> {
             || self.request_id(&row.room, &row.message),
             |h| h.request_id.clone(),
         );
-        let bounded = |text: &str| -> String {
-            let mut units = 0;
-            text.chars()
-                .take_while(|c| {
-                    units += c.len_utf16();
-                    units <= OWED_UNITS
-                })
-                .collect()
-        };
-        let owed = || {
-            let proof = if inbound.authenticated_owner && !inbound.edited {
-                self.relay
-                    .control_text(row, &inbound.text)
-                    .zip(self.relay.sent_ms(row))
-            } else {
-                None
-            };
-            OwedReply {
-                text: bounded(&inbound.text),
-                original_owner_sent_ms: proof.map(|(_, sent)| sent),
-                superkit_text: proof
-                    .filter(|(control, _)| *control != inbound.text.as_str())
-                    .map(|(control, _)| bounded(control)),
-            }
-        };
         // Only a message handed to Cataly needs a lead reminder (OPC-57).
         let lane = match self
             .lane_route(&row.room, &mut text, saved)
@@ -1481,7 +1482,7 @@ impl<T: Runtime> Core<T> {
             target: lane.clone().unwrap_or_else(|| inbox::LEAD.into()),
             request_id: request_id.clone(),
             digest,
-            owed: lane.is_none().then(owed),
+            owed: lane.is_none().then(|| self.owed_reply(row, inbound)),
         };
         if let Some(key) = lane {
             if saved.is_none() {
@@ -1563,7 +1564,7 @@ impl<T: Runtime> Core<T> {
         // names (`answer_work`), if open; it answers in this room with its turn's last words.
         if !in_work_thread
             && read
-            && let Some(key) = self.answer_work_for(room).await
+            && let Some(key) = self.answer_work_for(room).await?
         {
             text.push_str(ANSWER_WORK_LINE);
             return Ok(Some(Ok(key)));
@@ -1573,8 +1574,11 @@ impl<T: Runtime> Core<T> {
 
     /// The work session the category of Discord `room` hands its messages to (`answer_work`);
     /// `None` on another relay.
-    async fn answer_work_for(&self, room: &str) -> Option<String> {
-        self.lanes.answer_work_for(self.discord_room(room)?).await
+    async fn answer_work_for(&self, room: &str) -> Result<Option<String>, String> {
+        match self.discord_room(room) {
+            Some(room) => self.lanes.answer_work_for(room).await,
+            None => Ok(None),
+        }
     }
 
     /// `room` as a Discord room, for its category; `None` on another relay.
@@ -1743,11 +1747,12 @@ impl<T: Runtime> Core<T> {
                 },
                 // A room its category hands to a work session (`answer_work`) stops that session.
                 Ok(None) => match self.answer_work_for(&row.room).await {
-                    Some(key) => match stop::meant(self.lanes.running_turn(&key), sent) {
+                    Err(why) => Aim::None(None, Refusal::Session(why)),
+                    Ok(Some(key)) => match stop::meant(self.lanes.running_turn(&key), sent) {
                         Ok(turn) => Aim::Work(key, turn),
                         Err(why) => Aim::None(Some(key), why),
                     },
-                    None => match stop::meant(self.lead.running_turn(), sent) {
+                    Ok(None) => match stop::meant(self.lead.running_turn(), sent) {
                         Ok(turn) => Aim::Lead(turn),
                         Err(why) => Aim::None(None, why),
                     },
