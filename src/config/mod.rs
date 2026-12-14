@@ -82,6 +82,10 @@ impl Alias {
 /// A validated configuration.
 #[derive(Debug, Clone)]
 pub(crate) struct Config {
+    /// Digest of the exact validated input, absent for defaults without a file.
+    pub(crate) source_digest: Option<String>,
+    /// Publication time of this watch snapshot, used as the Discord catch-up boundary.
+    pub(crate) applied_ms: i64,
     pub(crate) hub: HubSettings,
     pub(crate) omp: OmpSettings,
     pub(crate) discord: DiscordSettings,
@@ -117,6 +121,8 @@ pub(crate) struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            source_digest: None,
+            applied_ms: 0,
             hub: HubSettings {
                 log_level: Level::Info,
                 language: Language::Korean,
@@ -276,6 +282,11 @@ pub(crate) fn retired_notice(path: &str) -> String {
 }
 
 impl Config {
+    pub(crate) fn applied(mut self) -> Arc<Self> {
+        self.applied_ms = crate::sys::now_ms();
+        Arc::new(self)
+    }
+
     /// The obsolete `hold` keys still in quota job sections, by setting path (`jobs.<name>.hold`).
     /// They are accepted and ignored.
     pub(crate) fn obsolete_hold(&self) -> Vec<String> {
@@ -510,12 +521,6 @@ pub(crate) fn describe(errors: &[ConfigError]) -> String {
         .join("; ")
 }
 
-/// SHA-256 (hex) of the config file's bytes; `None` when it is missing or unreadable.
-pub(crate) fn file_digest(path: &Path) -> Option<String> {
-    let bytes = crate::sys::fs::read_private(path, FILE_MAX).ok()??;
-    Some(sha256_hex(&bytes))
-}
-
 /// Lower-case hex SHA-256.
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     crate::sys::hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
@@ -623,6 +628,7 @@ pub(crate) fn parse(text: &str) -> Result<Config, Vec<ConfigError>> {
     }
     root.finish(&mut errors);
     if errors.is_empty() {
+        config.source_digest = Some(sha256_hex(text.as_bytes()));
         Ok(config)
     } else {
         Err(errors)

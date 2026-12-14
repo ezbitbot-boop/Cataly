@@ -605,6 +605,7 @@ mod tests {
         change(
             &mut db,
             &RelayWrite::Outbox {
+                recall: None,
                 relay: "slack".into(),
                 room: "channel".into(),
                 source: "100".into(),

@@ -144,9 +144,19 @@ pub(super) fn print_view(v: &Value) {
     print_startup(v);
 }
 
-/// The model check, the startup evidence and, while held, what the owner was told.
+/// The model recovery or check, startup evidence and, while held, what the owner was told.
 fn print_startup(v: &Value) {
-    if let Some(check) = v.get("model_check").and_then(Value::as_str) {
+    if let Some(reason) = v
+        .get("session")
+        .and_then(|s| s.get("reason"))
+        .and_then(Value::as_str)
+        && reason
+            .split_whitespace()
+            .any(|word| crate::host::model::Recovery::parse(word).is_some())
+    {
+        out::line(&format!("model    {reason}"));
+        out::line("         Use: cataly chat model <recovery-selector>");
+    } else if let Some(check) = v.get("model_check").and_then(Value::as_str) {
         out::line(&format!("model    check: {check}; it keeps working"));
     }
     for line in v
@@ -174,7 +184,13 @@ pub(super) fn print_tools(report: &crate::proto::ToolCapabilities) {
 }
 
 fn simple(hub: &mut Client, name: &str, params: Value, as_json: bool) -> Result<(), Failure> {
-    let reply = hub.call(name, params, CALL_TIMEOUT)?;
+    // A model switch can wait for the current turn before resolving and verifying the model.
+    let timeout = if name == method::LEAD_MODEL {
+        LIFECYCLE_TIMEOUT
+    } else {
+        CALL_TIMEOUT
+    };
+    let reply = hub.call(name, params, timeout)?;
     show(reply, as_json, |v: Value| match v {
         Value::String(s) => out::line(&s),
         Value::Object(m) if m.is_empty() => out::line("done"),

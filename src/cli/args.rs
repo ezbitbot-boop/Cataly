@@ -15,13 +15,20 @@ pub(crate) struct Spec {
     pub(crate) summary: &'static str,
 }
 
-pub(crate) const COMMANDS: [Spec; 43] = [
+pub(crate) const COMMANDS: [Spec; 44] = [
     Spec {
         path: &["work", "interrupt"],
         args: &["key"],
         flags: &["--json"],
         values: &["--revision"],
         summary: "interrupt a work session's turn when it cannot be reached from chat",
+    },
+    Spec {
+        path: &["work", "model"],
+        args: &["key", "recovery-selector"],
+        flags: &["--json"],
+        values: &["--revision"],
+        summary: "finish an interrupted model change using a selector from cataly status work <key>",
     },
     Spec {
         path: &["work", "answer"],
@@ -260,7 +267,8 @@ pub(crate) const COMMANDS: [Spec; 43] = [
         args: &["model"],
         flags: &["--json"],
         values: &[],
-        summary: "change Cataly's model while idle (provider/id), with readback",
+        summary: "change Cataly's model while idle (provider/id), with readback, or use a recovery \
+                  selector from cataly chat status",
     },
     Spec {
         path: &["chat", "accept-model"],

@@ -284,6 +284,8 @@ pub(crate) fn normalise(
 /// for shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Press {
+    /// Preparation and any safe retries share the window that began at Gateway receipt.
+    pub(super) deadline: tokio::time::Instant,
     pub(crate) id: String,
     pub(crate) token: String,
     pub(crate) application: Snowflake,
@@ -302,7 +304,7 @@ pub(crate) struct Press {
 
 impl Press {
     /// An interaction of the expected shape, or `None`.
-    pub(crate) fn parse(raw: &Value) -> Option<Self> {
+    pub(crate) fn parse(raw: &Value, read_at: std::time::Instant) -> Option<Self> {
         let data = raw.get("data")?;
         let modal = match raw.get("type").and_then(Value::as_u64) {
             Some(3)
@@ -353,6 +355,7 @@ impl Press {
         };
         let (user, user_is_bot) = interaction_user(raw);
         Some(Self {
+            deadline: tokio::time::Instant::from_std(read_at) + super::CALLBACK_BUDGET,
             id: id_of(raw.get("id"))?.to_string(),
             token: interaction_token(raw)?.to_string(),
             application: id_of(raw.get("application_id"))?,
@@ -520,15 +523,16 @@ mod tests {
         let raw = json!({"id": "1", "token": "abc_DEF.1-2", "application_id": "8", "channel_id": "7",
             "type": 3, "data": {"component_type": 2, "custom_id": "cq:1"},
             "message": {"id": "55"}, "member": {"user": {"id": "42"}}});
-        let p = Press::parse(&raw).unwrap();
+        let now = std::time::Instant::now();
+        let p = Press::parse(&raw, now).unwrap();
         let app = Snowflake::parse("8").unwrap();
         assert!(p.by_owner(app, owner()));
         assert!(!p.by_owner(Snowflake::parse("9").unwrap(), owner()));
         let mut other = raw.clone();
         other["member"]["user"]["id"] = json!("43");
-        assert!(!Press::parse(&other).unwrap().by_owner(app, owner()));
+        assert!(!Press::parse(&other, now).unwrap().by_owner(app, owner()));
         let mut bad = raw;
         bad["token"] = json!("a/b");
-        assert!(Press::parse(&bad).is_none());
+        assert!(Press::parse(&bad, now).is_none());
     }
 }

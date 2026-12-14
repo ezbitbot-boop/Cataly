@@ -97,7 +97,8 @@ impl Sandbox {
         .envs(env.iter().map(|(k, v)| (*k, v)))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        // Keep stock OMP's own diagnostics when it exits before sending an RPC error.
+        .stderr(Stdio::inherit());
         let mut child = spawn_stock(cmd).unwrap();
         #[cfg(unix)]
         let (stdin, stdout) = (child.stdin.take(), child.stdout.take());
@@ -201,6 +202,7 @@ impl Rpc {
     /// Ends input and waits for OMP's own exit. This test's budget mirrors the hub's 15 s close
     /// wait; it is stretched by `CATALY_TEST_PATIENCE` on the slower runners, where an OMP that
     /// shares the host with the other contract tests can take longer to exit.
+    #[track_caller]
     fn close(mut self) {
         drop(self.stdin.take());
         let wait = support::patience(Duration::from_secs(15));
@@ -1704,12 +1706,11 @@ fn lead_follows_the_owners_omp_approval_settings_in_stock_omp() {
         &json!({ "command": "echo made > made.txt" }),
     );
     assert!(work.join("made.txt").exists(), "{wrote}");
-    // A reset-spending line stays refused in the lead's shell, with what to tell the owner (it was a
-    // `cataly` verb before 0.2.9; rule 0 now judges only spends). Setting `no` is harmless if run.
+    // A shell veto points at the direct owner-bound tool. Setting `no` is harmless if run.
     let spend = json!({ "command": "omp config set claudeResets.autoRedeem5h no" });
     let refused = lead_calls(&hub, model, "bash", &spend);
     assert!(
-        refused.contains("rule 0") && refused.contains("tell the owner"),
+        refused.contains("rule 0") && refused.contains("omp.reset"),
         "{refused}"
     );
     // `eval = "on"` (the default): the owner's OMP default asks nothing, so the cell runs.

@@ -681,6 +681,9 @@ fn caught_up(hub: &TestHub) -> u64 {
 #[test]
 fn a_live_request_the_gateway_shows_no_thread_for_is_answered_without_a_read() {
     let fake = FakeDiscord::start();
+    // An unanswered heartbeat requires a read. Let the jittered first heartbeat and its ACK
+    // precede the lookup on both the initial connection and the resumed one.
+    fake.ready_after_heartbeat(Duration::from_secs(8));
     let mut hub = relay_hub(&fake, &[], "");
     hub.start();
     ready(&hub);
@@ -3915,6 +3918,21 @@ fn several_fields_use_a_select_a_modal_and_submit() {
     );
     fake.interact(OWNER, CH, &qid, 5, &note("ship"));
     assert_eq!(callbacks(&fake, 5)[4].body["type"], 6);
+    // Seeing the callback request does not mean the hub has received its ACK.
+    // Submit is ignored while the draft is reserved (DISC-OUT 69). Reopen Fill in
+    // to observe the committed note before pressing Submit exactly once.
+    let mut next = 5;
+    fake.press(OWNER, CH, &qid, &fill);
+    fake.wait(WAIT, |f| {
+        let replies = f.calls("POST", "/callback");
+        let modal = &replies.get(next)?.body;
+        if modal["data"]["components"][0]["components"][0]["value"] == "ship" {
+            return Some(());
+        }
+        next += 1;
+        f.press(OWNER, CH, &qid, &fill);
+        None
+    });
     fake.press(OWNER, CH, &qid, &submit);
     let answer = fake.wait(WAIT, |f| {
         f.creates()
@@ -3922,6 +3940,66 @@ fn several_fields_use_a_select_a_modal_and_submit() {
             .find(|c| reference(c).as_deref() == Some("800000000000000071"))
     });
     assert_eq!(answer.body["content"], "picked Red");
+    assert!(hub.stop().success());
+}
+
+/// A failed modal submission must not silently populate a later answer.
+#[test]
+fn an_unconfirmed_modal_does_not_change_the_draft() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &["ask", "form2"], "");
+    hub.start();
+    ready(&hub);
+    fake.say(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_453,
+        OWNER,
+        "please ASK me",
+    ));
+    let card = question(&fake);
+    let id = card["id"].as_str().unwrap();
+    let fill = card["components"][1]["components"][0]["custom_id"]
+        .as_str()
+        .unwrap();
+    fake.press(OWNER, CH, id, fill);
+    let modal = callback(&fake, 0).body;
+    let data = json!({"custom_id": modal["data"]["custom_id"], "components": [
+        {"type": 1, "components": [{"type": 4, "custom_id": "i1", "value": "ship"}]}
+    ]});
+    fake.script_callbacks(&[403]);
+    let interaction = "730000000000000023";
+    let token = "held-modal";
+    let path = format!("/interactions/{interaction}/{token}/callback");
+    let release = fake.hold("POST", &path);
+    fake.gw(Gw::Dispatch(
+        "INTERACTION_CREATE",
+        json!({
+            "id": interaction, "token": token, "application_id": support::discord::APP,
+            "channel_id": CH, "guild_id": GUILD, "type": 5, "data": data,
+            "message": {"id": id}, "member": {"user": {"id": OWNER}}
+        }),
+    ));
+    assert_eq!(callback(&fake, 1).body["type"], 6);
+    // Submit cannot use the pending draft. A typed Note cannot silently disappear, either.
+    let submit = card["components"][1]["components"][1]["custom_id"]
+        .as_str()
+        .unwrap();
+    fake.press(OWNER, CH, id, submit);
+    let note = id.parse::<u64>().unwrap() + 100;
+    fake.say(reply_to(note, id, "wait"));
+    let busy = bot_reply(&fake, note);
+    assert!(busy.contains("다시 보내 주세요"), "{busy}");
+    assert!(!hub.root.join("bin/omp-data/responses").exists());
+    release.send(()).unwrap();
+    let notice = fake.wait(WAIT, |f| {
+        f.bot_messages(CH)
+            .into_iter()
+            .find(|m| m["message_reference"]["message_id"] == id)
+    });
+    assert!(!notice["content"].as_str().unwrap().contains("ship"));
+    fake.press(OWNER, CH, id, fill);
+    let retry = callback(&fake, 2).body;
+    assert_eq!(retry, modal, "the unconfirmed note was not saved");
     assert!(hub.stop().success());
 }
 
@@ -4426,7 +4504,8 @@ fn a_remote_approval_press_reaches_omp_once() {
     // Press as soon as the buttons are visible, without waiting for the edit response.
     fake.press(OWNER, CH, id, &button(&card, 0));
     let ack = fake.wait(WAIT, |f| f.calls("POST", "/callback").into_iter().next());
-    assert_eq!(ack.body["type"], 7, "press was not accepted: {}", ack.body);
+    // A deferred update: the buttons stay until the confirmed press closes the card.
+    assert_eq!(ack.body["type"], 6, "press was not accepted: {}", ack.body);
     edit_response.send(()).unwrap();
     // The press answers the dialog; the turn it held then ends and its answer replies to the request.
     fake.wait(WAIT, |f| {
@@ -4453,6 +4532,63 @@ fn a_remote_approval_press_reaches_omp_once() {
     let late = fake.wait(WAIT, |f| f.calls("POST", "/callback").into_iter().nth(1));
     assert_eq!(late.body["type"], 4, "a second press is refused");
     assert_eq!(responses(), vec![approved], "OMP got the approval once");
+    assert!(hub.stop().success());
+}
+
+/// An approval press whose acknowledgement Discord applied but whose answer never came back does
+/// not count and leaves the buttons on the card, so the owner's next press approves.
+#[test]
+fn an_approval_press_with_a_lost_acknowledgement_answer_can_be_made_again() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &["approve"], "remote_approvals = true\n");
+    hub.start();
+    ready(&hub);
+    fake.say(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_434,
+        OWNER,
+        "please APPROVE this",
+    ));
+    let card = question(&fake);
+    let id = card["id"].as_str().unwrap().to_string();
+    let responses = || {
+        std::fs::read_to_string(hub.root.join("bin/omp-data/responses"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+    // Discord takes the acknowledgement on arrival; its answer is held until the hub gives up.
+    let lost = fake.press_held(OWNER, CH, &id, &button(&card, 0));
+    fake.wait(WAIT, |f| {
+        f.bot_messages(CH)
+            .into_iter()
+            .find(|m| m["message_reference"]["message_id"] == id.as_str())
+    });
+    drop(lost);
+    let live = fake
+        .bot_messages(CH)
+        .into_iter()
+        .find(|m| m["id"] == id.as_str())
+        .unwrap();
+    assert_eq!(
+        live["components"], card["components"],
+        "the buttons are still there to press again"
+    );
+    assert_eq!(
+        responses(),
+        Vec::<Value>::new(),
+        "the lost press did not count"
+    );
+    fake.press(OWNER, CH, &id, &button(&card, 0));
+    let approved =
+        json!({ "type": "extension_ui_response", "id": "approval-1", "value": "Approve Once" });
+    hub.until(WAIT, || (responses() == [approved.clone()]).then_some(()));
+    fake.wait(WAIT, |f| {
+        f.bot_messages(CH)
+            .into_iter()
+            .find(|m| m["id"] == id.as_str() && m["components"] == json!([]))
+    });
     assert!(hub.stop().success());
 }
 
@@ -4552,22 +4688,15 @@ fn a_failed_omp_ask_acknowledgement_keeps_the_form_open() {
     fake.script_callbacks(&[500]);
     fake.press(OWNER, CH, id, &button(&card, 0));
     assert_eq!(callbacks(&fake, 1)[0].body["type"], 6);
-    // The callback being seen on the wire does not mean the hub has processed the failure.
-    // Presses while that choice is still in flight are ignored, so try the owner's second choice
-    // until it is acknowledged. A press after the accepted choice may get a closed-card refusal.
-    let acknowledgements = || {
-        fake.calls("POST", "/callback")
+    // The owner hears that the press did not count, in reply to the card.
+    fake.wait(WAIT, |f| {
+        f.bot_messages(CH)
             .into_iter()
-            .filter(|call| call.body["type"] == 6)
-            .count()
-    };
-    hub.until(WAIT, || {
-        if acknowledgements() >= 2 {
-            return Some(());
-        }
-        fake.press(OWNER, CH, id, &button(&card, 1));
-        None
+            .find(|m| m["message_reference"]["message_id"] == id)
     });
+    // The card must be ready to retry by the time the notice is visible.
+    fake.press(OWNER, CH, id, &button(&card, 1));
+    assert_eq!(callback(&fake, 1).body["type"], 6);
     let reference = source.to_string();
     fake.wait(WAIT, |f| {
         f.bot_messages(CH).into_iter().find(|m| {
@@ -4577,7 +4706,159 @@ fn a_failed_omp_ask_acknowledgement_keeps_the_form_open() {
     let responses = std::fs::read_to_string(hub.root.join("bin/omp-data/responses")).unwrap();
     let response: Value = serde_json::from_str(responses.trim()).unwrap();
     assert_eq!(response["data"]["color"], "Blue");
-    assert_eq!(acknowledgements(), 2, "no callback retry");
+    assert_eq!(
+        fake.calls("POST", "/callback").len(),
+        2,
+        "no callback retry"
+    );
+    assert!(hub.stop().success());
+}
+
+/// Discord's answer, not a local clock, decides whether a press counted: an acknowledgement Discord
+/// took but answered after 2.5 s, as over a slow connection, still settles the OMP ask.
+#[test]
+fn a_slowly_answered_omp_ask_acknowledgement_still_counts() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &["ask"], "");
+    hub.start();
+    ready(&hub);
+    let source = 800_000_000_000_000_452;
+    fake.say(FakeDiscord::message(CH, source, OWNER, "please ASK me"));
+    let card = question(&fake);
+    let id = card["id"].as_str().unwrap();
+    let release = fake.press_held(OWNER, CH, id, &button(&card, 1));
+    assert_eq!(callbacks(&fake, 1)[0].body["type"], 6);
+    fake.press(OWNER, CH, id, &button(&card, 0));
+    // The delay is the behaviour under test: Discord's answer arrives after the old 2.5 s cut.
+    std::thread::sleep(Duration::from_secs(3));
+    // A plain choice during the wait is still an answer, never another lead request.
+    let choice = id.parse::<u64>().unwrap() + 100;
+    fake.say(FakeDiscord::message(CH, choice, OWNER, "Red"));
+    let busy = bot_reply(&fake, choice);
+    assert!(busy.contains("다시 보내 주세요"), "{busy}");
+    let responses = hub.root.join("bin/omp-data/responses");
+    assert!(!responses.exists(), "neither choice was confirmed yet");
+    release.send(()).unwrap();
+    let reference = source.to_string();
+    fake.wait(WAIT, |f| {
+        f.bot_messages(CH).into_iter().find(|m| {
+            m["message_reference"]["message_id"] == reference && m["content"] == "picked Blue"
+        })
+    });
+    assert!(
+        !fake
+            .bot_messages(CH)
+            .iter()
+            .any(|m| m["message_reference"]["message_id"] == id),
+        "a confirmed press gets no notice"
+    );
+    assert_eq!(callbacks(&fake, 1).len(), 1, "one acknowledgement");
+    let sent = std::fs::read_to_string(responses).unwrap();
+    let answer: Value = serde_json::from_str(&sent).unwrap();
+    assert_eq!(answer["data"]["color"], "Blue");
+    assert_eq!(requests(&hub).len(), 1);
+    assert!(hub.stop().success());
+}
+
+/// A local answer can win during a slow or lost callback. Do not ask the owner to retry it.
+#[test]
+fn an_unconfirmed_press_does_not_reopen_a_locally_answered_question() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &["ask"], "");
+    hub.start();
+    ready(&hub);
+    fake.say(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_454,
+        OWNER,
+        "please ASK me",
+    ));
+    let card = question(&fake);
+    let id = card["id"].as_str().unwrap();
+    fake.script_callbacks(&[500]);
+    let release = fake.press_held(OWNER, CH, id, &button(&card, 0));
+    assert_eq!(callback(&fake, 0).body["type"], 6);
+    let local = hub.cli(&["chat", "answer", "d1", r#"{"data":{"color":"Blue"}}"#]);
+    assert!(local.status.success(), "{local:?}");
+    hub.until(WAIT, || {
+        (hub.json(&["chat", "status", "--json"])["session"]["dialogs"] == json!([])).then_some(())
+    });
+    release.send(()).unwrap();
+    fake.wait(WAIT, |f| {
+        f.bot_messages(CH)
+            .into_iter()
+            .find(|m| m["id"] == id && m["components"] == json!([]))
+    });
+    assert!(
+        !fake
+            .bot_messages(CH)
+            .iter()
+            .any(|m| m["message_reference"]["message_id"] == id),
+        "the question is already closed"
+    );
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn a_delayed_model_acknowledgement_applies_once_in_its_private_reply() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use support::panel_models::{ModelPanel, original_path, submission_result, target_binding};
+
+    let fake = FakeDiscord::start();
+    let ops = "600000000000000002";
+    fake.channel(ops, 0, None);
+    let mut hub = relay_hub(
+        &fake,
+        &[],
+        &format!(
+            "[hub]\nlanguage = \"en\"\n[destinations.cataly-ops]\nkind = \"discord\"\nchannel = \"{ops}\"\n"
+        ),
+    );
+    std::fs::set_permissions(
+        hub.config_path().parent().unwrap(),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    hub.start();
+    ready(&hub);
+    let panel = fake.wait(WAIT, |f| {
+        f.bot_messages(ops)
+            .into_iter()
+            .find(|m| m["flags"] == 1 << 15)
+    });
+    let models = ModelPanel::new(&fake, ops, OWNER);
+    let menu = models.targets(panel["id"].as_str().unwrap());
+    let binding = target_binding(&menu, "Cataly");
+    let picker = models.choices(&menu, binding);
+    let data = models.manual_model(&picker, binding, "fake/second");
+    let token = "slow-model";
+    let id = "730000000000000010";
+    let event = json!({
+        "id": id, "token": token, "application_id": support::discord::APP,
+        "channel_id": ops, "guild_id": GUILD, "type": 5, "data": data,
+        "message": {"id": picker["id"]}, "member": {"user": {"id": OWNER}}
+    });
+    let hold = fake.hold("POST", &format!("/interactions/{id}/{token}/callback"));
+    let submit = || fake.gw(Gw::Dispatch("INTERACTION_CREATE", event.clone()));
+    let ack = support::panel_models::callback(&fake, submit);
+    // Discord accepted the request. A replay gets 40060, not permission to apply the change.
+    support::panel_models::callback(&fake, submit);
+    std::thread::sleep(Duration::from_secs(3));
+    let model = || hub.json(&["chat", "status", "--json"])["session"]["model"].clone();
+    assert_eq!(model(), "fake/primary");
+    assert!(fake.calls("PATCH", &original_path(token)).is_empty());
+    hold.send(()).unwrap();
+    let result = submission_result(&fake, &picker, &ack);
+    assert!(
+        result["content"]
+            .as_str()
+            .unwrap()
+            .contains("now uses fake/second."),
+        "{result}"
+    );
+    assert_eq!(model(), "fake/second");
+    assert_eq!(fake.calls("PATCH", &original_path(token)).len(), 1);
+    assert_eq!(fake.bot_messages(ops).len(), 1, "no public result");
     assert!(hub.stop().success());
 }
 

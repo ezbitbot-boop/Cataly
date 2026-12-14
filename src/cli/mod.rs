@@ -10,6 +10,10 @@ pub(crate) mod setup;
 pub(crate) mod setup_discord;
 mod setup_voice;
 #[cfg(windows)]
+mod windows_chat;
+#[cfg(windows)]
+mod windows_download;
+#[cfg(windows)]
 mod windows_onboarding;
 mod worker;
 
@@ -815,6 +819,12 @@ fn print_lanes(rows: &[Value]) {
                 out::line(&format!("  {text}"));
             }
         }
+        if let Some(reason) = row["model_recovery"].as_str() {
+            out::line(&format!("  {reason}"));
+            out::line(&format!(
+                "  Use: cataly work model {key} <recovery-selector>"
+            ));
+        }
         if let Some(dialogs) = row["dialogs"].as_array() {
             for dialog in dialogs {
                 out::line(&format!("  dialog {dialog}"));
@@ -828,6 +838,14 @@ fn lane_recovery(hub: &mut Client, p: &Parsed, op: &str, as_json: bool) -> Resul
     let key = p.args.first();
     let params = if op == "interrupt" {
         json!({ "op": op, "key": key, "revision": p.value("--revision") })
+    } else if op == "model" {
+        let selector = p.args.get(1).map_or("", String::as_str);
+        if crate::host::model::Recovery::parse(selector).is_none() {
+            return Err(Failure::Usage(
+                "use a model recovery selector from cataly status work <key>".into(),
+            ));
+        }
+        json!({ "op": op, "key": key, "model": selector, "revision": p.value("--revision") })
     } else {
         let text = p
             .args
@@ -924,7 +942,7 @@ fn owner_verbs(p: &Parsed, hub: &mut Client, as_json: bool) -> Option<Result<(),
     }
     let result = match p.spec.path {
         ["health"] => health(hub, as_json),
-        ["work", op @ ("interrupt" | "answer")] => lane_recovery(hub, p, op, as_json),
+        ["work", op @ ("interrupt" | "answer" | "model")] => lane_recovery(hub, p, op, as_json),
         ["work", "subagents"] => work_subagents(hub, p, as_json),
         ["voice", "reply"] => voice_reply(hub, p, as_json),
         ["pr", "list"] => hub

@@ -464,7 +464,18 @@ impl<R: Runtime> Lanes<R> {
         note: Option<String>,
         owner: Option<OwnerAdmission>,
     ) -> Result<Revision, String> {
-        let write = LaneWrite::Save {
+        self.write_record(rec, expect, note, owner, None).await
+    }
+
+    async fn write_record(
+        &self,
+        rec: &Record,
+        expect: Option<Revision>,
+        note: Option<String>,
+        owner: Option<OwnerAdmission>,
+        change: Option<&crate::host::model::ChangeReceipt>,
+    ) -> Result<Revision, String> {
+        let save = LaneWrite::Save {
             key: rec.key.clone(),
             state: rec.state.name().into(),
             outcome: rec.outcome.clone(),
@@ -475,6 +486,15 @@ impl<R: Runtime> Lanes<R> {
             expect,
             note,
             owner,
+        };
+        // Commit a confirmed pin and retire only its own recovery record in one transaction.
+        let write = match change {
+            Some(change) => LaneWrite::ModelSave {
+                save: Box::new(save),
+                key: change.key.clone(),
+                id: change.id.clone(),
+            },
+            None => save,
         };
         match self
             .env
@@ -843,8 +863,11 @@ impl<R: Runtime> Lanes<R> {
             }
             "model" => {
                 let model = p::MODEL.some(input)?;
+                if caller != Caller::Owner && model.starts_with("recover:") {
+                    return Err("only the owner may recover a model change".into());
+                }
                 text(
-                    self.set_model(key()?, p::REVISION.text(input), model)
+                    self.set_model(key()?, p::REVISION.text(input), model, caller)
                         .await?,
                 )
             }

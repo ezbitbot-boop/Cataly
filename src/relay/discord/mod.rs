@@ -327,7 +327,10 @@ impl Rest {
         };
         if let Some(until) = wait_until {
             let wait = until.saturating_duration_since(Instant::now());
-            if wait > Duration::from_secs(60) || kind.single_attempt() && !wait.is_zero() {
+            if wait > Duration::from_secs(60)
+                || kind.single_attempt() && !wait.is_zero()
+                || matches!(&body, Some(Body::Callback(_, deadline)) if until >= *deadline)
+            {
                 return Outcome::RateLimited(wait);
             }
             tokio::time::sleep(wait).await;
@@ -337,11 +340,21 @@ impl Rest {
         } else {
             Vec::new()
         };
-        let files = matches!(body, Some(Body::Form(..)));
+        let mut policy = Policy::RELAY;
         let bytes = match body {
             None => None,
             Some(Body::Json(v)) => Some(v.to_string().into_bytes()),
+            Some(Body::Callback(v, deadline)) => {
+                // Only the start of an attempt must fit the interaction window. Kind::Once
+                // retries known non-delivery only, never an uncertain acknowledgement.
+                policy.budget = deadline.saturating_duration_since(Instant::now());
+                if policy.budget.is_zero() {
+                    return Outcome::Failed("interaction window elapsed".into());
+                }
+                Some(v.to_string().into_bytes())
+            }
             Some(Body::Form(bytes, kind)) => {
+                policy = Policy::UPLOAD;
                 headers.push((CONTENT_TYPE, kind));
                 Some(bytes)
             }
@@ -353,7 +366,6 @@ impl Rest {
             json: bytes.map(Into::into),
             kind,
         };
-        let policy = if files { Policy::UPLOAD } else { Policy::RELAY };
         http::call(&self.base, &req, policy, |resp| {
             self.observe(route, resp);
         })
@@ -1213,18 +1225,19 @@ impl Rest {
         .map(drop)
     }
 
-    /// Answers an interaction with its own token, within 2.5 s (DISC-OUT req. 69, 82).
-    pub(crate) async fn callback(
-        &self,
-        id: &str,
-        token: &str,
-        body: Value,
-    ) -> Result<(), RestError> {
-        self.callback_until(id, token, body, Instant::now() + CALLBACK_BUDGET)
-            .await
+    /// Discord rejects late or repeated callbacks, but may take longer to return the verdict
+    /// on one it already accepted. Give that response the normal REST timeout (req. 69, 82).
+    async fn callback(&self, press: &types::Press, body: Value) -> Result<(), RestError> {
+        self.send_callback(
+            &press.id,
+            &press.token,
+            Body::Callback(body, press.deadline),
+            Instant::now() + Policy::RELAY.attempt,
+        )
+        .await
     }
 
-    /// Shares the callback budget with preparation that began before the request.
+    /// Native commands share their entire callback budget with preparation.
     async fn callback_until(
         &self,
         id: &str,
@@ -1232,12 +1245,23 @@ impl Rest {
         body: Value,
         deadline: Instant,
     ) -> Result<(), RestError> {
+        self.send_callback(id, token, Body::Json(body), deadline)
+            .await
+    }
+
+    async fn send_callback(
+        &self,
+        id: &str,
+        token: &str,
+        body: Body,
+        deadline: Instant,
+    ) -> Result<(), RestError> {
         let path = format!("/interactions/{id}/{token}/callback");
         let call = self.request_as(
             "POST interactions/callback",
             Method::POST,
             &path,
-            Some(Body::Json(body)),
+            Some(body),
             Kind::Once,
             false,
         );
@@ -1247,7 +1271,7 @@ impl Rest {
             Err(_) => Err(RestError {
                 status: None,
                 code: None,
-                why: "no answer within 2.5 s".into(),
+                why: "no interaction response in time".into(),
                 uncertain: true,
             }),
         }
@@ -1405,6 +1429,8 @@ fn list(v: Value, what: &str) -> Result<Vec<Value>, RestError> {
 /// A request body.
 enum Body {
     Json(Value),
+    /// A component or modal response, with its latest dispatch time.
+    Callback(Value, Instant),
     /// A `multipart/form-data` body and its content type with the boundary.
     Form(Vec<u8>, HeaderValue),
 }
@@ -1533,6 +1559,24 @@ fn cache_type(cache: &mut HashMap<Snowflake, u64>, id: Snowflake, kind: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_confirmation_does_not_extend_the_callback_send_window() {
+        let rest = Rest::new(Base::parse("http://127.0.0.1:1").unwrap(), "t", None).unwrap();
+        let now = Instant::now();
+        let raw = json!({"id": "1", "token": "press", "application_id": "2", "channel_id": "3",
+            "type": 3, "data": {"component_type": 2, "custom_id": "choice"}, "message": {"id": "4"}});
+        let press = types::Press::parse(&raw, now.into_std()).unwrap();
+        rest.limits.lock().unwrap().global = Some(now + Duration::from_secs(4));
+        let blocked = rest.callback(&press, json!({"type": 6})).await.unwrap_err();
+        assert_eq!(blocked.status, Some(429));
+        assert!(!blocked.uncertain);
+        rest.limits.lock().unwrap().global = None;
+        tokio::time::advance(Duration::from_secs(3)).await;
+        let late = rest.callback(&press, json!({"type": 6})).await.unwrap_err();
+        assert_eq!(late.why, "interaction window elapsed");
+        assert!(!late.uncertain);
+    }
 
     /// A route's bucket follows every answer; only a 429, global by its header or its body, sets
     /// the global limit.

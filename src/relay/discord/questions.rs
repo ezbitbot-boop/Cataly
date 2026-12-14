@@ -3,8 +3,8 @@
 //! question, with one button per choice when buttons can arrive over the Gateway. The owner answers
 //! by pressing a button or by replying; anyone else gets an ephemeral refusal. Whichever answer comes
 //! first wins: a local answer closes the Discord question, and a press after that is refused. A
-//! single recommended choice is submitted explicitly after the configured quiet time (3 minutes by
-//! default); its timer ends when the card is removed or intake stops. Tool approvals are posted only
+//! single recommended choice is submitted explicitly if the owner configured a quiet time;
+//! its timer ends when the card is removed or intake stops. Tool approvals are posted only
 //! when the owner turned remote approvals on, as a reply to the request that started the run, and
 //! deny on any doubt.
 
@@ -132,6 +132,20 @@ struct Card {
     lane: Option<(String, String)>,
 }
 
+impl Card {
+    /// Reserve this card and, for a typed part, record it in the same operation.
+    fn take(&mut self, part: Option<(usize, panel::Val)>) -> Option<Self> {
+        if self.state != State::Open {
+            return None;
+        }
+        if let Some((index, value)) = part {
+            *self.draft.get_mut(index)? = value;
+        }
+        self.state = State::Taking;
+        Some(self.clone())
+    }
+}
+
 /// The card key of a lane's dialog.
 fn lane_card(key: &str, dialog: &str) -> String {
     format!("lane:{key}:{dialog}")
@@ -141,14 +155,31 @@ fn lane_card(key: &str, dialog: &str) -> String {
 #[derive(Default)]
 pub(crate) struct Cards(Mutex<Inner>);
 
+struct Timer {
+    task: tokio::task::JoinHandle<()>,
+    /// Set only when the quiet time expired while a press owned the card.
+    resume: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
 #[derive(Default)]
 struct Inner {
     open: HashMap<String, Card>,
-    timers: HashMap<String, tokio::task::JoinHandle<()>>,
+    timers: HashMap<String, Timer>,
     /// Dialogs answered locally only (not convertible, no route, or a failed post).
     skipped: HashSet<String>,
     /// Cursor for a proof's interrupted publication search, never a button target.
     proof_search: HashMap<String, Snowflake>,
+}
+
+impl Inner {
+    fn reopen(&mut self, dialog: &str) {
+        if let Some(card) = self.open.get_mut(dialog) {
+            card.state = State::Open;
+            if let Some(resume) = self.timers.get_mut(dialog).and_then(|t| t.resume.take()) {
+                let _ = resume.send(());
+            }
+        }
+    }
 }
 
 /// Cancels card timers even when the intake future itself is dropped.
@@ -158,7 +189,7 @@ impl Drop for RunningCards<'_> {
     fn drop(&mut self) {
         let mut inner = self.0.lock();
         for (_, timer) in inner.timers.drain() {
-            timer.abort();
+            timer.task.abort();
         }
         inner.open.clear();
         inner.proof_search.clear();
@@ -174,37 +205,59 @@ impl Cards {
         RunningCards(self)
     }
 
-    fn timer(&self, dialog: &str, timer: tokio::task::JoinHandle<()>) {
+    fn timer(&self, dialog: &str, task: tokio::task::JoinHandle<()>) {
         let mut inner = self.lock();
         // An answer may remove the card while its messages are still being posted.
         if !inner.open.contains_key(dialog) {
-            timer.abort();
-        } else if let Some(old) = inner.timers.insert(dialog.to_string(), timer) {
-            old.abort();
+            task.abort();
+            return;
+        }
+        let timer = Timer { task, resume: None };
+        if let Some(old) = inner.timers.insert(dialog.to_string(), timer) {
+            old.task.abort();
+        }
+    }
+
+    /// At the deadline a press has priority. Closing the card cancels this task; reopening it
+    /// starts another full quiet interval, giving the owner time to retry the failed press.
+    async fn take_recommended(
+        &self,
+        dialog: &str,
+        message: Snowflake,
+        quiet: Duration,
+    ) -> Option<Card> {
+        loop {
+            let reopened = {
+                let mut inner = self.lock();
+                let card = inner
+                    .open
+                    .get_mut(dialog)
+                    .filter(|c| c.message == message)?;
+                if let Some(taken) = card.take(None) {
+                    return Some(taken);
+                }
+                let (resume, reopened) = tokio::sync::oneshot::channel();
+                inner.timers.get_mut(dialog)?.resume = Some(resume);
+                reopened
+            };
+            reopened.await.ok()?;
+            tokio::time::sleep(quiet).await;
         }
     }
 
     /// Moves a card from open to taking; `None` when it is gone or already being answered.
     fn take(&self, dialog: &str) -> Option<Card> {
-        let mut inner = self.lock();
-        let card = inner.open.get_mut(dialog)?;
-        if card.state != State::Open {
-            return None;
-        }
-        card.state = State::Taking;
-        Some(card.clone())
+        self.lock().open.get_mut(dialog)?.take(None)
     }
 
     fn reopen(&self, dialog: &str) {
-        if let Some(card) = self.lock().open.get_mut(dialog) {
-            card.state = State::Open;
-        }
+        self.lock().reopen(dialog);
     }
 
     fn remove(&self, dialog: &str) -> Option<Card> {
         let mut inner = self.lock();
         if let Some(timer) = inner.timers.remove(dialog) {
-            timer.abort();
+            timer.task.abort();
         }
         inner.open.remove(dialog)
     }
@@ -1152,7 +1205,7 @@ impl<T: Runtime> Intake<T> {
         }
         self.post_parts(&dialog.id, channel, &stamp, pages).await;
         if let Some(index) = recommended {
-            self.arm_recommended(&dialog.id, index);
+            self.arm_recommended(&dialog.id, message, index);
         }
     }
 
@@ -1192,28 +1245,36 @@ impl<T: Runtime> Intake<T> {
 
     /// Starts a posted card's recommended-answer timer when the owner set `form_default_after`;
     /// it ends with the card or with intake.
-    fn arm_recommended(self: &Arc<Self>, dialog: &str, index: usize) {
+    fn arm_recommended(self: &Arc<Self>, dialog: &str, message: Snowflake, index: usize) {
         let Some(quiet) = self.settings().form_default_after else {
             return;
         };
         let me = Arc::clone(self);
         let id = dialog.to_string();
-        let timer = tokio::spawn(async move { me.recommended_after(&id, index, quiet).await });
+        let timer =
+            tokio::spawn(async move { me.recommended_after(&id, message, index, quiet).await });
         self.cards.timer(dialog, timer);
     }
 
     /// The single recommended choice after the quiet time the owner set, submitted explicitly
     /// (DESIGN 12.2 C11).
-    async fn recommended_after(&self, dialog: &str, index: usize, quiet: Duration) {
+    async fn recommended_after(
+        &self,
+        dialog: &str,
+        message: Snowflake,
+        index: usize,
+        quiet: Duration,
+    ) {
         tokio::time::sleep(quiet).await;
-        let Some(card) = self.cards.take(dialog) else {
+        let Some(card) = self.cards.take_recommended(dialog, message, quiet).await else {
             return;
         };
-        let live = self
-            .lead
-            .snapshot()
-            .and_then(|s| s.dialogs.iter().find(|d| d.id == dialog).cloned());
-        let Some(live) = live else {
+        let enabled = {
+            let active = self.jobs.ctx().config.borrow();
+            active.discord.owner == Some(self.owner)
+                && active.discord.form_default_after == Some(quiet)
+        };
+        let Some(live) = self.live_dialog(&card).filter(|_| enabled) else {
             self.cards.reopen(dialog);
             return;
         };
@@ -1284,15 +1345,17 @@ impl<T: Runtime> Intake<T> {
                 .ops_press(&press.custom_id, &press.values, press.channel)
                 .await
         };
-        if let Err(e) = self.rest.callback(&press.id, &press.token, body).await {
-            log::info("ops panel press not answered", &[("error", &e)]);
-        }
+        self.reply(press, body).await;
     }
 
     async fn refuse(&self, press: &Press, text: &str) {
         let body = json!({"type": 4, "data": {"content": text, "flags": 64}});
-        if let Err(e) = self.rest.callback(&press.id, &press.token, body).await {
-            log::info("refusal not sent", &[("error", &e)]);
+        self.reply(press, body).await;
+    }
+
+    async fn reply(&self, press: &Press, body: Value) {
+        if let Err(e) = self.rest.callback(press, body).await {
+            log::info("interaction not answered", &[("error", &e)]);
         }
     }
 
@@ -1327,6 +1390,12 @@ impl<T: Runtime> Intake<T> {
         let Some(card) = self.cards.take(&card.dialog) else {
             return;
         };
+        if !self.acknowledge_answer(&card, &press, None).await {
+            return;
+        }
+        if let Kind::Proof { key, id } = &card.kind {
+            return self.submit_proof(&card, key, id, index == 0, &press).await;
+        }
         let label = card.choices.get(index).cloned().unwrap_or_default();
         let done = if card.kind == Kind::Approval {
             let [approved, denied] = approval::words(self.language).answered;
@@ -1335,27 +1404,70 @@ impl<T: Runtime> Intake<T> {
                 card.body,
                 if index == 0 { approved } else { denied }
             )
-        } else if matches!(card.kind, Kind::Proof { .. }) {
-            // Only the recorded lane outcome can settle or change a proof card.
-            String::new()
         } else {
             format!("{}\n\nAnswered by Master: {}", card.body, neutral(&label))
         };
-        let ack = if card.kind == Kind::Approval {
-            json!({"type": 7, "data": {"content": done, "components": []}})
-        } else {
-            json!({"type": 6})
+        self.submit(card, index, done).await;
+    }
+
+    /// A deferred update leaves the buttons usable even if Discord took it but its answer was
+    /// lost. Only the closing edit after submission removes them.
+    async fn acknowledge_answer(
+        &self,
+        card: &Card,
+        press: &Press,
+        changes: Option<Vec<(usize, panel::Val)>>,
+    ) -> bool {
+        let result = self.rest.callback(press, json!({"type": 6})).await;
+        // A delayed answer must not outlive the intake or grant a former owner permission.
+        let authorized = {
+            let active = self.jobs.ctx().config.borrow();
+            active.discord.owner == Some(self.owner)
+                && (card.kind != Kind::Approval || active.discord.remote_approvals)
         };
-        if let Err(e) = self.rest.callback(&press.id, &press.token, ack).await {
-            // The answer counts only after a successful acknowledgement.
-            log::info("press not acknowledged", &[("error", &e)]);
-            return self.cards.reopen(&card.dialog);
+        {
+            let mut inner = self.cards.lock();
+            let Some(current) = inner.open.get_mut(&card.dialog) else {
+                return false;
+            };
+            if current.message != card.message || current.state != State::Taking {
+                return false;
+            }
+            if result.is_ok() && authorized {
+                // Commit an entire draft edit while we still hold the reservation. A final
+                // answer instead keeps it until submission closes the card.
+                if let Some(changes) = changes {
+                    for (index, value) in changes {
+                        if let Some(slot) = current.draft.get_mut(index) {
+                            *slot = value;
+                        }
+                    }
+                    inner.reopen(&card.dialog);
+                }
+                return true;
+            }
+            inner.reopen(&card.dialog);
         }
-        if let Kind::Proof { key, id } = &card.kind {
-            self.submit_proof(&card, key, id, index == 0, &press).await;
-        } else {
-            self.submit(card, index, done).await;
+        if let Err(error) = result {
+            log::info("press not acknowledged", &[("error", &error)]);
+            // A replay of an already acknowledged interaction says nothing about the first
+            // press's outcome. Do not contradict its result.
+            // A local answer can also have closed the OMP dialog during the wait.
+            if authorized
+                && error.code != Some(40060)
+                && (matches!(card.kind, Kind::Proof { .. }) || self.live_dialog(card).is_some())
+            {
+                let seed = format!("unconfirmed:{}:{}", self.bot, press.id);
+                self.question_notice(
+                    card.channel,
+                    Some(press.message),
+                    typed::words(self.language).unconfirmed,
+                    &seed,
+                )
+                .await;
+            }
         }
+        false
     }
 
     /// Submits choice `index` of a taken card and closes the card.
@@ -1439,34 +1551,22 @@ impl<T: Runtime> Intake<T> {
                 .answer_part(row, inbound, &card, part, reply, &words)
                 .await;
         }
-        let Some(card) = self.cards.take(&card.dialog) else {
-            return false;
-        };
         let answer = match typed_answer(&card, &inbound.text, &words) {
             Ok(a) => a,
             Err(problem) => {
-                self.cards.reopen(&card.dialog);
                 if reply {
                     self.correct(&card, row, &words.retry(&problem)).await;
                 }
                 return reply;
             }
         };
-        let live = self
-            .lead
-            .snapshot()
-            .and_then(|s| s.dialogs.iter().any(|d| d.id == card.dialog).then_some(()));
-        let outcome = match live {
-            Some(()) => self.lead.answer(&card.dialog, &answer).await,
-            None => Err("the question was already answered".into()),
+        // A valid answer that lost to a press still belongs to this question, not the inbox.
+        let Some(card) = self.cards.take(&card.dialog) else {
+            self.correct(&card, row, words.busy).await;
+            return true;
         };
-        self.cards.remove(&card.dialog);
-        let content = match outcome {
-            Ok(()) => format!("{}\n\n{}", card.body, words.answered),
-            Err(e) => format!("{}\n\nClosed: {}", card.body, neutral(&e)),
-        };
-        self.edit_closing(card.channel, card.message, &content)
-            .await;
+        let done = format!("{}\n\n{}", card.body, words.answered);
+        self.submit_value(card, answer, done).await;
         true
     }
 
@@ -1498,25 +1598,28 @@ impl<T: Runtime> Intake<T> {
                 return reply;
             }
         };
-        self.cards.set(&card.dialog, n, val);
-        let items = card.items.clone().unwrap_or_default();
-        let draft = self.cards.draft(&card.dialog);
-        let ready = !draft.contains(&panel::Val::Unset)
-            && panel::answer(&card.kind, &items, &draft, words).is_ok();
-        if !ready {
-            let name = items.get(n).map_or("", panel::label);
-            self.correct(card, row, &words.recorded(name)).await;
-            return true;
-        }
-        let Some(card) = self.cards.take(&card.dialog) else {
+        // A select or modal ACK can change which field is the only one left to answer.
+        let taken = self
+            .cards
+            .lock()
+            .open
+            .get_mut(&card.dialog)
+            .filter(|current| current.draft == card.draft)
+            .and_then(|current| current.take(Some((n, val))));
+        let Some(card) = taken else {
+            self.correct(card, row, words.busy).await;
             return true;
         };
-        match panel::answer(&card.kind, &items, &card.draft, words) {
-            Ok(value) => {
-                let done = format!("{}\n\n{}", card.body, words.answered);
-                self.submit_value(card, value, done).await;
-            }
-            Err(_) => self.cards.reopen(&card.dialog),
+        let items = card.items.as_deref().unwrap_or_default();
+        if !card.draft.contains(&panel::Val::Unset)
+            && let Ok(value) = panel::answer(&card.kind, items, &card.draft, words)
+        {
+            let done = format!("{}\n\n{}", card.body, words.answered);
+            self.submit_value(card, value, done).await;
+        } else {
+            self.cards.reopen(&card.dialog);
+            let name = items.get(n).map_or("", panel::label);
+            self.correct(&card, row, &words.recorded(name)).await;
         }
         true
     }
@@ -1524,20 +1627,25 @@ impl<T: Runtime> Intake<T> {
     /// Replies to the owner's message about a typed answer (not taken, or one part taken).
     async fn correct(&self, card: &Card, row: &QueueRow, text: &str) {
         let seed = format!("correction:{}:{}", self.bot, row.message);
+        self.question_notice(card.channel, Snowflake::parse(&row.message), text, &seed)
+            .await;
+    }
+
+    async fn question_notice(
+        &self,
+        channel: Snowflake,
+        message: Option<Snowflake>,
+        text: &str,
+        seed: &str,
+    ) {
         if let crate::relay::PartOutcome::Rejected(e)
         | crate::relay::PartOutcome::Closed(e)
         | crate::relay::PartOutcome::Uncertain(e) = self
             .rest
-            .reply_part(
-                card.channel,
-                Snowflake::parse(&row.message),
-                text,
-                &nonce(&seed, 0),
-                &[],
-            )
+            .reply_part(channel, message, text, &nonce(seed, 0), &[])
             .await
         {
-            log::info("correction not posted", &[("error", &e)]);
+            log::info("question notice not posted", &[("error", &e)]);
         }
     }
 }
@@ -1572,7 +1680,9 @@ mod tests {
         quiet: Duration,
     ) -> tokio::sync::oneshot::Receiver<Option<Value>> {
         let dialog = ask(Some(1), false);
-        cards.lock().open.insert(dialog.id.clone(), card(&dialog));
+        let posted = card(&dialog);
+        let message = posted.message;
+        cards.lock().open.insert(dialog.id.clone(), posted);
         let old = Arc::clone(cards);
         let id = dialog.id.clone();
         let deadline = tokio::time::Instant::now() + quiet;
@@ -1580,12 +1690,41 @@ mod tests {
         let timer = tokio::spawn(async move {
             tokio::time::sleep_until(deadline).await;
             let answer = old
-                .take(&dialog.id)
+                .take_recommended(&dialog.id, message, quiet)
+                .await
                 .and_then(|card| answer_of(&card, &dialog, 1));
             let _ = sent.send(answer);
         });
         cards.timer(&id, timer);
         received
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_recommended_timer_waits_for_a_failed_press_then_a_full_quiet_interval() {
+        let cards = Arc::new(Cards::default());
+        let _running = cards.running();
+        let quiet = Duration::from_secs(3);
+        let mut answer = recommended_timer(&cards, quiet);
+        cards.take("d1").unwrap();
+        // The press is still unconfirmed well past the deadline. Neither default nor give up.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(7), &mut answer)
+                .await
+                .is_err()
+        );
+        cards.reopen("d1");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), &mut answer)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), answer)
+                .await
+                .unwrap()
+                .unwrap(),
+            Some(json!({"answers": [{"id": "q1", "selectedOptions": ["Blue"]}]}))
+        );
     }
 
     #[tokio::test(start_paused = true)]

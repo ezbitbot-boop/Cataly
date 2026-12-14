@@ -225,6 +225,11 @@ manager searches its own. The unit's `Environment=` line cannot change where the
 Rolling back to a version without XDG preservation can also remove these settings on refresh.
 Automatic update/rollback still does not pass non-UTF-8 environment values to its refresh subprocess.
 
+The Linux unit uses `OOMPolicy=continue`: if the kernel kills a tool for lack of memory,
+systemd leaves the hub and other sessions running. A failure of the hub itself still triggers
+a restart. This policy does not limit memory use. `cataly service refresh` updates an existing
+Cataly-managed unit without restarting it on Linux.
+
 On macOS, refresh boots the launchd agent out and bootstraps the rewritten one, since launchd reads
 an agent only when it is bootstrapped. When launchd refuses the rewritten agent, refresh puts the
 previous one back, bootstraps it and fails with launchd's message; if that one is refused too, the
@@ -294,6 +299,11 @@ path = "/home/me/.bun/bin/omp"
 ## `[sessions]`
 
 Settings for every OMP session the hub starts, including Cataly and work sessions.
+
+Cataly sets `lsp.shared: false` for hosted sessions. An enabled language server belongs to
+the OMP process that uses it, so it does not stay warm in the project daemon after chat sleeps
+or a work session closes. This does not enable a disabled LSP or change standalone OMP.
+Concurrent sessions can each run their own server.
 
 When `memory_backend` is unset or set to `"omp"`, chat and work sessions keep OMP's existing
 settings, including an explicit `off` or a project-selected backend. To opt in to Mnemopi or
@@ -732,7 +742,9 @@ Three providers can carry the call, chosen with `provider`:
   ChatGPT Codex endpoint. The default voice is `cove`. Sign in to the Codex CLI with your ChatGPT
   account (`codex login`, not API-key login) as the OS user that runs the hub. Cataly uses the
   managed login at call start; do not copy credentials into Cataly, Discord, or a key file.
-  On Windows, use the official standalone installer or a global npm or Bun installation.
+  On Windows, install Codex CLI separately with the official standalone installer or
+  a global npm or Bun installation. Setup can check again and offer browser sign-in.
+  It never installs or updates Codex.
   Cataly checks the selected standalone release under `CODEX_HOME` (default `%USERPROFILE%\.codex`)
   and the native x64 package, not a `codex.cmd` shim, the current project or arbitrary `PATH` entries.
   Signing in does not grant realtime entitlement. A rejected or unavailable subscription call
@@ -1308,6 +1320,11 @@ Models if the process restarts or the selected conversation changes.
 Cataly's model changes three ways: Models changes it live and saves it to the configuration;
 `cataly chat model` changes it only in the running session; the owner's `model.set` saves it
 only for the next start. Saved changes use the section that already configures Cataly.
+
+For a headless Cataly chat, Models and `cataly chat model` wait up to 15 seconds for a busy
+session to become idle. You can still interrupt the turn or answer a dialog. If OMP still
+reports work at the final check, nothing is scheduled: retry once the work has finished.
+Work sessions and terminal sessions still require an idle session at submission.
 
 **📡 Watched channels** opens a private channel picker (text and forum channels, up to 25) with
 the watched channels already chosen. On submit the hub first asks Discord, once per newly picked

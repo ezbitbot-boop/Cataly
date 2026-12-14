@@ -1863,8 +1863,10 @@ fn telegram_rollover_recovers_a_final_reply_from_the_retired_conversation() {
 fn telegram_retries_unsaved_updates(full: bool) {
     let tg = FakeTelegram::start();
     let mut hub = relay_hub(Some(&tg), None, "");
-    // Create the store, then set up the failure before any update can be polled.
+    // Finish the first lead binding before stopping to seed the store. Otherwise shutdown
+    // can interrupt startup, testing a held conversation instead of Telegram's retry.
     hub.start();
+    ready(&hub, &["telegram"]);
     assert!(hub.stop().success());
     let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
     db.busy_timeout(WAIT).unwrap();

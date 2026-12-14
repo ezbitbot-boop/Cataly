@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use super::super::form::{Field, FieldKind, Limits};
 use super::super::types::Press;
 use super::typed::{self, Words};
-use super::{Card, Kind, State, neutral};
+use super::{Card, Kind, neutral};
 use crate::host::Runtime;
 use crate::host::dialogs::Question;
 use crate::relay::discord::intake::Intake;
@@ -392,22 +392,12 @@ fn ids(text: &str) -> Vec<usize> {
 }
 
 impl<T: Runtime> Intake<T> {
-    pub(super) async fn reply(&self, press: &Press, body: Value) -> bool {
-        match self.rest.callback(&press.id, &press.token, body).await {
-            Ok(()) => true,
-            Err(e) => {
-                crate::log::info("interaction not answered", &[("error", &e)]);
-                false
-            }
-        }
-    }
-
-    async fn tell(&self, press: &Press, text: &str) {
-        self.reply(
-            press,
-            json!({"type": 4, "data": {"content": text, "flags": 64}}),
-        )
-        .await;
+    /// Submit must never see an unconfirmed selection or part of a modal submission.
+    async fn change_draft(&self, dialog: &str, press: &Press, changes: Vec<(usize, Val)>) {
+        let Some(card) = self.cards.take(dialog) else {
+            return;
+        };
+        self.acknowledge_answer(&card, press, Some(changes)).await;
     }
 
     /// A select, a modal button, a modal submit or Submit on a card with fields. The owner check
@@ -415,7 +405,7 @@ impl<T: Runtime> Intake<T> {
     pub(super) async fn panel_press(self: Arc<Self>, card: Card, action: &str, press: Press) {
         let words = typed::words(self.language);
         let Some(items) = card.items.clone() else {
-            return self.tell(&press, words.not_part).await;
+            return self.refuse(&press, words.not_part).await;
         };
         if let Some(n) = action
             .strip_prefix("s:")
@@ -423,12 +413,11 @@ impl<T: Runtime> Intake<T> {
         {
             let picks: Option<Vec<usize>> = press.values.iter().map(|v| v.parse().ok()).collect();
             let fits = matches!(items.get(n), Some(Item::Choice { options, .. }) if picks.as_ref().is_some_and(|p| p.iter().all(|i| *i < options.len())));
-            if !fits || !self.reply(&press, json!({"type": 6})).await {
+            if !fits {
                 return;
             }
-            return self
-                .cards
-                .set(&card.dialog, n, Val::Picks(picks.unwrap_or_default()));
+            let changes = vec![(n, Val::Picks(picks.unwrap_or_default()))];
+            return self.change_draft(&card.dialog, &press, changes).await;
         }
         if let Some(list) = action.strip_prefix("m:") {
             let wanted = ids(list);
@@ -437,7 +426,7 @@ impl<T: Runtime> Intake<T> {
                     .iter()
                     .any(|n| !matches!(items.get(*n), Some(Item::Text { .. })))
             {
-                return self.tell(&press, words.not_part).await;
+                return self.refuse(&press, words.not_part).await;
             }
             let draft = self.cards.draft(&card.dialog);
             self.reply(&press, modal(&card.stamp, &items, &wanted, &draft, &words))
@@ -447,6 +436,7 @@ impl<T: Runtime> Intake<T> {
         if let Some(list) = action.strip_prefix("f:") {
             let wanted = ids(list);
             let mut errors = Vec::new();
+            let mut changes = Vec::new();
             for n in &wanted {
                 let Some(Item::Text { label, limits, .. }) = items.get(*n) else {
                     continue;
@@ -457,27 +447,26 @@ impl<T: Runtime> Intake<T> {
                     .find(|(id, _)| *id == format!("i{n}"))
                     .map_or_default(|(_, v)| v.clone());
                 match words.check(&neutral(label), limits, &given) {
-                    Ok(()) => self.cards.set(
-                        &card.dialog,
+                    Ok(()) => changes.push((
                         *n,
                         if given.is_empty() {
                             Val::Unset
                         } else {
                             Val::Text(given)
                         },
-                    ),
+                    )),
                     Err(e) => errors.push(e),
                 }
             }
             if errors.is_empty() {
-                self.reply(&press, json!({"type": 6})).await;
+                self.change_draft(&card.dialog, &press, changes).await;
             } else {
-                self.tell(&press, &words.not_taken(&errors)).await;
+                self.refuse(&press, &words.not_taken(&errors)).await;
             }
             return;
         }
         if action != "go" {
-            return self.tell(&press, words.not_part).await;
+            return self.refuse(&press, words.not_part).await;
         }
         let Some(card) = self.cards.take(&card.dialog) else {
             return;
@@ -485,11 +474,11 @@ impl<T: Runtime> Intake<T> {
         match answer(&card.kind, &items, &card.draft, &words) {
             Err(problems) => {
                 self.cards.reopen(&card.dialog);
-                self.tell(&press, &words.not_submitted(&problems)).await;
+                self.refuse(&press, &words.not_submitted(&problems)).await;
             }
             Ok(value) => {
-                if !self.reply(&press, json!({"type": 6})).await {
-                    return self.cards.reopen(&card.dialog);
+                if !self.acknowledge_answer(&card, &press, None).await {
+                    return;
                 }
                 let done = format!("{}\n\nAnswered by Master.", card.body);
                 self.submit_value(card, value, done).await;
@@ -499,18 +488,6 @@ impl<T: Runtime> Intake<T> {
 }
 
 impl super::Cards {
-    pub(super) fn set(&self, dialog: &str, n: usize, val: Val) {
-        let mut inner = self.lock();
-        if let Some(slot) = inner
-            .open
-            .get_mut(dialog)
-            .filter(|c| c.state == State::Open)
-            .and_then(|c| c.draft.get_mut(n))
-        {
-            *slot = val;
-        }
-    }
-
     pub(super) fn draft(&self, dialog: &str) -> Vec<Val> {
         self.lock()
             .open

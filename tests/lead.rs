@@ -707,6 +707,43 @@ fn user_entries(file: &Value, marker: &str) -> usize {
         .count()
 }
 
+#[test]
+fn a_wake_rechecks_a_timed_out_lease_before_delivering_once() {
+    let mut hub = sleepy_hub(&[], "2s", "", "");
+    hub.start();
+    let first = live(&hub, &Value::Null);
+    let session = &first["session"];
+    asleep(&hub);
+    hub.fixture("omp", "lease-stall", Some("once\n"));
+    assert!(hub.cli(&["chat", "send", "WAKE-LEASE"]).status.success());
+    let woke = live(&hub, &session["pid"]);
+    assert_eq!(woke["session"]["session_id"], session["session_id"]);
+    assert_eq!(woke["session"]["session_file"], session["session_file"]);
+    assert_eq!(asleep(&hub)["waiting"], 0);
+    assert_eq!(user_entries(&session["session_file"], "WAKE-LEASE"), 1);
+}
+
+#[test]
+fn a_wake_never_assumes_a_lease_is_free_after_two_timeouts() {
+    let mut hub = sleepy_hub(&[], "1s", "", "");
+    hub.start();
+    let first = live(&hub, &Value::Null);
+    asleep(&hub);
+    let starts = omp_starts(&hub);
+    hub.fixture("omp", "lease-stall", Some("first\nsecond\n"));
+    assert!(hub.cli(&["chat", "send", "KEEP-LEASE"]).status.success());
+    let view = held(&hub, 35);
+    assert!(view["reason"].as_str().unwrap().contains("timed out"));
+    assert_eq!(view["attempt"]["lease"]["lease"], "unknown");
+    assert_eq!(view["anchor"]["session_id"], first["session"]["session_id"]);
+    assert_eq!(view["waiting"], 1);
+    assert_eq!(omp_starts(&hub), starts);
+    assert_eq!(
+        user_entries(&first["session"]["session_file"], "KEEP-LEASE"),
+        0
+    );
+}
+
 /// An idle lead sleeps: its OMP ends and the session is kept, shown in `chat status`, `status` and
 /// `health`. A hub restart (the update path) keeps it asleep without starting OMP; an owner message
 /// then wakes it on the same session and is delivered exactly once, and it sleeps again.
@@ -1936,6 +1973,7 @@ fn as_0_2_7_held(hub: &TestHub, file: &str) {
          DROP TRIGGER binding_forgets_promise_notices; \
          DROP TABLE posted_parts; DROP TABLE promise_notices; \
          ALTER TABLE outbox_parts DROP COLUMN newline_after; \
+         DROP TABLE model_changes; \
          PRAGMA user_version = 12;",
     )
     .unwrap();
@@ -2205,6 +2243,46 @@ fn a_rejected_resume_stays_held_over_restarts_and_the_owner_is_told_once() {
     assert_eq!(back["session"]["session_id"], id, "{back}");
     assert_eq!(back["session"]["session_file"], file, "{back}");
     assert_eq!(told(&w.hub, "chat.held").len(), 1);
+    assert!(w.hub.stop().success());
+    w.no_orphans();
+}
+
+/// Both identities arrived, but the process exited while the hub awaited the bridge.
+/// Do not bind a dead session as model-unverified or lose the queued input.
+#[test]
+fn a_resume_that_exits_before_bridge_proof_keeps_the_queue_and_anchor() {
+    let mut w = wrapped("", None);
+    let first = original(&mut w);
+    let file = &first["session"]["session_file"];
+    assert!(w.hub.stop().success());
+    w.hub.fixture("omp", "no-bridge", Some(""));
+    w.hub.start();
+    let replies = w.hub.root.join("bin/omp-data/identity-replies");
+    let pid = w.hub.until(Duration::from_secs(10), || {
+        let lines = std::fs::read_to_string(&replies).ok()?;
+        lines.lines().nth(1)?.parse::<u64>().ok()
+    });
+    assert!(
+        w.hub
+            .cli(&["chat", "send", "BEFORE-PROOF"])
+            .status
+            .success()
+    );
+    kill(&pid.into());
+    let failed = held(&w.hub, 10);
+    assert_eq!(
+        failed["anchor"]["session_id"],
+        first["session"]["session_id"]
+    );
+    assert_eq!(user_entries(file, "BEFORE-PROOF"), 0);
+    assert_eq!(told(&w.hub, "chat.slow"), Vec::<Value>::new());
+    w.hub.fixture("omp", "no-bridge", None);
+    assert!(w.hub.cli(&["chat", "start"]).status.success());
+    let back = live(&w.hub, &Value::Null);
+    assert_eq!(back["session"]["session_file"], *file);
+    w.hub.until(Duration::from_secs(10), || {
+        (user_entries(file, "BEFORE-PROOF") == 1).then_some(())
+    });
     assert!(w.hub.stop().success());
     w.no_orphans();
 }

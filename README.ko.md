@@ -166,7 +166,10 @@ WSL, 관리자 권한, npm, PowerShell 명령 입력은 필요 없습니다.
 ```
 
 Windows용 설치 프로그램은 릴리스 서명을 검증한 뒤 `%LOCALAPPDATA%\Cataly`에 설치합니다.
-세션을 실행하려면 [Windows용 OMP](https://omp.sh/)를 별도로 설치하세요.
+**Connect Discord**를 누르면 기존 OMP를 찾고, 없을 때만 설치 여부를 묻습니다.
+채팅에 ChatGPT를 쓰려면 브라우저에서 로그인하고 모델을 선택하세요. Windows 로그인 시
+자동 실행은 처음 설치할 때 기본으로 선택됩니다. 업데이트할 때는 최신 설치 파일을 열어
+**Update**를 누르세요. 실행 중인 허브가 새 버전으로 재시작되며 설정은 유지됩니다.
 새 로컬 세션은 기본적으로 터미널 없이 실행합니다. Tern에서 보려면 Tern을 열고
 `[sessions]`에 `runtime = "tern"`을 설정하세요. 허브의 `Path`에 `tern.exe`가 없다면
 같은 섹션의 `tern`에 실행 파일의 절대 경로를 지정하세요.
@@ -175,7 +178,13 @@ Windows SSH 워커는 일반 체크아웃과 격리된 빈 작업공간을 모�
 **Connect Discord**에서 음성 통화도 설정할 수 있습니다. 기본값은 현재 설정 유지이며,
 **Off**로 끌 수 있습니다. 채널과 하루 통화 시간(분)을 지정하세요.
 OpenAI와 Gemini는 API 키로 과금됩니다. 가려진 입력란에 키를 넣고 하루 비용 한도(미국 달러)를
-확인하세요. **Codex**는 음성을 지원하는 구독과 `codex login`이 필요하며 API 키를 쓰지 않습니다.
+확인하세요. **Codex subscription**은 음성을 지원하는 ChatGPT 구독을 사용합니다.
+Codex CLI는 직접 설치해야 합니다. 설치돼 있지 않다면 **Codex installation guide**에서
+[공식 안내](https://developers.openai.com/codex/cli/)를 보고 설치한 뒤 **Check again**을 누르세요.
+**Skip voice changes**를 누르면 기존 음성 설정을 유지하고 채팅 설정만 마칠 수 있습니다.
+음성용 로그인이 필요하면 **Sign in with ChatGPT**를 누르세요. 채팅용 OMP와는 로그인이
+별개입니다. 자동 입장은 **Automatically join me for
+conversation**을 선택하세요. 마지막 화면에서 연결 상태를 확인할 수 있습니다.
 **Apply** 전에 제공자와 한도를 확인하세요. 글로만 대화할 때는 음성 키가 필요 없습니다.
 
 ### 처음 설정

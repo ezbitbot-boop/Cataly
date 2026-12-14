@@ -1,5 +1,6 @@
 # Installs Windows x64 Cataly from signed assets and adds its bin folder to the user PATH.
-# Does not install Bun or OMP, start the hub, write config, or register sign-in startup.
+# Does not install Bun or OMP, write config, or register sign-in startup.
+# Setup passes -Update for an existing installation to restart a running hub on the new release.
 #
 #   .\install.ps1                              # newest stable Cataly release
 #   .\install.ps1 -Tag v1.2.3                   # exact release, including prereleases
@@ -11,7 +12,8 @@ param(
     [Parameter(ParameterSetName = 'Local', Mandatory = $true)][string] $From,
     [Parameter(ParameterSetName = 'Release')][string] $Tag,
     [string] $Prefix,
-    [switch] $NoPath
+    [switch] $NoPath,
+    [switch] $Update
 )
 
 $ErrorActionPreference = 'Stop'
@@ -234,13 +236,13 @@ try {
     [IO.File]::Copy((Join-Path $Tmp $Binary), $Executable)
     # Every Windows release checks the existing store floor before activating. Do not execute
     # an arbitrary file that happens to occupy the intended installation path.
-    $InstallArgs = @('install', '--from', $Tmp)
+    $InstallArgs = if ($Update) { @('update', '--from', $Tmp) } else { @('install', '--from', $Tmp) }
     if ($Prefix) { $InstallArgs += @('--prefix', $Prefix) }
-    if ($NoPath) { $InstallArgs += '--no-path' }
+    if ($NoPath -and -not $Update) { $InstallArgs += '--no-path' }
     Write-Host "Cataly $Version for windows-x64; release key $ReleaseKey"
     & $Executable @InstallArgs
     if ($LASTEXITCODE -ne 0) { throw "Cataly installer failed with status $LASTEXITCODE" }
-    if (-not $NoPath) {
+    if (-not $NoPath -and -not $Update) {
         $Program = if ($Prefix) { $Prefix } else { Join-Path $env:LOCALAPPDATA 'Cataly' }
         $Bin = (Resolve-Path -LiteralPath (Join-Path $Program 'bin')).ProviderPath
         $Command = Join-Path $Bin 'cataly.exe'

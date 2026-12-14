@@ -165,6 +165,8 @@ fn install_for_wizard(hub: &TestHub) -> PathBuf {
 #[derive(Clone, Copy)]
 enum WizardAction {
     StopAtInvite,
+    #[cfg(feature = "voice")]
+    DownloadOmp,
     StartAtSignIn,
     #[cfg(feature = "voice")]
     DeclineVoice,
@@ -178,6 +180,8 @@ impl WizardAction {
         match self {
             Self::Apply(voice) => (voice, "", true),
             Self::StopAtInvite => ("", "", false),
+            #[cfg(feature = "voice")]
+            Self::DownloadOmp => ("Codex", "off", true),
             Self::StartAtSignIn => ("", "", true),
             #[cfg(feature = "voice")]
             Self::DeclineVoice => ("OpenAI", "", false),
@@ -202,11 +206,63 @@ fn start_wizard(hub: &TestHub, runtime: &Path, action: WizardAction) -> std::pro
         .unwrap()
 }
 
-// Drive the same pipe protocol as the GUI, through the signed version that was just installed.
-fn run_wizard(hub: &TestHub, runtime: &Path, action: WizardAction) -> Vec<String> {
-    const VOICE_KEY: &str = "test-voice-key-must-not-be-logged";
+const VOICE_KEY: &str = "test-voice-key-must-not-be-logged";
+
+fn reply_to_prompt(
+    line: &str,
+    action: WizardAction,
+    tools: bool,
+    input: &mut Option<std::process::ChildStdin>,
+) -> Option<&'static str> {
     let stop_at_invite = matches!(action, WizardAction::StopAtInvite);
     let (voice, auto_join, apply) = action.answers();
+    if stop_at_invite && line.starts_with("\x1eL https://discord.com/oauth2/") {
+        drop(input.take());
+        None
+    } else if line.starts_with("\x1eP Install OMP?") {
+        Some(if tools { "yes" } else { "skip" })
+    } else if line.starts_with("\x1eP Other chat models:")
+        || line.starts_with("\x1eP Chat sign-in:")
+        || line.starts_with("\x1eP Codex CLI required:")
+    {
+        Some("skip")
+    } else if line.starts_with("\x1eP Codex sign-in:") {
+        Some("")
+    } else if line.starts_with("\x1eP Discord voice:") {
+        Some(voice)
+    } else if line.starts_with("\x1eP Codex auto-join:") {
+        Some(auto_join)
+    } else if line.starts_with("\x1eP Voice channel") {
+        Some("Lounge")
+    } else if line.starts_with("\x1eP Daily call limit") {
+        Some("12")
+    } else if line.starts_with("\x1eP Daily spending limit") {
+        Some("0.75")
+    } else if line.starts_with("\x1eS ") && line.contains("voice API key") {
+        Some(VOICE_KEY)
+    } else if line.starts_with("\x1eS ") {
+        Some(TEST_BOT_TOKEN)
+    } else if tools
+        && (line.starts_with("\x1eP Chat model:") || line.starts_with("\x1eP Enter a chat model"))
+    {
+        Some("")
+    } else if line.starts_with("\x1eP Chat model:") {
+        Some("1")
+    } else if line.starts_with("\x1eP Apply these changes?") {
+        Some(if apply { "yes" } else { "no" })
+    } else {
+        None
+    }
+}
+
+// Drive the same pipe protocol as the GUI, through the signed version that was just installed.
+fn run_wizard(hub: &TestHub, runtime: &Path, action: WizardAction) -> Vec<String> {
+    let stop_at_invite = matches!(action, WizardAction::StopAtInvite);
+    #[cfg(feature = "voice")]
+    let tools = matches!(action, WizardAction::DownloadOmp);
+    #[cfg(not(feature = "voice"))]
+    let tools = false;
+    let (_, _, apply) = action.answers();
     let mut child = start_wizard(hub, runtime, action);
     let mut input = child.stdin.take();
     let output = BufReader::new(child.stdout.take().unwrap());
@@ -219,31 +275,14 @@ fn run_wizard(hub: &TestHub, runtime: &Path, action: WizardAction) -> Vec<String
     });
     let (tx, rx) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
+        let mut rechecked = false;
         for line in output.lines() {
             let line = line.unwrap();
-            let reply = if stop_at_invite && line.starts_with("\x1eL https://discord.com/oauth2/") {
-                drop(input.take());
-                None
-            } else if line.starts_with("\x1eP Discord voice:") {
-                Some(voice)
-            } else if line.starts_with("\x1eP Codex auto-join:") {
-                Some(auto_join)
-            } else if line.starts_with("\x1eP Voice channel") {
-                Some("Lounge")
-            } else if line.starts_with("\x1eP Daily call limit") {
-                Some("12")
-            } else if line.starts_with("\x1eP Daily spending limit") {
-                Some("0.75")
-            } else if line.starts_with("\x1eS ") && line.contains("voice API key") {
-                Some(VOICE_KEY)
-            } else if line.starts_with("\x1eS ") {
-                Some(TEST_BOT_TOKEN)
-            } else if line.starts_with("\x1eP Chat model:") {
-                Some("1")
-            } else if line.starts_with("\x1eP Apply these changes?") {
-                Some(if apply { "yes" } else { "no" })
+            let reply = if !rechecked && line.starts_with("\x1eP Codex CLI required:") {
+                rechecked = true;
+                Some("retry")
             } else {
-                None
+                reply_to_prompt(&line, action, tools, &mut input)
             };
             if tx.send(line).is_err() {
                 break;
@@ -255,7 +294,14 @@ fn run_wizard(hub: &TestHub, runtime: &Path, action: WizardAction) -> Vec<String
         }
     });
     let mut lines = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(if stop_at_invite { 18 } else { 55 });
+    let deadline = Instant::now()
+        + Duration::from_secs(if tools {
+            600
+        } else if stop_at_invite {
+            18
+        } else {
+            55
+        });
     let timed_out = loop {
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(line) => lines.push(line),
@@ -317,6 +363,55 @@ fn stop_installed_hub(hub: &TestHub) {
 }
 
 #[test]
+fn setup_updates_a_running_native_hub_and_keeps_its_settings() {
+    use support::release::{bump, release, variant};
+
+    let mut hub = TestHub::new("[update]\ncheck = false\n# keep my settings\n");
+    let saved = std::fs::read(hub.config_path()).unwrap();
+    let runtime = install_for_wizard(&hub);
+    let version = bump(V1, 1);
+    let assets = release(
+        &hub.root.join("new release"),
+        &variant(&version, false),
+        &version,
+    );
+    hub.env
+        .push(("CATALY_RELEASE_KEY".into(), key_hex().into()));
+    hub.start_as(runtime.to_str().unwrap());
+    let old = hub.pid();
+    assert_eq!(hub.json(&["status", "--json"])["version"], V1);
+    let script = include_str!("../install.ps1");
+    let key = script
+        .lines()
+        .find(|line| line.starts_with("$ReleaseKey = "))
+        .unwrap();
+    let bootstrap = hub.root.join("install.ps1");
+    std::fs::write(
+        &bootstrap,
+        script.replace(key, &format!("$ReleaseKey = '{}'", key_hex())),
+    )
+    .unwrap();
+    let shell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let updated = hub.sandboxed(shell)
+        .env("OS", "Windows_NT")
+        .env("PROCESSOR_ARCHITECTURE", "AMD64")
+        .env("BOOTSTRAP", bootstrap)
+        .env("ASSETS", assets)
+        .args(["-NoProfile", "-NonInteractive", "-Command",
+            "& ([ScriptBlock]::Create([IO.File]::ReadAllText($env:BOOTSTRAP))) -From $env:ASSETS -Update"])
+        .output().unwrap();
+    assert!(updated.status.success(), "{}", text(&updated));
+    assert!(hub.wait_exit(Duration::from_secs(15)).success());
+    let new = hub.json(&["status", "--json"]);
+    assert_ne!(new["pid"], old);
+    assert_eq!(new["version"], version);
+    assert_eq!(std::fs::read(hub.config_path()).unwrap(), saved);
+    assert!(runtime.is_file(), "rollback image must remain installed");
+    stop_installed_hub(&hub);
+}
+
+#[test]
 fn native_onboarding_saves_the_token_starts_the_hub_and_confirms_the_real_panel() {
     const OPS: &str = "500000000000000011";
     let fake = FakeDiscord::start();
@@ -331,6 +426,12 @@ fn native_onboarding_saves_the_token_starts_the_hub_and_confirms_the_real_panel(
     ));
     let runtime = install_for_wizard(&hub);
     let first = run_wizard(&hub, &runtime, WizardAction::Apply(""));
+    let install = first
+        .iter()
+        .position(|s| s.starts_with("\x1eP Install OMP?"))
+        .unwrap();
+    assert!(install < first.iter().position(|s| s.starts_with("\x1eS ")).unwrap());
+    assert!(!hub.root.join("local/omp/omp.exe").exists());
     assert!(first.iter().any(|line| line.starts_with("\x1eS ")));
     assert!(first.iter().any(|line| line.starts_with("\x1eP Apply")));
     assert!(
@@ -427,6 +528,112 @@ fn verify_sign_in_recovery(hub: &TestHub, runtime: &Path) {
 
 #[test]
 #[cfg(feature = "voice")]
+fn windows_setup_installs_only_omp_and_keeps_codex_manual() {
+    // Like the stock OMP contract tests, this explicitly opts into external downloads.
+    if std::env::var("CATALY_CONTRACT_WINDOWS_OMP_INSTALL").as_deref() != Ok("1") {
+        return;
+    }
+    let fake = FakeDiscord::start();
+    fake.set_token(TEST_BOT_TOKEN);
+    fake.join(GUILD, "Onboarding test server");
+    fake.named("500000000000000010", "cataly", 0, GUILD);
+    fake.named("500000000000000011", "cataly-ops", 0, GUILD);
+    fake.named("500000000000000012", "Lounge", 2, GUILD);
+    fake.forum("500000000000000013", "cataly-work", &[]);
+    let hub = TestHub::new(&format!(
+        "[update]\ncheck = false\n[discord]\napi_base = \"{}\"\n",
+        fake.base()
+    ));
+    let runtime = install_for_wizard(&hub);
+    let run = || run_wizard(&hub, &runtime, WizardAction::DownloadOmp);
+    let first = run();
+    assert!(
+        first
+            .iter()
+            .any(|s| s.contains("Downloading and verifying OMP"))
+    );
+    assert!(first.iter().any(|s| s.starts_with("\x1eD ")));
+    let omp = hub.root.join("local/omp/omp.exe");
+    let codex = hub.root.join("local/Programs/OpenAI/Codex/bin/codex.exe");
+    let stamp = || std::fs::metadata(&omp).unwrap().modified().unwrap();
+    let original = stamp();
+    let saved = std::fs::read_to_string(hub.config_path()).unwrap();
+    assert!(!saved.contains("[voice]"));
+    assert!(!codex.exists());
+    let second = run();
+    assert!(
+        !second
+            .iter()
+            .any(|s| s.contains("Downloading and verifying"))
+    );
+    assert_eq!(original, stamp());
+    assert!(!codex.exists());
+    assert_eq!(std::fs::read_to_string(hub.config_path()).unwrap(), saved);
+    for lines in [first, second] {
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.starts_with("\x1eP Codex CLI required:"))
+                .count(),
+            2
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.contains("Codex sign-in:") || l.contains("Codex auto-join:"))
+        );
+    }
+    stop_installed_hub(&hub);
+}
+
+#[cfg(feature = "voice")]
+fn verify_codex_sign_in(hub: &TestHub, runtime: &Path) {
+    let codex = hub.root.join("local/Programs/OpenAI/Codex/bin/codex.exe");
+    assert!(!codex.exists(), "API voice must not install Codex");
+    std::fs::create_dir_all(codex.parent().unwrap()).unwrap();
+    let built = Command::new("rustc")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/codex_login.rs"))
+        .args(["--edition=2024", "-o"])
+        .arg(&codex)
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{}", text(&built));
+    let original = support::release::sha256(&std::fs::read(&codex).unwrap());
+    let lines = run_wizard(hub, runtime, WizardAction::Codex("on"));
+    assert!(
+        lines.iter().any(|l| l.starts_with("\x1eP Codex sign-in:")),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("\x1eN Codex CLI and ChatGPT voice sign-in verified"))
+    );
+    assert!(lines.iter().all(|l| !l.contains("fixture-account")));
+    assert_eq!(
+        support::release::sha256(&std::fs::read(&codex).unwrap()),
+        original
+    );
+    assert!(
+        lines.iter().all(|l| {
+            !l.contains("voice API key") && !l.starts_with("\x1eP Daily spending limit")
+        })
+    );
+    let login = lines
+        .iter()
+        .position(|l| l.contains("codex login") && l.contains("12 minutes a day"))
+        .unwrap();
+    assert!(lines[login].contains("auto-join on"));
+    assert!(lines[login].contains("subscription quota"));
+    let apply = lines
+        .iter()
+        .position(|l| l.starts_with("\x1eP Apply"))
+        .unwrap();
+    assert!(login < apply);
+}
+
+#[test]
+#[cfg(feature = "voice")]
 fn native_voice_setup_requires_opt_in_and_keeps_separate_provider_keys() {
     let fake = FakeDiscord::start();
     fake.set_token(TEST_BOT_TOKEN);
@@ -483,32 +690,23 @@ fn native_voice_setup_requires_opt_in_and_keeps_separate_provider_keys() {
     }
     let saved = config()["voice"].clone();
     assert_eq!(saved["provider"].as_str(), Some("gemini"));
-    run_wizard(&hub, &runtime, WizardAction::Apply(""));
-    assert_eq!(config()["voice"], saved);
-    let lines = run_wizard(&hub, &runtime, WizardAction::Codex("on"));
-    assert!(
-        lines.iter().all(|l| {
-            !l.contains("voice API key") && !l.starts_with("\x1eP Daily spending limit")
-        })
-    );
-    let login = lines
-        .iter()
-        .position(|l| l.contains("codex login") && l.contains("12 minutes a day"))
-        .unwrap();
-    assert!(lines[login].contains("auto-join on"));
-    assert!(lines[login].contains("subscription quota"));
-    let apply = lines
-        .iter()
-        .position(|l| l.starts_with("\x1eP Apply"))
-        .unwrap();
-    assert!(login < apply);
+    for action in [WizardAction::Apply(""), WizardAction::Codex("on")] {
+        run_wizard(&hub, &runtime, action);
+        assert_eq!(config()["voice"], saved);
+    }
+    verify_codex_sign_in(&hub, &runtime);
     let subscription = &config()["voice"];
     assert_eq!(subscription["provider"].as_str(), Some("codex"));
     assert_eq!(subscription["codex_auto_join"].as_bool(), Some(true));
     assert_eq!(subscription["daily_minutes"].as_integer(), Some(12));
     assert!(subscription.get("key_file").is_none());
     assert!(subscription.get("spending_cap_usd").is_none());
-    run_wizard(&hub, &runtime, WizardAction::Codex(""));
+    let again = run_wizard(&hub, &runtime, WizardAction::Codex(""));
+    assert!(!again.iter().any(|l| l.starts_with("\x1eP Codex sign-in:")));
+    assert!(
+        again.iter().any(|l| l.contains("Auto-join is on")),
+        "{again:?}"
+    );
     assert_eq!(&config()["voice"], subscription);
     run_wizard(&hub, &runtime, WizardAction::Codex("off"));
     assert_eq!(config()["voice"]["codex_auto_join"].as_bool(), Some(false));
@@ -555,6 +753,7 @@ fn native_onboarding_finds_stock_omp_outside_path_and_answers_in_the_home_channe
     let exe = dir.join("omp.exe");
     std::fs::copy(installed_omp(), &exe).unwrap();
     let lines = run_wizard(&hub, &runtime, WizardAction::Apply(""));
+    assert!(!lines.iter().any(|s| s.starts_with("\x1eP Install OMP?")));
     assert!(lines.iter().any(|s| s == "1. fake/primary"), "{lines:?}");
     assert!(lines.iter().any(|s| s == "\x1eM fake/primary"), "{lines:?}");
     assert!(

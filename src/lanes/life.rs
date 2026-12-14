@@ -721,12 +721,7 @@ impl<R: Runtime> Lanes<R> {
             return Self::lease_free_on(worker, id).await;
         }
         let path = self.env.omp.path()?;
-        match crate::omp::usage::lease(&path, &[id]).await {
-            Ok(l) if l.held.iter().any(|h| h == id) => Some(false),
-            Ok(l) if l.unknown.iter().any(|u| u == id) => None,
-            Ok(_) => Some(true),
-            Err(_) => None,
-        }
+        crate::omp::usage::lease(&path, &[id]).await.ok()?.free(id)
     }
 
     /// Follows one lane session: lost on an exit not asked for (LANE req. 67), the held-lane turn

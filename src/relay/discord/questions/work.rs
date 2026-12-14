@@ -10,11 +10,7 @@ impl<T: Runtime> Intake<T> {
     pub(super) async fn work_press(&self, press: &Press, lang: Language) {
         if let Err(error) = self
             .rest
-            .callback(
-                &press.id,
-                &press.token,
-                json!({"type": 5, "data": {"flags": 64}}),
-            )
+            .callback(press, json!({"type": 5, "data": {"flags": 64}}))
             .await
         {
             log::info("work action not acknowledged", &[("error", &error)]);

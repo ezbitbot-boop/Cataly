@@ -3,9 +3,11 @@
 # starts a model session.
 #   omp --version            -> "omp/<omp-data/version>" (19.1.1 when the file is absent)
 #   omp usage --json         -> omp-data/usage.json; exit 1 when absent (usage unavailable)
-#   omp usage reset [target]  -> the line appended to omp-data/resets; "spent <target>" or a list
+#   omp usage reset [target|--json] -> logged in omp-data/resets; "spent <target>" or a list
 #   with omp-data/reset-hold   a spend waits for its removal, then fails after recording the attempt
 #   omp session lease --json -> omp-data/lease.json, else {"held":[],"unknown":[]}
+#                               lease-stall delays the next check past its deadline; each
+#                               check consumes one line, then lease.json answers as usual
 #   omp config get modelRoles --json -> omp-data/model-roles.json; exit 1 when absent
 #   rpc mode (--mode rpc-ui) -> exit 3 (no rpc-ui in this fake) unless omp-data/rpc exists; then a
 #                               minimal rpc-ui peer: the ready frame, every command answered with
@@ -608,6 +610,9 @@ rpc() {
             esac
         fi
         printf '{"type":"response","id":"%s","command":"%s","success":%s,"data":%s}\n' "$cid" "$kind" "$ok" "$data"
+        if [ "$kind" = get_state ] && [ -n "$resume" ] && [ -f "$dir/no-bridge" ]; then
+            echo "$$" >> "$dir/identity-replies"
+        fi
         case "$kind" in
         prompt | follow_up)
             [ "$ok" = true ] && [ -f "$dir/turns" ] && turn "$line" "$cid" ;;
@@ -646,9 +651,8 @@ config)
 usage)
     if [ "$2" = reset ]; then
         echo "$*" >> "$dir/resets"
-        if [ -z "$3" ]; then
-            echo "Pro openai-codex/1 (1 saved)"
-            echo "Team openai-codex/2 (1 saved)"
+        if [ "$3" = --json ]; then
+            echo '{"accounts":[{"provider":"openai-codex","credentialId":2,"accountId":"team-id","availableCount":1,"redeemableCount":1},{"provider":"openai-codex","credentialId":1,"email":"PRO@example.invalid","availableCount":1,"redeemableCount":0,"unavailableReason":"limit not reached"}]}'
         elif [ -f "$dir/reset-hold" ]; then
             while [ -f "$dir/reset-hold" ]; do sleep 0.05; done
             echo "reset result lost" >&2
@@ -664,6 +668,11 @@ usage)
     fi
     ;;
 session)
+    if [ -s "$dir/lease-stall" ]; then
+        sed '1d' "$dir/lease-stall" > "$dir/lease-rest"
+        mv "$dir/lease-rest" "$dir/lease-stall"
+        exec sleep 45
+    fi
     if [ -f "$dir/lease.json" ]; then
         cat "$dir/lease.json"
     else

@@ -24,6 +24,20 @@
 set -eu
 export LC_ALL=C
 
+# These two binaries account for about 40% of the Apple Silicon test time. Cargo
+# runs the selected binaries serially and fails if a named target disappears.
+# The core shard keeps every other target, including newly added ones.
+long_tests="lanes workers"
+case ${CATALY_TEST_SHARD:-} in
+	long)
+		for name in $long_tests; do set -- "$@" --test "$name"; done
+		exec cargo test --locked --no-fail-fast "$@"
+		;;
+	core) ;;
+	"") long_tests="" ;;
+	*) echo "Unknown CATALY_TEST_SHARD: $CATALY_TEST_SHARD" >&2; exit 1 ;;
+esac
+
 jobs=${CATALY_TEST_JOBS:-$(getconf _NPROCESSORS_ONLN)}
 work=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/ci-test.XXXXXX")
 trap 'rm -rf "$work"' EXIT
@@ -39,6 +53,7 @@ jq -r 'select(.reason == "compiler-artifact" and .profile.test) | .target
 {
 	if grep -qx lib "$work/all"; then echo --lib; fi
 	grep '^test ' "$work/all" | while read -r _ name src; do
+		case " $long_tests " in *" $name "*) continue ;; esac
 		echo "$(wc -c < "$src") $name"
 	done | sort -rn | while read -r _ name; do echo "--test $name"; done | awk '!seen[$0]++'
 	if grep -qx bins "$work/all"; then echo --bins; fi

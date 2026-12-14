@@ -68,6 +68,16 @@ fn event_from_row(r: &Row<'_>) -> rusqlite::Result<EventRecord> {
 }
 
 impl Reads {
+    pub(crate) fn model_change(&self, key: &str) -> rusqlite::Result<Option<(String, String)>> {
+        self.0
+            .query_row(
+                "SELECT id, payload FROM model_changes WHERE key = ?1",
+                [key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+    }
+
     /// A consistent copy of the whole store at `path` through SQLite's online backup, for the home
     /// backup (owner decision 16): never the live file, its WAL or its journal.
     pub(crate) fn snapshot_into(&self, path: &std::path::Path) -> rusqlite::Result<()> {

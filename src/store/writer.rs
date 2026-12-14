@@ -45,6 +45,14 @@ pub(crate) enum Request {
     Recover(i64, Reply<Recovery>),
     Maintain(i64, Reply<Vec<String>>),
     Host(Box<super::host::HostWrite>, Reply<super::host::HostDone>),
+    BeginModelChange {
+        key: String,
+        id: String,
+        payload: String,
+        replace: Option<String>,
+        reply: Reply<()>,
+    },
+    FinishModelChange(String, String, Reply<()>),
     Relay(
         Box<super::relay::RelayWrite>,
         Reply<super::relay::RelayDone>,
@@ -110,6 +118,28 @@ fn execute(tx: &Transaction<'_>, req: Request) -> Finisher {
         Request::Host(write, r) => step(tx, r, |t| {
             super::host::write(t, &write, crate::sys::now_ms())
         }),
+        Request::BeginModelChange {
+            key,
+            id,
+            payload,
+            replace,
+            reply,
+        } => step(tx, reply, |t| {
+            let rows = match replace {
+                None => t.execute(
+                    "INSERT INTO model_changes (key, id, payload) VALUES (?1, ?2, ?3)",
+                    params![key, id, payload],
+                ),
+                Some(old) => t.execute(
+                    "UPDATE model_changes SET id = ?2, payload = ?3 WHERE key = ?1 AND id = ?4",
+                    params![key, id, payload, old],
+                ),
+            }?;
+            changed_one(rows)
+        }),
+        Request::FinishModelChange(key, id, r) => {
+            step(tx, r, |t| finish_model_change(t, &key, &id))
+        }
         Request::Relay(write, r) => step(tx, r, |t| {
             super::relay::write(t, &write, crate::sys::now_ms())
         }),
@@ -165,6 +195,26 @@ fn execute(tx: &Transaction<'_>, req: Request) -> Finisher {
         Request::Recover(now, r) => step(tx, r, |t| recover(t, now)),
         Request::Maintain(now, r) => step(tx, r, |t| maintain(t, now)),
     }
+}
+
+fn changed_one(rows: usize) -> rusqlite::Result<()> {
+    if rows == 1 {
+        Ok(())
+    } else {
+        Err(rusqlite::Error::StatementChangedRows(rows))
+    }
+}
+
+pub(super) fn finish_model_change(
+    tx: &Transaction<'_>,
+    key: &str,
+    id: &str,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM model_changes WHERE key = ?1 AND id = ?2",
+        params![key, id],
+    )
+    .and_then(changed_one)
 }
 
 /// Runs one request inside a savepoint; its reply waits for the batch commit.

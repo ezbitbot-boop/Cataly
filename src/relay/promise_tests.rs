@@ -516,6 +516,7 @@ async fn post(store: &Store, source: &str, to: &str, text: &str, confirm: bool) 
         .unwrap();
     store
         .relay(RelayWrite::Outbox {
+            recall: None,
             relay: "discord".into(),
             room: "channel".into(),
             source: source.into(),

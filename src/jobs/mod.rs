@@ -101,10 +101,6 @@ pub(crate) struct Ctx {
     pub(crate) config: watch::Receiver<Arc<Config>>,
     /// Applies a reloaded config (`config.reload`, SIGHUP, the ops panel's channel picker).
     config_tx: watch::Sender<Arc<Config>>,
-    /// SHA-256 of the config file as last applied, so `setup` can tell whether a saved file is live.
-    config_digest: Mutex<Option<String>>,
-    /// When the config in force was applied (Unix ms).
-    config_applied_ms: std::sync::atomic::AtomicI64,
     pub(crate) files_dir: PathBuf,
     pub(crate) update_log: PathBuf,
     /// The config file; its directory holds `secrets/`.
@@ -147,8 +143,6 @@ impl Ctx {
             store,
             config: config_tx.subscribe(),
             config_tx,
-            config_digest: Mutex::new(crate::config::file_digest(&files.config_file)),
-            config_applied_ms: std::sync::atomic::AtomicI64::new(now_ms()),
             files_dir: files.dir,
             update_log: files.update_log,
             config_file: files.config_file,
@@ -179,18 +173,10 @@ impl Ctx {
             .clone()
     }
 
-    /// SHA-256 of the config file as last applied.
-    pub(crate) fn config_digest(&self) -> Option<String> {
-        self.config_digest
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-    }
-
-    /// When the config in force was applied (Unix ms): at start or by the last reload.
-    pub(crate) fn config_applied_ms(&self) -> i64 {
-        self.config_applied_ms
-            .load(std::sync::atomic::Ordering::Acquire)
+    /// Take the error while the same watch version is still borrowed.
+    pub(crate) fn config_status(&self) -> (Arc<Config>, Option<String>) {
+        let current = self.config.borrow();
+        (Arc::clone(&current), self.config_error())
     }
 
     /// The Discord client for the current settings and token; rebuilt when either changes.
@@ -497,18 +483,14 @@ impl Jobs {
         let loaded = crate::config::session::profile_migration::load(state, &ctx.config_file);
         match loaded {
             Ok(config) => {
-                let digest = crate::config::file_digest(&ctx.config_file);
                 let jobs = config.jobs.len();
                 log::set_level(config.hub.log_level);
-                ctx.config_applied_ms
-                    .store(now_ms(), std::sync::atomic::Ordering::Release);
-                ctx.config_tx.send_replace(Arc::new(config));
-                *ctx.config_error
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = None;
-                *ctx.config_digest
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = digest;
+                ctx.config_tx.send_modify(|current| {
+                    *current = config.applied();
+                    *ctx.config_error
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = None;
+                });
                 if let Err(e) = self.config_outcome(None).await {
                     log::warn("config event not recorded", &[("error", &e)]);
                 }

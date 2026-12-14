@@ -47,10 +47,12 @@ pub(crate) const LEAD_GUIDANCE: &str = concat!(
 );
 /// Obligations listed in one stop notice (DISC-OUT req. 35).
 const STOP_LIST: usize = 5;
-/// What the lead sees when rule 0 refuses its shell command (DESIGN 9.2): what, why, what to say.
-const LEAD_RULE_ZERO: &str = "No command ran: built-in shell rule 0 refuses `omp usage reset` and \
-setting a reset option with `omp config set`, because they spend a saved usage reset and you never \
-spend on your own. If a reset is needed, tell the owner why; it is used only on his word.";
+/// Rule 0 vetoes the shell, not an explicit owner request through the lead tool (DESIGN 9.2).
+const LEAD_RULE_ZERO: &str = "No command ran: built-in shell rule 0 blocks `omp usage reset` and \
+reset settings even for the owner. Only the lead can call the Cataly tool directly: op omp.reset \
+with message alone lists accounts. For an explicitly requested spend, use that same message and \
+the listed reset target without asking again. Otherwise do not spend; tell the owner only what \
+you verified.";
 
 /// What a session sees when its `bash` line runs its own tool by name (DESIGN 12.2 A13).
 fn own_tool_in_shell(tool: &str) -> String {
@@ -488,6 +490,14 @@ pub(crate) async fn serve<R, W>(
                     && let Some(latest) = request.params.get("latest").and_then(Value::as_u64)
                 {
                     super::memory::announce(hub, &handle, &key, worker, &session, latest);
+                }
+                // The extension closes a connection it has heard nothing on for its silence window,
+                // so a ping is answered: a turn that calls no tool for longer than that keeps its
+                // connection.
+                if method == "bridge.ping"
+                    && tx.send(Response::ok(request.id, json!({}))).await.is_err()
+                {
+                    break;
                 }
             }
             "bridge.reply" | "bridge.memory_reply" => {}
@@ -1175,6 +1185,7 @@ mod tests {
         .await
         .unwrap();
         let out = |source: &str| RelayWrite::Outbox {
+            recall: None,
             relay: "discord".into(),
             room: "c".into(),
             source: source.into(),
@@ -1339,6 +1350,7 @@ mod tests {
         );
         store
             .relay(RelayWrite::Outbox {
+                recall: None,
                 relay: "discord".into(),
                 room: "restart".into(),
                 source: "201~restart".into(),

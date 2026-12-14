@@ -1,5 +1,6 @@
 name: ci watch
 
+# Manual by default. Set CI_AUTO_RETRY=on to enable automatic sweeps.
 # Runs the failed jobs of a failed ci run on an open pull request or of the newest push run on main
 # again, up to the run's third attempt (scripts/ci-watch.sh). A third failure on main opens the issue
 # "main CI fails after 3 attempts" (or updates the open one), and a later passing main run closes
@@ -23,15 +24,14 @@ permissions:
   issues: write
   pull-requests: read
 
-# One sweep at a time; a newer trigger waits for the running one and replaces any already waiting.
-concurrency:
-  group: ci-watch
-  cancel-in-progress: false
-
 jobs:
   watch:
     name: watch
-    if: github.repository == 'vntrevx/Cataly'
+    if: github.repository == 'vntrevx/Cataly' && (github.event_name == 'workflow_dispatch' || vars.CI_AUTO_RETRY == 'on')
+    # Serialize only enabled sweeps. A skipped automatic trigger must not displace a manual one.
+    concurrency:
+      group: ci-watch
+      cancel-in-progress: false
     runs-on: ${{ vars.CUE_RUNNER == 'on' && fromJSON('["self-hosted", "linux", "x64", "cue"]') || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:

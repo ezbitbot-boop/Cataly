@@ -280,7 +280,9 @@ time with immediate "busy" refusal; delivery receipts keyed by request ID (HOST-
   nothing secret in argv (HOST-06, req. 21).
 - Start sequence: record first, then spawn. Cataly and work sessions have 60 s per attempt to confirm
   readiness and identity, a notice at 15 s, and a 5-minute window for exact-session retry after a
-  timeout with proven exit. See the startup rules in [configuration](docs/config.md#cataly).
+  timeout with proven exit. A headless process that closes its output before binding fails
+  that attempt even if it already reported its identity twice. See the startup rules in
+  [configuration](docs/config.md#cataly).
 - Close: end stdin, wait 15 s, SIGTERM, 5 s, SIGKILL; signals only to the hub's own unreaped child.
 - At binding time the transcript is whatever `get_state` reports, not the path the hub asked for: OMP gives a
   process a fresh sibling file (new session ID, `parentSession` set) when another live process already holds the
@@ -558,6 +560,10 @@ relay destinations, or kept locally. Messenger posts never mention anyone and pa
   a migration the hub writes `VACUUM INTO <state>/backup/cataly-v<N>.db`. Each migration declares whether it is
   additive; the store records the lowest schema a binary must know to open it (`meta.min_reader`). A binary
   older than that refuses to start and names the backup to restore. No down-migrations.
+  Web stores used versions 16 and 17 for different additions. For stores marked by `web_rooms`
+  at a known version, the migrator checks for the missing release steps even if the version
+  already reached the current one. It applies only the missing steps after backup, without
+  resetting the version or removing web tables.
 
 ### 7.3 Schema outline
 
@@ -676,8 +682,11 @@ not establish a hard no-spend guarantee:
   `codexResets.autoRedeemWeekly`, `claudeResets.autoRedeem5h`, `claudeResets.autoRedeemWeekly` and
   `claudeResets.autoRedeemFable`. This stops only OMP's automatic redemption in the configured session.
   An explicit CLI/API request with usable credentials need not consult those settings. The hub runs
-  `omp usage reset` only for Cataly's `omp.reset`. The lead matches the owner's explicit choices to
-  listed accounts, honors exclusions and asks about ambiguous names. The hub admits one attempt per
+  `omp usage reset` only for Cataly's `omp.reset`. The read-only `--json` listing pairs each
+  credential ID with its configured `[ops.accounts]` name, saved balance and usable balance.
+  The lead matches explicit choices, honors exclusions and asks only about ambiguous names.
+  A lost response is not proof that nothing was spent: read the original result and check balances
+  without repeating the spend. The hub admits one attempt per
   canonical provider and numeric credential ID per message, one account at a time. Listing spends
   nothing. Before starting OMP it records the target and the old message key together in `once_ids`.
   A companion marker distinguishes these writes from older spends with no known target. Those block
@@ -935,10 +944,11 @@ OMP version under test, `biome` for lint and format.
 
 | Workflow | Runners | Contents |
 | --- | --- | --- |
-| On every pull request and push to `main` | `ubuntu-latest` (x64; the owner's self-hosted `cue` runner for `targets`, `cargo deny` and the two x64 build jobs while the variable `CUE_RUNNER` is `on`, never for a fork's pull request), `ubuntu-24.04-arm`, `macos-latest` (arm64), `macos-15-intel`; a pull request runs the macOS rows only with the label `macos` | fmt, clippy `-D warnings`, tests with `--locked`, `cargo deny`, bridge type check and tests, release build, binary size and idle memory, each failing past its per-target limit in `ci.yml`; every `contract*` suite against both OMP 19.1.1 (the minimum) and the latest stock release, resolved once per run, each verified against its published `SHA256SUMS.txt` |
-| Nightly | same four | The same minimum/latest stock-OMP contract jobs (IR-38) |
-| After a nightly or dispatched run on `main` (`omp-follow.yml`) | `ubuntu-latest` | Reads the run's latest-OMP contract jobs. A release newer than `TESTED` that passed on all four targets: a pull request raising `TESTED`, its body linking the run. One that failed: the issue "OMP vX.Y.Z breaks the contract suite" with the failing tests, targets, run link and log excerpts. An open pull request or issue is updated, never duplicated (`scripts/omp-follow.sh`) |
-| Release (tag `v*`) | all five targets | Requires a green full `ci` on the tag commit from a push to `main` or an all-platform dispatch. It never starts CI itself; then the double build and the artifacts `binary-<target>` with their digests. Signing and publication are `scripts/publish.sh` on the owner's machine (section 11.4) |
+| Pull request | Linux x64 and arm64 | `targets`, `cargo deny`, format, clippy, default tests, bridge checks, minimum OMP 19.1.1 contracts and separate provenance. `macos` adds Apple Silicon, `windows` adds Windows, and `ci:all` includes Intel Mac (CONTRIBUTING.md). |
+| Push to `main` or `os=release` dispatch | Linux x64 and arm64, macOS arm64 and Windows x64 | Both feature builds, release size and idle memory limits, signed install smoke, minimum and latest stock OMP contracts verified against `SHA256SUMS.txt`. `os=all` also includes Intel Mac. |
+| Nightly | all five targets | Minimum/latest stock-OMP contract jobs (IR-38) |
+| After a nightly or dispatched run on `main` (`omp-follow.yml`) | `ubuntu-latest` | Reads the run's latest-OMP contract jobs. A release newer than `TESTED` that passed on all five targets: a pull request raising `TESTED`, its body linking the run. One that failed: the issue "OMP vX.Y.Z breaks the contract suite" with the failing tests, targets, run link and log excerpts. An open pull request or issue is updated, never duplicated (`scripts/omp-follow.sh`) |
+| Release (tag `v*`) | all five targets | Requires passing CI for the four required targets on the tag commit. It never starts CI itself; then the double build and the artifacts `binary-<target>` with their digests. Signing and publication are `scripts/publish.sh` on the owner's machine (section 11.4) |
 
 Third-party actions are pinned by commit hash; workflow permissions are read-only (`contents: read`; the release
 lookup of a green `ci` run has `actions: read` alone) except, in `omp-follow.yml`, the job that writes the
@@ -1117,12 +1127,13 @@ rest on the registry's own integrity check, not on the release signature (11.4).
 
 ### 11.4 Release verification
 
-- Releases come only from the tag workflow: tag equals `v` + Cargo version, tagged commit is on `main`, the full CI
-  is green on the tag commit, each target builds twice on its native runner and the two binaries must be identical
+- Releases come only from the tag workflow: tag equals `v` + Cargo version, tagged commit is on `main`, the required
+  checks pass on the tag commit, each target builds twice on its native runner and the two binaries must be identical
   (reproducible build: pinned toolchain, `--locked`, remapped paths, `SOURCE_DATE_EPOCH`, one codegen unit).
-  The tag gate requires and links an existing successful `ci` run on that exact commit from a push to `main`
-  or a dispatch with `os=all`: targets, cargo deny, both feature builds, release build, both OMP contract
-  jobs and signed release smoke on all five targets. With no matching green run, it fails before starting
+  The tag gate requires and links one completed `ci` run on that exact commit from a push to `main`
+  or a dispatch: targets, cargo deny, both feature builds, release build, both OMP contract jobs and
+  signed release smoke on Linux x64 and arm64, macOS arm64 and Windows x64. Only Intel Mac CI failures
+  are optional. With no matching run, the gate fails before starting
   the native builds and never invokes CI itself. Each build job uploads its binary and
   notices as the artifact `binary-<target>` and reports the final binary's SHA-256 as the check-run annotation
   `sha256 cataly-<version>-<target>`. The macOS jobs sign with Developer ID Application, Hardened

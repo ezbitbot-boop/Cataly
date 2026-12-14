@@ -28,6 +28,8 @@
 //! The hub sets its stopping mark, then ends its sessions, worker links, job runs and stream jobs.
 //! The manager kills what remains. With systemd's default the whole control group got TERM at once,
 //! so a child could die before the hub knew it was stopping and its exit read as its own.
+//! A child OOM is not a hub exit: let the session handle the lost tool or child. If the hub
+//! itself dies, `Restart=on-failure` still applies.
 //!
 //! On Windows the current user's sign-in entry starts a hidden supervisor. Each failure
 //! restart rechecks the registration, active release and private credential file.
@@ -343,7 +345,7 @@ Environment=\"MALLOC_MMAP_THRESHOLD_=131072\"\nEnvironment=\"MALLOC_TRIM_THRESHO
         let _ = write!(
             text,
             "EnvironmentFile=-{env_file}\n\
-ExecStart={exe} hub\nKillMode=mixed\nRestart=on-failure\nRestartSec=5\nWatchdogSec=30\n\n\
+ExecStart={exe} hub\nKillMode=mixed\nOOMPolicy=continue\nRestart=on-failure\nRestartSec=5\nWatchdogSec=30\n\n\
 [Install]\nWantedBy=default.target\n"
         );
         Ok(text)
@@ -793,6 +795,7 @@ mod tests {
             assert!(text.contains("<integer>5</integer>"));
         } else {
             assert!(text.contains("ExecStart=/h/.local/bin/cataly hub\nKillMode=mixed\n"));
+            assert!(text.contains("\nOOMPolicy=continue\n"));
             assert!(text.contains("Restart=on-failure\nRestartSec=5"));
             assert!(text.contains(
                 "Environment=\"PATH=/h/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin\"\n"

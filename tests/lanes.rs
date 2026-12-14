@@ -168,6 +168,24 @@ fn goal(hub: &TestHub, session: &Value) -> String {
         .to_string()
 }
 
+/// The lane sets its goal in a turn of its own, as OMP's goal tool does.
+#[track_caller]
+fn set_goal_in_a_turn(hub: &TestHub, rec: &Value, status: &str) {
+    let id = rec["session_id"].as_str().unwrap();
+    let session_file = || std::fs::read_to_string(rec["session_file"].as_str().unwrap()).unwrap();
+    let before = session_file().matches("background result read").count();
+    // The fake's get_state can be reading "active\n" as we publish "budget-limited".
+    // In-place replacement lets cat append "limited" to the old line, breaking the JSON frame.
+    let goal = data(hub).join(format!("goal-{id}"));
+    let pending = goal.with_extension("tmp");
+    std::fs::write(&pending, status).unwrap();
+    std::fs::rename(pending, goal).unwrap();
+    std::fs::write(data(hub).join(format!("background-{id}")), "").unwrap();
+    hub.until(WAIT, || {
+        (session_file().matches("background result read").count() > before).then_some(())
+    });
+}
+
 /// The reconnect key the fake OMP's bridge of this session got: its launch token is used by that
 /// bridge's own hello, so a test speaks for the session as a reconnect.
 fn bridge_key(hub: &TestHub, session: &Value) -> String {
@@ -1065,14 +1083,7 @@ fn owner_alerts_off_keeps_only_urgent_lane_alerts_in_the_home_room() {
     assert_eq!(open(&hub, "u-1", &json!({}))["outcome"], "started");
     // The lane's goal turns budget-limited in a turn of its own; the lead's message then waits.
     let rec = record(&hub, "u-1");
-    let id = rec["session_id"].as_str().unwrap();
-    let session_file = || std::fs::read_to_string(rec["session_file"].as_str().unwrap()).unwrap();
-    let before = session_file().matches("background result read").count();
-    std::fs::write(data(&hub).join(format!("goal-{id}")), "budget-limited").unwrap();
-    std::fs::write(data(&hub).join(format!("background-{id}")), "").unwrap();
-    hub.until(WAIT, || {
-        (session_file().matches("background result read").count() > before).then_some(())
-    });
+    set_goal_in_a_turn(&hub, &rec, "budget-limited");
     lane(&hub, "send", &json!({ "key": "u-1", "text": "any news?" })).unwrap();
     // The other two alerts were raised before their `open` returned.
     hub.until(WAIT, || {
@@ -1560,22 +1571,11 @@ fn waiting_lane_gets_the_answer(config: &str) {
         &json!({ "thread": format!("discord:{THREAD}"), "cwd": work }),
     );
     let rec = record(&hub, "w-1");
-    let id = rec["session_id"].as_str().unwrap();
     let session_file = || std::fs::read_to_string(rec["session_file"].as_str().unwrap()).unwrap();
     hub.until(WAIT, || {
         (hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
     });
-    // The lane sets its goal to `status` in a turn of its own, as OMP's goal tool does while the
-    // lane waits on the owner.
-    let set_goal_in_a_turn = |status: &str| {
-        let before = session_file().matches("background result read").count();
-        std::fs::write(data(&hub).join(format!("goal-{id}")), status).unwrap();
-        std::fs::write(data(&hub).join(format!("background-{id}")), "").unwrap();
-        hub.until(WAIT, || {
-            (session_file().matches("background result read").count() > before).then_some(())
-        });
-    };
-    set_goal_in_a_turn("paused");
+    set_goal_in_a_turn(&hub, &rec, "paused");
     fake.say(FakeDiscord::message(
         THREAD,
         700_000_000_000_000_001,
@@ -1603,7 +1603,7 @@ fn waiting_lane_gets_the_answer(config: &str) {
     };
     expect_resumed(1);
     // The lead's message does the same.
-    set_goal_in_a_turn("paused");
+    set_goal_in_a_turn(&hub, &rec, "paused");
     lane(
         &hub,
         "send",
@@ -1617,7 +1617,7 @@ fn waiting_lane_gets_the_answer(config: &str) {
     expect_resumed(2);
     // A goal blocked by its budget is not the lane's to lift: the message waits and the lead
     // hears why.
-    set_goal_in_a_turn("budget-limited");
+    set_goal_in_a_turn(&hub, &rec, "budget-limited");
     fake.say(FakeDiscord::message(
         THREAD,
         700_000_000_000_000_002,
@@ -3103,12 +3103,31 @@ fn the_lead_updates_only_on_the_owners_word() {
     hub.stop();
 }
 
+fn assert_reset_listing(listed: &str) {
+    assert!(!listed.contains("omp usage reset"), "{listed}");
+    let row = |name: &str| {
+        listed
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|row| row["name"] == name)
+            .unwrap_or_else(|| panic!("missing {name} in {listed}"))
+    };
+    let pro = row("Pro");
+    assert_eq!(pro["reset"], "openai-codex/1");
+    assert_eq!(pro["saved"], 1);
+    assert_eq!(pro["usable"], 0);
+    assert_eq!(pro["reason"], "limit not reached");
+    assert_eq!(row("Team")["reset"], "openai-codex/2");
+}
+
 /// Plan §7: on the owner's own message the lead reloads the config, spends the resets he named
 /// (once per account) and restarts the hub in place once its reply is posted, without asking
 /// again; a stranger's message, a forward, a quoted message or no message runs none of them.
 #[test]
 fn owner_bound_ops_run_on_the_owners_word_only() {
-    let (fake, mut hub, _work) = discord_lane_hub();
+    let (fake, mut hub, _work) = discord_lane_hub_with(|_| {
+        "[ops.accounts]\n\"pro@example.invalid\" = \"Pro\"\nteam-id = \"Team\"\n".into()
+    });
     let (mut b, meta) = lead_bridge(&hub);
     let s = meta["session"].clone();
     let base = 800_000_000_000_000_501;
@@ -3181,10 +3200,8 @@ fn owner_bound_ops_run_on_the_owners_word_only() {
     let (why, err) = lead_tool(&mut b, &s, "reset2", with(&ops[1]));
     assert!(err && why.contains("once per owner message"), "{why}");
     let (listed, err) = lead_tool(&mut b, &s, "list", with(&json!({ "op": "omp.reset" })));
-    assert!(
-        !err && listed.contains("saved"),
-        "listing spends nothing: {listed}"
-    );
+    assert!(!err, "{listed}");
+    assert_reset_listing(&listed);
     let team = with(&json!({ "op": "omp.reset", "reset": " CODEX / 002 " }));
     let (spent, err) = lead_tool(&mut b, &s, "team", team);
     assert!(!err && spent.contains("spent openai-codex/2"), "{spent}");
@@ -3193,7 +3210,7 @@ fn owner_bound_ops_run_on_the_owners_word_only() {
     assert!(err && why.contains("once per owner message"), "{why}");
     assert_eq!(
         std::fs::read_to_string(&resets).unwrap(),
-        "usage reset openai-codex/1\nusage reset\nusage reset openai-codex/2\n"
+        "usage reset openai-codex/1\nusage reset --json\nusage reset openai-codex/2\n"
     );
     let (accepted, err) = lead_tool(&mut b, &s, "restart1", with(&ops[2]));
     assert!(
@@ -3233,6 +3250,13 @@ fn resets_do_not_overlap_or_retry_after_a_lost_result() {
     let lost = b.reply(first);
     assert_eq!(lost["error"], true);
     assert_eq!(lost["text"], "reset result lost");
+    let (receipt, err) = lead_tool(
+        &mut b,
+        s,
+        "lookup",
+        json!({"op":"call.result","call":"pro"}),
+    );
+    assert!(err && receipt == "reset result lost", "{receipt}");
     let (why, err) = lead_tool(&mut b, s, "retry", reset(1));
     assert!(err && why.contains("once per owner message"), "{why}");
     let (spent, err) = lead_tool(&mut b, s, "team", reset(2));
@@ -4575,12 +4599,14 @@ fn the_leads_shell_veto_refuses_spend_and_requires_direct_tool_calls() {
             json!({ "tool": "bash", "command": command, "session": s }),
         )
     };
-    // Rule 0 refuses only a spend, and says why and what to tell the owner (DESIGN 9.2).
+    // The veto points the lead back to the owner-bound op, even for a listing.
     let refused = shell(&mut b, "omp usage reset");
     assert_eq!(refused["allow"], false);
     let why = refused["reason"].as_str().unwrap();
     assert!(
-        why.contains("spend") && why.contains("tell the owner"),
+        why.contains("omp.reset")
+            && why.contains("message")
+            && why.contains("without asking again"),
         "{refused}"
     );
     // A `cataly` line passes the veto: the socket's roles refuse a session's owner verbs (DESIGN 8;

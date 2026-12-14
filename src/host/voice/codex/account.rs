@@ -25,8 +25,9 @@ impl Login {
 #[derive(Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Account {
-    #[serde(rename = "account")]
-    managed: Object<ManagedAccount>,
+    // Only an explicit null means signed out. A missing field is a malformed response.
+    #[serde(rename = "account", deserialize_with = "Deserialize::deserialize")]
+    managed: Option<Object<ManagedAccount>>,
     requires_openai_auth: bool,
     workspace_routing: Option<Object<WorkspaceRouting>>,
     user_id: Option<String>,
@@ -97,12 +98,18 @@ struct ProfileClaim {
 }
 
 impl Account {
-    pub(super) fn check(&self) -> Result<(), &'static str> {
+    pub(super) fn signed_in(&self) -> Result<bool, &'static str> {
         if !self.requires_openai_auth {
             return Err(INVALID_LOGIN);
         }
+        let Some(Object(managed)) = &self.managed else {
+            if self.workspace_routing.is_some() || self.user_id.is_some() {
+                return Err(INVALID_LOGIN);
+            }
+            return Ok(false);
+        };
         if !matches!(
-            self.managed.0.plan_type.as_str(),
+            managed.plan_type.as_str(),
             "go" | "plus"
                 | "pro"
                 | "prolite"
@@ -139,10 +146,11 @@ impl Account {
                 return Err("The Codex workspace requires a different backend origin");
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     pub(super) fn login(&self, token: String, now: u64) -> Result<Login, &'static str> {
+        let Object(managed) = self.managed.as_ref().ok_or(INVALID_LOGIN)?;
         let claims = token_claims(&token).ok_or(INVALID_LOGIN)?;
         let Object(identity) = claims.auth;
         let account = identity.chatgpt_account_id;
@@ -156,7 +164,7 @@ impl Account {
             str::eq,
         );
         let same_email = agrees(
-            self.managed.0.email.as_deref(),
+            managed.email.as_deref(),
             claims
                 .profile
                 .as_ref()

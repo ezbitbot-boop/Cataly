@@ -123,7 +123,7 @@ impl Hub {
             Some(r) => r.sessions().err(),
             None => Some("OMP has not been probed yet".into()),
         };
-        let config = self.config();
+        let (config, config_error) = self.jobs.ctx().config_status();
         let workers = self.workers.list();
         let view = if config.lead.is_some() || show_people {
             Some(self.lead.view().await)
@@ -162,8 +162,8 @@ impl Hub {
             socket: self.paths.socket.display().to_string(),
             state_dir: self.paths.state_dir.display().to_string(),
             config_file: self.paths.config_file.display().to_string(),
-            config_error: self.jobs.ctx().config_error(),
-            config_digest: self.jobs.ctx().config_digest(),
+            config_error,
+            config_digest: config.source_digest.clone(),
             jobs: config.jobs.len(),
             jobs_running: self.jobs.running_count(),
             last_event_id,
@@ -602,7 +602,7 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (supervisor, mut exit_rx) = Supervisor::new(Policy::HUB, shutdown_rx.clone());
     let job_count = config.jobs.len();
-    let (config_tx, config_rx) = watch::channel(Arc::new(config));
+    let (config_tx, config_rx) = watch::channel(config.applied());
     let omp = Omp::new();
     let files = Files {
         dir: paths.files_dir.clone(),

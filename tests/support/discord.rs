@@ -102,8 +102,8 @@ struct State {
     /// Channel -> its object.
     channels: HashMap<String, Value>,
     threads: Vec<Value>,
-    /// Gateway: hello interval, whether heartbeats are acknowledged, the resume URL offered.
-    interval_ms: u64,
+    /// Optionally defer READY and RESUMED until the first heartbeat ACK at this interval.
+    ready_after_heartbeat: Option<Duration>,
     no_ack: bool,
     resume_url: Option<String>,
     seq: u64,
@@ -162,7 +162,6 @@ impl FakeDiscord {
         let gateway_port = gw.local_addr().unwrap().port();
         let state = Arc::new(Mutex::new(State {
             next_id: 900_000_000_000_000_000,
-            interval_ms: 1_000,
             app_flags: 1 << 18,
             ..State::default()
         }));
@@ -540,6 +539,12 @@ impl FakeDiscord {
         self.state.lock().unwrap().no_ack = on;
     }
 
+    /// On each connection, ACK the first, randomly timed heartbeat before READY or RESUMED.
+    /// The client schedules the next heartbeat a full `interval` after the first.
+    pub fn ready_after_heartbeat(&self, interval: Duration) {
+        self.state.lock().unwrap().ready_after_heartbeat = Some(interval);
+    }
+
     /// Answers op 4 with voice-state and voice-server updates naming `endpoint`, and sends `guild`
     /// as `GUILD_CREATE` after `READY` when the guilds intent is requested.
     pub fn set_voice(&self, endpoint: &str, guild: Value) {
@@ -718,12 +723,13 @@ async fn gateway(stream: tokio::net::TcpStream, state: Arc<Mutex<State>>, port: 
         return;
     };
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let interval = {
+    let ready_after_heartbeat = {
         let mut s = state.lock().unwrap();
         s.gateway = Some(tx);
-        s.interval_ms
+        s.ready_after_heartbeat
     };
-    let hello = json!({"op": 10, "d": {"heartbeat_interval": interval}});
+    let interval = ready_after_heartbeat.unwrap_or(Duration::from_secs(1));
+    let hello = json!({"op": 10, "d": {"heartbeat_interval": interval.as_millis()}});
     if ws.send(Message::text(hello.to_string())).await.is_err() {
         return;
     }
@@ -732,17 +738,27 @@ async fn gateway(stream: tokio::net::TcpStream, state: Arc<Mutex<State>>, port: 
         s.seq += 1;
         s.seq
     };
+    let mut pending_handshake = None;
     loop {
         tokio::select! {
             incoming = ws.next() => {
                 let Some(Ok(Message::Text(text))) = incoming else { return };
-                let Ok(frame) = serde_json::from_str::<Value>(text.as_str()) else { continue };
-                match frame["op"].as_u64() {
-                    Some(1) => {
-                        if !state.lock().unwrap().no_ack {
-                            let _ = ws.send(Message::text(json!({"op": 11}).to_string())).await;
-                        }
+                let Ok(mut frame) = serde_json::from_str::<Value>(text.as_str()) else { continue };
+                if ready_after_heartbeat.is_some() && matches!(frame["op"].as_u64(), Some(2 | 6)) {
+                    pending_handshake = Some(frame);
+                    continue;
+                }
+                if frame["op"] == 1 {
+                    if state.lock().unwrap().no_ack {
+                        continue;
                     }
+                    if ws.send(Message::text(json!({"op": 11}).to_string())).await.is_err() {
+                        return;
+                    }
+                    let Some(handshake) = pending_handshake.take() else { continue };
+                    frame = handshake;
+                }
+                match frame["op"].as_u64() {
                     Some(2) => {
                         let guild = {
                             let mut s = state.lock().unwrap();
@@ -1407,6 +1423,21 @@ fn patched_message(message: &Value, body: &Value) -> Value {
     next
 }
 
+/// A button press by `user` and the path of its acknowledgement; every press has its own ID and
+/// token.
+fn press_event(user: &str, channel: &str, message: &str, custom_id: &str) -> (String, Value) {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let id = (700_000_000_000_000_000u64 + n).to_string();
+    let token = format!("tok{n}");
+    let callback = format!("/interactions/{id}/{token}/callback");
+    let raw = json!({"id": id, "token": token,
+        "application_id": APP, "channel_id": channel, "guild_id": GUILD, "type": 3,
+        "data": {"component_type": 2, "custom_id": custom_id},
+        "message": {"id": message}, "member": {"user": {"id": user}}});
+    (callback, raw)
+}
+
 fn remember_interaction(s: &mut State, raw: &Value) {
     if let (Some(token), Some(id), Some(application), Some(channel)) = (
         raw["token"].as_str(),
@@ -1466,8 +1497,17 @@ fn callback(s: &mut State, id: &str, token: &str, body: &Value) -> Response<Full
                         }
                         *message = next;
                     }
-                    interaction.original = Some(interaction.source.clone());
+                } else if body["type"] == 7
+                    && let Some(message) = s
+                        .history
+                        .get_mut(&interaction.channel)
+                        .and_then(|l| l.iter_mut().find(|m| m["id"] == interaction.source))
+                {
+                    // As on Discord, an update answering a press on a channel message edits it.
+                    *message = patched_message(message, data);
                 }
+                // A deferred update also consumes the interaction for a channel message.
+                interaction.original = Some(interaction.source.clone());
             }
             _ => {}
         }
@@ -1634,13 +1674,23 @@ impl FakeDiscord {
 
     /// A button press interaction from `user` on bot message `message` in `channel` of the guild.
     pub fn press(&self, user: &str, channel: &str, message: &str, custom_id: &str) {
-        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let raw = json!({"id": (700_000_000_000_000_000u64 + n).to_string(), "token": format!("tok{n}"),
-            "application_id": APP, "channel_id": channel, "guild_id": GUILD, "type": 3,
-            "data": {"component_type": 2, "custom_id": custom_id},
-            "message": {"id": message}, "member": {"user": {"id": user}}});
+        let (_, raw) = press_event(user, channel, message, custom_id);
         self.gw(Gw::Dispatch("INTERACTION_CREATE", raw));
+    }
+
+    /// [`FakeDiscord::press`] whose acknowledgement is taken when it arrives, as Discord takes
+    /// one within its window, but answered only when the returned sender is sent or dropped.
+    pub fn press_held(
+        &self,
+        user: &str,
+        channel: &str,
+        message: &str,
+        custom_id: &str,
+    ) -> oneshot::Sender<()> {
+        let (callback, raw) = press_event(user, channel, message, custom_id);
+        let release = self.hold("POST", &callback);
+        self.gw(Gw::Dispatch("INTERACTION_CREATE", raw));
+        release
     }
 
     /// Any component or modal interaction in the guild: `kind` 3 with `data` holding

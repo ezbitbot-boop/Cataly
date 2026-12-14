@@ -593,6 +593,41 @@ pub(crate) struct EventPage {
     pub(crate) missed: bool,
 }
 
+/// Both runtimes publish and replay the same numbered stream (HOST req. 76).
+const EVENT_KEEP: usize = 256;
+const EVENT_PAGE: usize = 40;
+
+#[derive(Default)]
+struct EventLog(std::collections::VecDeque<(u64, SessionEvent)>);
+
+impl EventLog {
+    fn last(&self) -> u64 {
+        self.0.back().map_or(0, |(n, _)| *n)
+    }
+
+    fn emit(&mut self, tx: &broadcast::Sender<(u64, SessionEvent)>, event: SessionEvent) {
+        let item = (self.last() + 1, event);
+        if self.0.len() == EVENT_KEEP {
+            self.0.pop_front();
+        }
+        self.0.push_back(item.clone());
+        let _ = tx.send(item);
+    }
+
+    fn page(&self, after: u64, limit: usize) -> EventPage {
+        EventPage {
+            missed: self.0.front().is_some_and(|(n, _)| after < n - 1),
+            events: self
+                .0
+                .iter()
+                .filter(|(n, _)| *n > after)
+                .take(limit.clamp(1, EVENT_PAGE))
+                .cloned()
+                .collect(),
+        }
+    }
+}
+
 /// Starts sessions of one runtime (DESIGN 4.1).
 pub(crate) trait Runtime: Send + Sync + 'static {
     type Session: Control;
@@ -647,6 +682,10 @@ pub(crate) trait Control: Send + Sync + 'static {
     /// Interrupts the running turn; with `turn`, only while the turn running is still that one
     /// ([`running_turn`]), checked once the state is read back, right before the abort.
     fn interrupt(&self, turn: Option<i64>) -> impl Future<Output = Result<String, String>> + Send;
+    /// Ranked live suggestions when the runtime exposes OMP's RPC picker.
+    fn model_picker(&self, _limit: usize) -> impl Future<Output = Vec<model::PickerModel>> + Send {
+        std::future::ready(Vec::new())
+    }
     /// Resolves a selector against this session's OMP without changing its model or saved pin.
     fn resolve_model(
         &self,
@@ -666,6 +705,29 @@ pub(crate) trait Control: Send + Sync + 'static {
         selector: &str,
         target: Option<model::ChangeTarget<'_>>,
     ) -> impl Future<Output = Result<model::Resolution, String>> + Send;
+    /// Only an interrupted switch, not a startup model warning, needs recovery.
+    fn model_recovery(&self) -> Option<model::Recovery> {
+        None
+    }
+    fn persist_model(&self, selector: &str) -> Result<bool, String> {
+        match model::Recovery::parse(selector) {
+            None if selector.starts_with("recover:") => {
+                Err("invalid model recovery selection".into())
+            }
+            None => Ok(true),
+            Some((id, _)) => self
+                .model_recovery()
+                .filter(|r| r.id == id)
+                .map(|r| r.persist)
+                .ok_or_else(|| "this model recovery is no longer available".into()),
+        }
+    }
+    fn finish_model(
+        &self,
+        _change: &model::ChangeReceipt,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        std::future::ready(Err("this session has no pending model change".into()))
+    }
     /// One OMP goal operation (`create`, `pause`, `resume`, `drop`, `get`) followed by a fresh
     /// readback; returns the goal the readback shows (HOST-19).
     fn goal(

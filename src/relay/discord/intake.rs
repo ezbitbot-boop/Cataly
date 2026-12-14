@@ -721,7 +721,7 @@ impl<T: Runtime> Intake<T> {
     /// message sent while this runs is caught up; its threads are followed from the next listing,
     /// which the catch-up read starts. A removed channel leaves scope at once with its threads,
     /// so its queued messages are dropped. One the bot cannot read leaves scope alone.
-    async fn rewatch(&self, new: &DiscordSettings) -> Result<(), Stop> {
+    async fn rewatch(&self, new: &DiscordSettings, applied_ms: i64) -> Result<(), Stop> {
         let unchanged = {
             let now = self.settings();
             now.channels == new.channels && now.home == new.home
@@ -741,7 +741,7 @@ impl<T: Runtime> Intake<T> {
         for (channel, e) in &unreadable {
             self.unlist(*channel, e);
         }
-        let applied = Snowflake::at_ms(self.jobs.ctx().config_applied_ms()) - 1;
+        let applied = Snowflake::at_ms(applied_ms) - 1;
         let rooms: Vec<Snowflake> = found
             .listed
             .iter()
@@ -889,7 +889,7 @@ impl<T: Runtime> Intake<T> {
                     if voice != self.tap.1 || !self.rooms_only(&config.discord) {
                         return Stop::Again;
                     }
-                    if let Err(stop) = self.rewatch(&config.discord).await {
+                    if let Err(stop) = self.rewatch(&config.discord, config.applied_ms).await {
                         return stop;
                     }
                 }
@@ -1877,7 +1877,7 @@ impl<T: Runtime> Handler for Arc<Intake<T>> {
                 self.thread_changed(kind, &data).await;
             }
             "INTERACTION_CREATE" => {
-                if let Some(press) = types::Press::parse(&data) {
+                if let Some(press) = types::Press::parse(&data, read_at) {
                     let me = Arc::clone(self);
                     tokio::spawn(async move { me.press(press).await });
                 } else if let Some(interaction) = CommandInteraction::parse(&data) {

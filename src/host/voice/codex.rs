@@ -21,6 +21,9 @@ mod broker;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod transport;
 
+#[cfg(windows)]
+pub(crate) use broker::{codex_installed, codex_sign_in, codex_signed_in};
+
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(super) async fn connect(
     offer: &str,
@@ -28,6 +31,8 @@ pub(super) async fn connect(
     instructions: &str,
 ) -> Result<CodexConnection, String> {
     transport::validate_offer(offer, voice)?;
-    let login = broker::read_login().await?;
+    let login = broker::read_login()
+        .await?
+        .ok_or("Sign in to ChatGPT in Codex before starting voice")?;
     transport::connect(offer, voice, instructions, login).await
 }

@@ -253,6 +253,10 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
 63. Model change requires an idle, unheld session and a selector of the form provider/id (no spaces, at most 256
     characters). If already on that model it succeeds without a command. Otherwise it sends set_model, then the
     readback must show the requested model. OMP refusal is reported as refused; no confirmation is ambiguous.
+    One headless chat switch can wait on its original request for up to 15 s for the session to become idle.
+    It releases the change slot meanwhile, so the owner can interrupt. If idle is published before that
+    interrupt completes, reacquiring the slot shares the same deadline. Recheck the live session before
+    applying the switch. A second switch is refused, and a refused switch is never replayed.
 64. Goal start requires an idle session with no goal, a non-blank objective, and a matched launch model (step 27).
     OMP must answer with an active goal. Pause on a working session also interrupts the turn and must read back
     idle. Resume must read back active. A goal blocked by budget needs the owner and is refused here.
@@ -321,8 +325,10 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
     is checked again when someone tries to start it.
 87. Not held: the record is marked lost (host exited) and becomes eligible for resume. Lanes are not resumed
     automatically (the lane-lifecycle spec decides); role sessions follow step 81.
-88. Lease check failed or answered unknown: the record is held for the owner. The daemon never starts a second
-    process on a transcript it cannot prove free.
+88. Before resuming the lead, if the read-only lease command times out and is confirmed reaped, repeat
+    that check once for the same id under the start lock (10 s per read). This is not a startup attempt.
+    A second timeout, a failed check, or an explicit unknown answer holds the record for the owner.
+    Report a timeout separately from confirmed use. Never start on a transcript not proven free.
 
 ### Capacity (HOST-29)
 

@@ -20,10 +20,26 @@ const DEFAULT_CAP: u32 = 8;
 const IDLE_SLEEP: Duration = Duration::from_hours(2);
 const IDLE_SLEEP_MIN: Duration = Duration::from_mins(5);
 const IDLE_SLEEP_MAX: Duration = Duration::from_hours(720);
-/// Thinking levels OMP accepts on its command line.
-pub(crate) const THINKING: [&str; 8] = [
-    "off", "minimal", "low", "medium", "high", "xhigh", "max", "auto",
+/// Offline CLI syntax, not a list of the efforts supported by any one model.
+pub(crate) const THINKING: [&str; 9] = [
+    "off",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "persistent",
+    "auto",
 ];
+
+/// A possible effort suffix. Live resolution must try the complete literal ID first.
+pub(crate) fn thinking_suffix(selector: &str) -> Option<(&str, &str)> {
+    selector
+        .rsplit_once(':')
+        .filter(|(_, level)| THINKING.contains(level))
+}
+
 /// `retry.fallbackOn` values.
 const FALLBACK_ON: [&str; 3] = ["any", "usage-limit", "except-usage-limit"];
 /// Flags the hub sets itself or that would change what the hub controls (HOST req. 18-19).

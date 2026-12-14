@@ -29,6 +29,8 @@ pub(super) enum Notice {
     Slow {
         handle: String,
         session: Option<String>,
+        /// The attempt may finish while the notice waits in the queue or on the store.
+        pending: std::sync::Weak<()>,
     },
     /// The lead is held, with the reason the hub gave.
     Held(String),
@@ -109,8 +111,12 @@ pub(crate) enum Cause {
     TranscriptSize,
     /// A requested fresh conversation did not bind.
     Fresh,
-    /// Another OMP holds the session, or its lease is unknown.
+    /// Another OMP holds the session.
     InUse,
+    /// OMP could not establish whether the session is in use.
+    LeaseUnknown,
+    /// The ownership check ran out of time.
+    LeaseTimeout,
     /// The configured or recorded target changed or conflicts.
     Target,
     /// No proven conversation to resume.
@@ -125,7 +131,7 @@ pub(crate) enum Cause {
 
 impl Cause {
     #[cfg(test)]
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 18] = [
         Self::Exhausted,
         Self::Rejected,
         Self::Stopped,
@@ -137,6 +143,8 @@ impl Cause {
         Self::TranscriptSize,
         Self::Fresh,
         Self::InUse,
+        Self::LeaseUnknown,
+        Self::LeaseTimeout,
         Self::Target,
         Self::NoAnchor,
         Self::Runtime,
@@ -168,10 +176,11 @@ impl Cause {
             Self::Transcript
         } else if has("fresh") && has("did not bind") {
             Self::Fresh
-        } else if has("unknown lease")
-            || has("is held by a running OMP")
-            || has("is held by another OMP")
-        {
+        } else if has("lease check timed out") {
+            Self::LeaseTimeout
+        } else if has("unknown lease") {
+            Self::LeaseUnknown
+        } else if has("is held by a running OMP") || has("is held by another OMP") {
             Self::InUse
         } else if has("changed during recovery") || has("conflicts with --fresh") || has("differs")
         {
@@ -250,8 +259,16 @@ impl Cause {
                 "새 대화를 다시 시도하려면 `cataly chat start --fresh`, 이전 대화로 돌아가려면 `cataly chat start`를 실행하세요.",
             ),
             Self::InUse => (
-                "Cataly 대화를 다른 OMP가 쓰고 있거나, 쓰고 있는지 확인할 수 없어요.",
+                "다른 OMP가 이 대화를 사용하고 있어요.",
                 "그 OMP를 닫은 뒤 `cataly chat start`를 실행하세요.",
+            ),
+            Self::LeaseUnknown => (
+                "다른 OMP가 이 대화를 사용 중인지 확인하지 못했어요.",
+                "`cataly health`로 OMP 상태를 확인한 뒤 `cataly chat start`로 다시 확인하세요.",
+            ),
+            Self::LeaseTimeout => (
+                "이 대화의 사용 여부를 확인하는 동안 OMP가 제한 시간 안에 응답하지 않았어요.",
+                "`cataly chat start`를 실행하면 사용 여부를 다시 확인하고 비어 있으면 같은 대화를 이어갑니다.",
             ),
             Self::Target => (
                 "Cataly가 이어갈 대화 설정이 바뀌었거나 서로 맞지 않아요.",
@@ -319,8 +336,16 @@ impl Cause {
                 "Run `cataly chat start --fresh` to try it again, or `cataly chat start` to go back to the earlier one.",
             ),
             Self::InUse => (
-                "Another OMP is using Cataly's conversation, or its use could not be verified.",
+                "Another OMP is using Cataly's conversation.",
                 "Close that OMP, then run `cataly chat start`.",
+            ),
+            Self::LeaseUnknown => (
+                "Cataly could not verify whether another OMP is using this conversation.",
+                "Check OMP with `cataly health`, then run `cataly chat start` to check again.",
+            ),
+            Self::LeaseTimeout => (
+                "OMP did not answer in time when Cataly checked whether this conversation was in use.",
+                "Run `cataly chat start` to check again and resume the same conversation if free.",
             ),
             Self::Target => (
                 "The conversation Cataly should continue changed or conflicts with the settings.",
@@ -401,18 +426,18 @@ pub(crate) fn held_text(language: Language, reason: &str, anchor: Option<&Anchor
 pub(crate) fn slow_text(language: Language, session: Option<&str>, attempt: u32) -> String {
     match (language, session) {
         (Language::Korean, Some(id)) => format!(
-            "Cataly가 기존 대화를 15초째 여는 중입니다(세션 {id}, {attempt}번째 시도). 아직 실패가 아닙니다. 대화와 작업, 대기 중인 메시지는 보존되며 준비되면 그 대화로 전달됩니다.\n\
-             한 번의 시도는 최대 60초, 재시도는 최대 5분까지 이어집니다. 진행 상황은 `cataly chat status`로 볼 수 있고, 결국 보류되면 한 번 더 알려드립니다."
+            "Cataly가 기존 대화를 열기 시작한 지 15초가 지났습니다(세션 {id}, {attempt}번째 시도). 아직 실패가 아닙니다. 대화와 작업은 보존되며 대기 중인 메시지는 준비되면 그 대화로 전달됩니다.\n\
+             OMP 시작 제한은 시도당 60초입니다. 시간 초과 후 안전하게 종료된 경우에만 재시도하며, 첫 시도부터 전체 복구 시간은 최대 5분입니다. `cataly chat status`로 진행 상황을 확인하세요. 보류되면 다시 알려드립니다."
         ),
-        (Language::Korean, None) => "Cataly: 요청하신 새 대화를 15초째 시작하는 중입니다. 아직 실패가 아닙니다. 대기 중인 메시지는 보존되며 준비되면 전달되고, 이전 대화 기록도 그대로 남아 있습니다.\n\
-             한 번의 시도는 최대 60초입니다. 진행 상황은 `cataly chat status`로 볼 수 있고, 결국 보류되면 한 번 더 알려드립니다."
+        (Language::Korean, None) => "Cataly가 새 대화를 시작한 지 15초가 지났습니다. 아직 실패가 아닙니다. 대기 중인 메시지는 보존되며 준비되면 전달되고, 이전 대화 기록도 그대로 남아 있습니다.\n\
+             OMP 시작 제한은 60초입니다. `cataly chat status`로 진행 상황을 확인하세요. 보류되면 다시 알려드립니다."
             .into(),
         (Language::English, Some(id)) => format!(
             "Cataly has been starting its existing conversation for 15 s (session {id}, attempt {attempt}). This is not a failure yet: the conversation, its work and your queued messages are kept, and the messages go to it once it is ready.\n\
-             Each attempt may take up to 60 s; retries continue for up to 5 minutes. `cataly chat status` shows progress; you hear once more only if it ends held."
+             OMP has 60 s to start per attempt. Cataly retries only after a timeout and a confirmed exit. Recovery takes up to 5 minutes total, including the first attempt. `cataly chat status` shows progress; you hear once more only if it ends held."
         ),
-        (Language::English, None) => "Cataly has been starting the new conversation you asked for for 15 s. This is not a failure yet: your queued messages are kept and go to it once it is ready, and the earlier conversation stays recorded.\n\
-             An attempt may take up to 60 s. `cataly chat status` shows progress; you hear once more only if it ends held."
+        (Language::English, None) => "Cataly has been starting a new conversation for 15 s. This is not a failure yet: your queued messages are kept and go to it once it is ready, and the earlier conversation stays recorded.\n\
+             OMP has 60 s to start. `cataly chat status` shows progress; you hear once more only if it ends held."
             .into(),
     }
 }
@@ -470,18 +495,17 @@ async fn one(env: &Env, notice: Notice) -> Result<(), String> {
                 remember(env, HELD, None).await?;
             }
         }
-        Notice::Slow { handle, session } => {
+        Notice::Slow {
+            handle,
+            session,
+            pending,
+        } => {
             let active = episode
                 .as_ref()
                 .filter(|e| e.state == "active" && session.as_deref() == Some(&e.session_id));
-            let key = active.map_or_else(
-                || format!("attempt:{handle}"),
-                |e| format!("episode:{}:{}", e.session_id, e.started_ms),
-            );
-            if said == Some(key.as_str()) {
+            if !claim_slow_notice(env, &handle, active, said, &pending).await? {
                 return Ok(());
             }
-            remember(env, SLOW, Some(key)).await?;
             let attempt = active.map_or(1, |e| e.retries.saturating_add(1));
             let text = slow_text(language, session.as_deref(), attempt);
             (env.events)(
@@ -531,6 +555,29 @@ async fn one(env: &Env, notice: Notice) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+async fn claim_slow_notice(
+    env: &Env,
+    handle: &str,
+    active: Option<&Episode>,
+    said: Option<&str>,
+    pending: &std::sync::Weak<()>,
+) -> Result<bool, String> {
+    let key = active.map_or_else(
+        || format!("attempt:{handle}"),
+        |e| format!("episode:{}:{}", e.session_id, e.started_ms),
+    );
+    if pending.strong_count() == 0 || said == Some(key.as_str()) {
+        return Ok(false);
+    }
+    remember(env, SLOW, Some(key)).await?;
+    if pending.strong_count() == 0 {
+        // A later retry in this episode still deserves its own first notice.
+        remember(env, SLOW, None).await?;
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// Records what was told before it is said: a crash in between loses one notice, never repeats one.
@@ -662,9 +709,11 @@ TranscriptSize|session file exceeds 64 MiB
 Fresh|a fresh lead attempt did not bind; the old conversation is retained and held. Choose `cataly chat start --fresh` to retry fresh or `cataly chat start` to resume old
 Fresh|fresh start did not bind; choose `chat start --fresh` or `chat start` to resume old
 InUse|lead session {id} is held by a running OMP; conversation retained
-InUse|lead session {id} has an unknown lease; conversation retained
+LeaseUnknown|lead session {id} has an unknown lease; conversation retained
+LeaseTimeout|lead session {id} lease check timed out; conversation retained
 InUse|is held by another OMP
-InUse|has an unknown lease
+LeaseUnknown|has an unknown lease
+LeaseTimeout|lease check timed out
 Target|lead anchor changed during recovery; held
 Target|session_id={id} conflicts with --fresh; remove the pin before requesting a different conversation
 Target|required lead identity differs from {id}; held

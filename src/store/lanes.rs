@@ -74,6 +74,12 @@ pub(crate) enum LaneWrite {
         note: Option<String>,
         owner: Option<super::lead::OwnerAdmission>,
     },
+    /// Commit a lane pin and release its model-change reservation in one savepoint.
+    ModelSave {
+        save: Box<LaneWrite>,
+        key: String,
+        id: String,
+    },
     /// A start that failed before anything reached the agent (LANE req. 16).
     Delete {
         key: String,
@@ -189,6 +195,18 @@ fn novelty(
 #[allow(clippy::too_many_lines)]
 pub(crate) fn write(tx: &Transaction<'_>, w: &LaneWrite, now: i64) -> rusqlite::Result<LaneDone> {
     Ok(match w {
+        LaneWrite::ModelSave { save, key, id } => {
+            if !matches!(save.as_ref(), LaneWrite::Save { .. }) {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            let result = write(tx, save, now)?;
+            // A refusal leaves the reservation intact. A stale id fails the entire savepoint,
+            // rolling back the lane and any history entry along with it.
+            if matches!(result, LaneDone::Saved(_)) {
+                super::writer::finish_model_change(tx, key, id)?;
+            }
+            result
+        }
         LaneWrite::Save {
             key,
             state,

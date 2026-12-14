@@ -112,6 +112,10 @@ impl Control for Hosting {
         each!(self, s => s.interrupt(turn).await)
     }
 
+    async fn model_picker(&self, limit: usize) -> Vec<super::model::PickerModel> {
+        each!(self, s => s.model_picker(limit).await)
+    }
+
     async fn resolve_model(
         &self,
         selector: &str,
@@ -126,6 +130,14 @@ impl Control for Hosting {
         target: Option<super::model::ChangeTarget<'_>>,
     ) -> Result<super::model::Resolution, String> {
         each!(self, s => s.set_model_for(selector, target).await)
+    }
+
+    fn model_recovery(&self) -> Option<super::model::Recovery> {
+        each!(self, s => s.model_recovery())
+    }
+
+    async fn finish_model(&self, change: &super::model::ChangeReceipt) -> Result<(), String> {
+        each!(self, s => s.finish_model(change).await)
     }
 
     async fn goal(&self, op: &str, objective: Option<&str>) -> Result<Goal, String> {

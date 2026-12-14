@@ -1,54 +1,70 @@
 //! Launch only a native CLI from a known user installation, never a PATH or npm shim.
 
 use std::fs::File;
+use std::io::{self, Read as _};
 use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
 
-use super::{Command, OsString, Path, PathBuf, PrivateCwd, app_server};
-use crate::sys::fs;
+use super::{Command, OsString, Path, PathBuf, PrivateCwd, cli, codex_signed_in, env};
+use crate::sys::{fs, release};
 
-fn executable(path: &Path) -> Option<(PathBuf, Vec<File>)> {
+fn executable(path: &Path) -> io::Result<(PathBuf, Vec<File>)> {
     const FILE_SHARE_READ: u32 = 1;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
     // Hold the real parent directories and the checked image against replacement through spawn.
-    let (path, mut pins) = fs::windows_transcript_path(path).ok()?;
+    let (path, mut pins) = fs::windows_transcript_path(path)?;
     let file = File::options()
         .read(true)
         .share_mode(FILE_SHARE_READ)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(&path)
-        .ok()?;
-    let meta = file.metadata().ok()?;
+        .open(&path)?;
+    let meta = file.metadata()?;
     if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return None;
+        return Err(io::ErrorKind::PermissionDenied.into());
     }
-    fs::check_transcript_handle(&file).ok()?;
+    fs::check_transcript_handle(&file)?;
+    let mut head = Vec::new();
+    (&file)
+        .take(release::FORMAT_HEAD_MAX as u64)
+        .read_to_end(&mut head)?;
+    release::check_format(&head).map_err(|_| io::ErrorKind::InvalidData)?;
     pins.push(file);
-    Some((path, pins))
+    Ok((path, pins))
 }
 
 /// The PowerShell installer exposes a junction to `current`, itself a junction.
 /// Read its selection but launch only a pinned real path inside our releases directory.
-fn standalone(home: &Path) -> Option<PathBuf> {
+fn standalone(home: &Path) -> io::Result<PathBuf> {
     let root = home.join(r"packages\standalone");
-    let (current, _pins) = fs::windows_transcript_path(&root.join("current")).ok()?;
-    let target = std::fs::read_link(current).ok()?;
-    let name = target.file_name()?;
-    if !name.to_str()?.ends_with("-x86_64-pc-windows-msvc") {
-        return None;
-    }
+    let (current, _pins) = fs::windows_transcript_path(&root.join("current"))?;
+    let target = std::fs::read_link(current)?;
+    let name = target
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .filter(|name| name.ends_with("-x86_64-pc-windows-msvc"))
+        .ok_or(io::ErrorKind::InvalidData)?;
     let releases = root.join("releases");
-    let parent = target.parent()?;
-    if parent != releases && parent != root.canonicalize().ok()?.join("releases") {
-        return None;
+    let parent = target.parent().ok_or(io::ErrorKind::InvalidData)?;
+    if parent != releases && parent != root.canonicalize()?.join("releases") {
+        return Err(io::ErrorKind::PermissionDenied.into());
     }
-    Some(releases.join(name))
+    Ok(releases.join(name))
 }
 
-pub(super) fn broker_command(
+pub(super) struct Installation {
+    codex: PathBuf,
+    pins: Vec<File>,
+    profile: PathBuf,
+    local: PathBuf,
+    system: PathBuf,
+    roaming: Option<PathBuf>,
+    codex_home: Option<PathBuf>,
+}
+
+pub(super) fn discover(
     mut env_value: impl FnMut(&str) -> Option<OsString>,
-) -> Result<(Command, PrivateCwd, Vec<File>), &'static str> {
+) -> Result<Option<Installation>, &'static str> {
     let mut absolute = |key| {
         env_value(key)
             .map(|value| {
@@ -75,10 +91,15 @@ pub(super) fn broker_command(
         local.join(r"Programs\Codex\codex.exe"),
     ];
     let home = codex_home.clone().unwrap_or_else(|| profile.join(".codex"));
-    if let Some(release) = standalone(&home) {
-        candidates.push(release.join(r"bin\codex.exe"));
-        candidates.push(release.join("codex.exe"));
-    }
+    // Distinguish a broken selection from a missing CLI, even if another layout works.
+    let mut blocked = match standalone(&home) {
+        Ok(release) => {
+            candidates.push(release.join(r"bin\codex.exe"));
+            candidates.push(release.join("codex.exe"));
+            true
+        }
+        Err(error) => error.kind() != io::ErrorKind::NotFound,
+    };
     let npm = absolute("NPM_CONFIG_PREFIX")?;
     let bun = absolute("BUN_INSTALL")?.unwrap_or_else(|| profile.join(".bun"));
     for prefix in [
@@ -101,24 +122,74 @@ pub(super) fn broker_command(
             candidates.push(vendor.join(r"codex\codex.exe"));
         }
     }
-    let (codex, pins) = candidates.iter().find_map(|path| executable(path)).ok_or(
-        "No trusted native Codex CLI installation found. Install @openai/codex globally \
-             for the Windows user running Cataly, then run codex login.",
-    )?;
-    let cwd = PrivateCwd::create(&local)?;
-    let mut command = app_server(&codex);
+    for path in candidates {
+        match executable(&path) {
+            Ok((codex, pins)) => {
+                return Ok(Some(Installation {
+                    codex,
+                    pins,
+                    profile,
+                    local,
+                    system,
+                    roaming,
+                    codex_home,
+                }));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => blocked = true,
+        }
+    }
+    if blocked {
+        return Err(
+            "The existing Codex installation is unusable or cannot be trusted. Repair it before continuing.",
+        );
+    }
+    Ok(None)
+}
+
+/// Check the user's installation without running or changing it.
+pub(crate) fn codex_installed() -> Result<bool, String> {
+    Ok(discover(|key| env::var_os(key))?.is_some())
+}
+
+pub(super) fn command(
+    env_value: impl FnMut(&str) -> Option<OsString>,
+    build: fn(&Path) -> Command,
+) -> Result<(Command, PrivateCwd, Vec<File>), &'static str> {
+    let install = discover(env_value)?.ok_or("No trusted native Codex CLI installation found")?;
+    let cwd = PrivateCwd::create(&install.local)?;
+    let mut command = build(&install.codex);
     command
-        .env("USERPROFILE", &profile)
-        .env("HOME", profile)
-        .env("LOCALAPPDATA", local)
-        .env("SystemRoot", system)
+        .env("USERPROFILE", &install.profile)
+        .env("HOME", install.profile)
+        .env("LOCALAPPDATA", install.local)
+        .env("SystemRoot", install.system)
         .env("TEMP", &cwd.0)
         .env("TMP", &cwd.0);
-    if let Some(roaming) = roaming {
+    if let Some(roaming) = install.roaming {
         command.env("APPDATA", roaming);
     }
-    if let Some(home) = codex_home {
+    if let Some(home) = install.codex_home {
         command.env("CODEX_HOME", home);
     }
+    Ok((command, cwd, install.pins))
+}
+
+pub(super) fn login_command(
+    env_value: impl FnMut(&str) -> Option<OsString>,
+) -> Result<(Command, PrivateCwd, Vec<File>), &'static str> {
+    let (mut command, cwd, pins) = command(env_value, cli)?;
+    // With no flags, Codex opens the ChatGPT OAuth flow in the default browser.
+    command.arg("login").current_dir(&cwd.0);
     Ok((command, cwd, pins))
+}
+
+/// Let the native CLI own browser authentication, then confirm the resulting voice login.
+pub(crate) async fn codex_sign_in() -> Result<(), String> {
+    let (command, _cwd, _pins) = login_command(|key| env::var_os(key))?;
+    crate::sys::command::browser_login(command).await?;
+    if !codex_signed_in().await? {
+        return Err("Codex did not finish signing in to ChatGPT".into());
+    }
+    Ok(())
 }

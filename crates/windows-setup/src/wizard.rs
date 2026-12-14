@@ -5,14 +5,22 @@ use std::thread::{self, JoinHandle};
 
 use winsafe::{self as win, co, gui, prelude::*};
 
-use super::onboarding::{Completion, Event, Guide, Session, installed};
-use super::{FIXTURE, Installation, TITLE, install};
+use super::onboarding::{Completion, Event, Guide, Session, installed_version};
+use super::{ARGUMENTS, FIXTURE, Installation, TITLE, install};
 
 const TIMER: usize = 1;
 const WIDTH: i32 = 578;
 const HEIGHT: i32 = 480;
 const FOOTER: i32 = 425;
 const LOG_LIMIT: usize = 16 * 1024;
+const OMP_OPTIONS: [(&str, &str); 2] = [
+    ("Set up OMP for chat", "yes"),
+    ("Continue without chat", "skip"),
+];
+const ACCOUNT_OPTIONS: [(&str, &str); 2] = [
+    ("Sign in with ChatGPT", "login"),
+    ("Continue without signing in", "skip"),
+];
 const VOICE_OPTIONS: [(&str, &str); 5] = [
     ("Keep current setting (off if new)", ""),
     ("Codex subscription", "Codex"),
@@ -28,9 +36,36 @@ const JOIN_OPTIONS: [(&str, &str); 3] = [
 const HIDDEN: co::WS = co::WS::CHILD;
 const WELCOME: &str = "Set up Cataly and connect Discord in a few steps.\r\n\
     No administrator access or terminal commands are needed.";
-const NEXT_STEPS: &str = "1.  Install Cataly for your Windows account.\r\n\r\n\
-    2.  Connect your Discord bot now or come back later.\r\n\r\n\
-    3.  Open the control panel in Discord.";
+const NEXT_STEPS: &str = "1.  Check for OMP and sign in for chat.\r\n\r\n\
+    2.  Connect Discord and choose how to use voice.\r\n\r\n\
+    3.  Check the connection and open your Discord panel.";
+
+fn newer_setup(installed: &str, arguments: &str) -> bool {
+    fn version(value: &str) -> Option<[u32; 3]> {
+        let core = value.trim_start_matches('v').split('-').next()?;
+        let mut parts = core.split('.');
+        Some([
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+        ])
+    }
+    let Some(tag) = arguments
+        .strip_prefix("-Tag '")
+        .and_then(|tag| tag.strip_suffix('\''))
+    else {
+        return false;
+    };
+    matches!((version(installed), version(tag)), (Some(old), Some(new)) if new > old)
+}
+
+#[test]
+fn offers_an_update_only_for_a_newer_release() {
+    assert!(newer_setup("0.2.9", "-Tag 'v0.2.19'"));
+    assert!(!newer_setup("0.2.19", "-Tag 'v0.2.19'"));
+    assert!(!newer_setup("0.3.0", "-Tag 'v0.2.19'"));
+    assert!(!newer_setup("0.2.18", "-NoPath -From 'fixture'"));
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
@@ -44,6 +79,7 @@ enum Stage {
     SecretPrompt,
     Apply,
     Acknowledge,
+    CodexRequired,
     ConnectFailed,
     Unconfirmed,
     Finish,
@@ -71,7 +107,6 @@ struct Wizard {
     secret: gui::Edit,
     sign_in: gui::CheckBox,
     link: gui::Button,
-    omp: gui::Button,
     update: gui::Button,
     close: gui::Button,
     action: gui::Button,
@@ -143,7 +178,6 @@ impl Wizard {
                 },
             ),
             link: button(window, "", 24, 162, 198, false),
-            omp: button(window, "Get OMP", 230, 162, 106, false),
             update: button(window, "&Install / Update", 24, FOOTER, 176, false),
             close: button(window, "Cancel", 258, FOOTER, 124, true),
             stage: Stage::Install,
@@ -168,10 +202,17 @@ impl Wizard {
             win::SIZE::with(gui::dpi_x(WIDTH - 48), gui::dpi_y(244)),
             co::SWP::NOMOVE | co::SWP::NOZORDER | co::SWP::NOACTIVATE,
         )?;
-        if !FIXTURE && installed() {
+        if !FIXTURE && let Some(version) = installed_version() {
             self.installed = Some(Ok(String::new()));
-            self.screen(Stage::Connect)?;
+            if ARGUMENTS.is_some_and(|args| newer_setup(&version, args)) {
+                self.status.hwnd().SetWindowText("Update Cataly, then review chat and voice. Your existing settings and sign-ins are kept.")?;
+                self.action.hwnd().SetWindowText("&Update")?;
+            } else {
+                self.screen(Stage::Connect)?;
+            }
             self.action.hwnd().SetFocus();
+        } else {
+            self.sign_in.set_check(true);
         }
         Ok(())
     }
@@ -193,14 +234,20 @@ impl Wizard {
             ),
             Stage::Connect => (
                 "Connect",
-                "Cataly is installed. Connect Discord to set up its control panel. If you skip, reopen this same Cataly Setup download to connect later.",
+                "Set up chat and voice or review your settings. Codex voice requires a separate Codex CLI installation.",
                 "&Connect Discord",
                 "Skip for now",
             ),
             Stage::Connecting | Stage::Choice | Stage::PlainPrompt | Stage::Acknowledge => (
                 "Connect",
-                "Follow the steps below to connect Discord. Keep this window open while setup is running.",
+                "Follow the steps below. Keep Setup open while signing in or downloading a program.",
                 "&Continue",
+                "Stop Setup",
+            ),
+            Stage::CodexRequired => (
+                "Connect",
+                "Codex voice needs the official Codex CLI. Setup will not install or update it.",
+                "&Check again",
                 "Stop Setup",
             ),
             Stage::SecretPrompt => (
@@ -259,6 +306,13 @@ impl Wizard {
             } else {
                 "Setup details"
             })?;
+        self.update
+            .hwnd()
+            .SetWindowText(if stage == Stage::CodexRequired {
+                "&Skip voice changes"
+            } else {
+                "&Install / Update"
+            })?;
         self.refresh_controls(!action.is_empty(), !close.is_empty());
         self.update_link()
     }
@@ -271,8 +325,14 @@ impl Wizard {
             .EnableWindow(!matches!(stage, Stage::Installing | Stage::Connecting));
         show(self.close.hwnd(), show_close);
         let can_connect = stage.can_connect();
-        show(self.update.hwnd(), can_connect);
-        show(self.next_steps.hwnd(), stage == Stage::Install);
+        show(
+            self.update.hwnd(),
+            can_connect || stage == Stage::CodexRequired,
+        );
+        show(
+            self.next_steps.hwnd(),
+            matches!(stage, Stage::Install | Stage::Connect),
+        );
         let show_details = matches!(
             stage,
             Stage::InstallFailed
@@ -282,6 +342,7 @@ impl Wizard {
                 | Stage::SecretPrompt
                 | Stage::Apply
                 | Stage::Acknowledge
+                | Stage::CodexRequired
                 | Stage::ConnectFailed
                 | Stage::Unconfirmed
                 | Stage::Stopping
@@ -297,18 +358,20 @@ impl Wizard {
                     | Stage::SecretPrompt
                     | Stage::Apply
                     | Stage::Acknowledge
+                    | Stage::CodexRequired
             ),
         );
         show(self.plain.hwnd(), stage == Stage::PlainPrompt);
         show(self.choices.hwnd(), stage == Stage::Choice);
         show(self.secret.hwnd(), stage == Stage::SecretPrompt);
         show(self.sign_in.hwnd(), can_connect);
-        show(self.omp.hwnd(), can_connect);
     }
 
     fn update_link(&self) -> win::AnyResult<()> {
         let label = if self.stage == Stage::Finish {
             "Open Discord Panel"
+        } else if self.stage == Stage::CodexRequired {
+            "Codex installation guide"
         } else if self.stage == Stage::Stopping {
             ""
         } else {
@@ -324,6 +387,9 @@ impl Wizard {
     }
 
     fn link_url(&self) -> Option<&str> {
+        if self.stage == Stage::CodexRequired {
+            return Some("https://developers.openai.com/codex/cli/");
+        }
         if self.stage == Stage::Finish {
             if let Some(Completion::Panel(url)) = &self.completion {
                 return Some(url);
@@ -344,6 +410,8 @@ impl Wizard {
                 let reply = VOICE_OPTIONS
                     .iter()
                     .chain(&JOIN_OPTIONS)
+                    .chain(&OMP_OPTIONS)
+                    .chain(&ACCOUNT_OPTIONS)
                     .chain(&[("Panel only (no chat)", "")])
                     .find_map(|&(label, value)| (answer == label).then_some(value));
                 self.send_answer(reply.map_or(answer, str::to_string))?;
@@ -351,6 +419,7 @@ impl Wizard {
             Stage::PlainPrompt | Stage::SecretPrompt => self.answer()?,
             Stage::Apply => self.send_answer("y".into())?,
             Stage::Acknowledge => self.send_answer(String::new())?,
+            Stage::CodexRequired => self.send_answer("retry".into())?,
             Stage::Finish => return Ok(true),
             Stage::Installing | Stage::Connecting | Stage::Stopping => {}
         }
@@ -451,6 +520,30 @@ impl Wizard {
                 "Paste your Discord bot token here. It stays hidden.",
             ),
             (true, text) => (Stage::SecretPrompt, text),
+            (false, text)
+                if text.starts_with("Install OMP?") || text.starts_with("Use local OMP?") =>
+            {
+                self.choices
+                    .items()
+                    .add(&OMP_OPTIONS.map(|(label, _)| label))?;
+                self.choices.items().select(Some(0));
+                (Stage::Choice, text)
+            }
+            (false, text)
+                if text.starts_with("Chat sign-in:") || text.starts_with("Other chat models:") =>
+            {
+                self.choices
+                    .items()
+                    .add(&ACCOUNT_OPTIONS.map(|(label, _)| label))?;
+                self.choices
+                    .items()
+                    .select(Some(u32::from(text.starts_with("Other chat models:"))));
+                (Stage::Choice, text)
+            }
+            (false, text) if text.starts_with("Codex sign-in:") => (Stage::Acknowledge, text),
+            (false, text) if text.starts_with("Codex CLI required:") => {
+                (Stage::CodexRequired, text)
+            }
             (false, text) if text.starts_with("Discord voice:") => {
                 self.choices
                     .items()
@@ -458,7 +551,7 @@ impl Wizard {
                 self.choices.items().select(Some(0));
                 (
                     Stage::Choice,
-                    "Choose Discord voice: Codex subscription or a paid API key.",
+                    "Codex uses your subscription and requires Codex CLI. API keys are billed separately.",
                 )
             }
             (false, text) if text.starts_with("Codex auto-join:") => {
@@ -492,10 +585,13 @@ impl Wizard {
         self.append_log(question);
         self.question.hwnd().SetWindowText(question)?;
         let voice_key = secret && question.contains("voice API key");
-        if voice_key || stage == Stage::Choice {
+        if voice_key || matches!(stage, Stage::Choice | Stage::CodexRequired) {
             self.guide = None;
         }
         self.screen(stage)?;
+        if question.starts_with("Codex sign-in:") {
+            self.action.hwnd().SetWindowText("&Sign in with ChatGPT")?;
+        }
         if voice_key {
             self.status.hwnd().SetWindowText(
                 "Use the voice provider's API key, not your Discord bot token. Calls are billed to this key.",
@@ -832,11 +928,10 @@ pub(super) fn run() -> win::AnyResult<Option<Installation>> {
         ..Default::default()
     });
     let wizard = Wizard::new(&window);
-    let (action, close, link, omp, update) = (
+    let (action, close, link, update) = (
         wizard.action.clone(),
         wizard.close.clone(),
         wizard.link.clone(),
-        wizard.omp.clone(),
         wizard.update.clone(),
     );
     let wizard = Rc::new(RefCell::new(wizard));
@@ -868,18 +963,13 @@ pub(super) fn run() -> win::AnyResult<Option<Installation>> {
             Ok(())
         }
     });
-    omp.on().bn_clicked({
-        let window = window.clone();
-        move || {
-            open_link(&window, "https://omp.sh");
-            Ok(())
-        }
-    });
     update.on().bn_clicked({
         let wizard = wizard.clone();
         move || {
             let mut wizard = wizard.borrow_mut();
-            if wizard.stage.can_connect() {
+            if wizard.stage == Stage::CodexRequired {
+                wizard.send_answer("skip".into())?;
+            } else if wizard.stage.can_connect() {
                 wizard.begin_install()?;
             }
             Ok(())

@@ -209,7 +209,8 @@ logic can move to Rust, leaving the extension as a forwarder.
     answer text is returned unchanged. Timeout: the tool's own wait from its definition (`timeout_ms`: 60 s for
     the background-job tool, 10 s for the report tool, 5 s when none is given), except that an operation the
     daemon lists with its own wait (`op_timeout_ms`) gets that wait: `answer` waits for the messenger's post,
-    up to 150 s. The daemon records every call by its tool call ID for its run: the same call ID again gets the
+    up to 150 s; `omp.reset` waits up to 200 s for OMP and cleanup. The daemon records every call
+    by its tool call ID for its run: the same call ID again gets the
     first call's answer and runs nothing twice. A stop of the turn (OMP's abort signal) ends the wait at
     once, so an interrupt is never held up by the daemon. On timeout, stop or disconnect the call may still
     be running or done in the daemon. When the definition names a `result_op` (the background-job tool's

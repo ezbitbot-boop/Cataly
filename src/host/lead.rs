@@ -185,7 +185,17 @@ impl View {
         if let Some(f) = &self.attempt.failed {
             // What happened, in plain words; its stage, outcome, cleanup and raw detail are in
             // `cataly chat status --json`.
-            let (what, _) = f.cause.text(language);
+            // A single timed-out attempt is not evidence that the recovery window ran out.
+            let what = if f.outcome == Some(super::startup::StartupOutcome::Timeout)
+                && f.cause == notice::Cause::Exhausted
+            {
+                match language {
+                    crate::config::Language::Korean => "이번 시작 시도의 제한 시간이 지났어요.",
+                    crate::config::Language::English => "This startup attempt timed out.",
+                }
+            } else {
+                f.cause.text(language).0
+            };
             let ago = ago(f.at_ms);
             lines.push(match language {
                 crate::config::Language::Korean => format!("마지막 시도 ({ago}초 전): {what}"),
@@ -338,6 +348,19 @@ pub(crate) enum Lease {
     Free,
     Held,
     Unknown,
+    /// Keep the public ownership verdict unknown; the hold reason names the failed check.
+    #[serde(rename = "unknown")]
+    TimedOut,
+}
+
+impl Lease {
+    pub(crate) fn from_reply(reply: &crate::omp::usage::Lease, id: &str) -> Self {
+        match reply.free(id) {
+            Some(true) => Self::Free,
+            Some(false) => Self::Held,
+            None => Self::Unknown,
+        }
+    }
 }
 
 /// Decides fresh or resume from the resolver's proven binding (HOST req. 81-82, 86-88).
@@ -399,6 +422,9 @@ pub(crate) fn plan(
         )),
         Lease::Unknown => Plan::Refuse(format!(
             "lead session {id} has an unknown lease; conversation retained"
+        )),
+        Lease::TimedOut => Plan::Refuse(format!(
+            "lead session {id} lease check timed out; conversation retained"
         )),
     }
 }
@@ -581,6 +607,9 @@ pub(crate) struct Lead<R: Runtime> {
     launched: AtomicU64,
     startup_cancel: watch::Sender<bool>,
     flushing: AsyncMutex<()>,
+    /// Relays share this guard while committing the proof of an early wake.
+    /// A tool citing that message waits for those commits, not for its own turn.
+    pub(crate) handoffs: tokio::sync::RwLock<()>,
     wake: Notify,
     recovered: AtomicBool,
     overlay: OnceLock<PathBuf>,
@@ -624,6 +653,7 @@ impl<R: Runtime> Lead<R> {
             launched: AtomicU64::new(0),
             startup_cancel: watch::channel(false).0,
             flushing: AsyncMutex::new(()),
+            handoffs: tokio::sync::RwLock::new(()),
             wake: Notify::new(),
             recovered: AtomicBool::new(false),
             overlay: OnceLock::new(),
@@ -863,7 +893,7 @@ impl<R: Runtime> Lead<R> {
                             ..SessionUpdate::default()
                         }
                     }
-                    Lease::Unknown => SessionUpdate {
+                    Lease::Unknown | Lease::TimedOut => SessionUpdate {
                         state: Some("held".into()),
                         fault: Some("lease unknown at recovery".into()),
                         ..SessionUpdate::default()
@@ -887,10 +917,12 @@ impl<R: Runtime> Lead<R> {
         let Some(path) = self.env.omp.path() else {
             return Lease::Unknown;
         };
-        let lease = match crate::omp::usage::lease(&path, &[id]).await {
-            Ok(lease) if lease.held.iter().any(|h| h == id) => Lease::Held,
-            Ok(lease) if lease.unknown.iter().any(|u| u == id) => Lease::Unknown,
-            Ok(_) => Lease::Free,
+        let lease = match crate::omp::usage::lease_once(&path, &[id]).await {
+            Ok(Some(lease)) => Lease::from_reply(&lease, id),
+            Ok(None) => {
+                log::warn("lease check timed out", &[("session", &id)]);
+                Lease::TimedOut
+            }
             Err(e) => {
                 log::warn("lease check failed", &[("error", &e)]);
                 Lease::Unknown
@@ -901,6 +933,19 @@ impl<R: Runtime> Lead<R> {
             lease,
             at_ms: now_ms(),
         });
+        lease
+    }
+
+    /// Under the start lock, recheck a slow read once before spawning anything.
+    /// Never retry an actual held or unknown answer.
+    async fn resume_lease(&self, id: &str) -> Lease {
+        let lease = self.lease(id).await;
+        if lease == Lease::TimedOut
+            && !self.shutting_down.load(Ordering::Acquire)
+            && !*self.startup_cancel.borrow()
+        {
+            return self.lease(id).await;
+        }
         lease
     }
 
@@ -1073,10 +1118,13 @@ impl<R: Runtime> Lead<R> {
                         Emit::new(EventKind::LeadNotStarted, Severity::Warning, true, "lead")
                             .with("reason", reason),
                     );
+                    let pending = Arc::new(());
                     self.notices.send(notice::Notice::Slow {
                         handle: attempt,
                         session: existing,
+                        pending: Arc::downgrade(&pending),
                     });
+                    pending
                 },
             )
             .await
@@ -1168,6 +1216,7 @@ impl<R: Runtime> Lead<R> {
             return Err("lead anchor changed during recovery; held".into());
         }
         let lease = match last.as_ref().and_then(|r| r.session_id.as_deref()) {
+            Some(id) if !fresh => self.resume_lease(id).await,
             Some(id) => self.lease(id).await,
             None => Lease::Unknown,
         };
@@ -1247,6 +1296,18 @@ impl<R: Runtime> Lead<R> {
         how: LeadStart,
         note: Option<String>,
     ) -> Result<(), String> {
+        // Subscribe before inspecting the snapshot or waiting for the store. An exit before
+        // subscription is in the snapshot; one during the commit is queued for the watcher.
+        let events = session.subscribe();
+        if let Some(stop) = &session.snapshot().stop {
+            let error = StartError::Startup {
+                stage: super::startup::StartupStage::Binding,
+                outcome: super::startup::StartupOutcome::Rejected,
+                cleanup: stop.cleanup,
+                detail: format!("OMP exited before the lead binding: {}", stop.how),
+            };
+            return Err(self.not_started(handle, &error, None).await);
+        }
         let committed = async {
             let canonical = binding_file(Path::new(&started.file), how)?;
             let update = SessionUpdate {
@@ -1300,12 +1361,7 @@ impl<R: Runtime> Lead<R> {
         self.set_phase(Phase::Live, started.held.clone());
         self.touch();
         let identity = (started.session_id.clone(), PathBuf::from(&started.file));
-        tokio::spawn(Arc::clone(self).watch(
-            handle,
-            identity,
-            session.subscribe(),
-            session.states(),
-        ));
+        tokio::spawn(Arc::clone(self).watch(handle, identity, events, session.states()));
         self.emit(
             Emit::new(EventKind::LeadStarted, Severity::Info, false, "lead")
                 .with("session", &started.session_id)
@@ -1561,12 +1617,14 @@ impl<R: Runtime> Lead<R> {
                 }
             }
         };
-        let lease = self.lease(&id).await;
+        let lease = self.resume_lease(&id).await;
         if lease != Lease::Free {
             let reason = format!(
                 "the lead's session {id} {}; not restarted, held for the owner",
                 if lease == Lease::Held {
                     "is held by another OMP"
+                } else if lease == Lease::TimedOut {
+                    "lease check timed out"
                 } else {
                     "has an unknown lease"
                 }
@@ -2420,7 +2478,7 @@ impl<R: Runtime> Lead<R> {
         Ok(self
             .current()
             .ok_or("no Cataly session")?
-            .events_after(after, super::headless::EVENT_PAGE))
+            .events_after(after, super::EVENT_PAGE))
     }
 
     /// Stops the lead; refused while it works or has a dialog unless forced (HOST req. 83). With no
@@ -2484,7 +2542,13 @@ impl<R: Runtime> Lead<R> {
         };
         let handle = session.snapshot().handle.clone();
         self.closing.store(true, Ordering::Release);
-        match tokio::time::timeout(STOP_BUDGET, session.close(true)).await {
+        // As for sleep and rollover, let an in-flight delivery release the session's
+        // change guard before closing it. The wait shares the shutdown budget.
+        let close = async {
+            let _flush = self.flushing.lock().await;
+            session.close(true).await
+        };
+        match tokio::time::timeout(STOP_BUDGET, close).await {
             Ok(Ok(record)) => {
                 self.update(SessionUpdate {
                     handle,

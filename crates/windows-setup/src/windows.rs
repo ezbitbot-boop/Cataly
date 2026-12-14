@@ -34,6 +34,11 @@ type Installation = Result<String, String>;
 fn install() -> Installation {
     let arguments =
         ARGUMENTS.ok_or("This Setup does not have a release tag. Download a released copy.")?;
+    let update = if !FIXTURE && onboarding::installed_version().is_some() {
+        " -Update"
+    } else {
+        ""
+    };
     let system = PathBuf::from(
         win::GetSystemDirectory()
             .map_err(|err| format!("Cannot locate Windows PowerShell: {err}"))?,
@@ -67,7 +72,7 @@ fn install() -> Installation {
         .and_then(|mut input| {
             writeln!(
                 input,
-                "& {{\n{}\n}} {arguments}",
+                "& {{\n{}\n}} {arguments}{update}",
                 BOOTSTRAP.trim_start_matches('\u{feff}')
             )
         });
