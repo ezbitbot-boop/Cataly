@@ -4,9 +4,9 @@
 //! local time that does not exist (DST gap) does not fire; a repeated local time (DST fold) fires once,
 //! at its first occurrence.
 
-use jiff::Timestamp;
-use jiff::civil::{Date, DateTime};
+use jiff::civil::Date;
 use jiff::tz::{AmbiguousOffset, TimeZone};
+use jiff::{Timestamp, Zoned};
 
 /// Days searched for the next occurrence. A date-and-weekday pair can be 40 years apart:
 /// 29 February falls on a Sunday in 2088 and next in 2128 because 2100 is not a leap year.
@@ -185,11 +185,11 @@ impl Cron {
 
     /// The first occurrence strictly after `after`, in `tz`; `None` if none exists within 40 years.
     pub(crate) fn next_after(&self, tz: &TimeZone, after: Timestamp) -> Option<Timestamp> {
-        let start = after.to_zoned(tz.clone()).datetime();
+        let start = after.to_zoned(tz.clone());
         let mut date = start.date();
-        for day in 0..SEARCH_DAYS {
+        for _ in 0..SEARCH_DAYS {
             if self.day_matches(date)
-                && let Some(ts) = self.first_in_day(tz, date, (day == 0).then_some(start), after)
+                && let Some(ts) = self.first_in_day(date, &start)
             {
                 return Some(ts);
             }
@@ -198,32 +198,26 @@ impl Cron {
         None
     }
 
-    fn first_in_day(
-        &self,
-        tz: &TimeZone,
-        date: Date,
-        not_before: Option<DateTime>,
-        after: Timestamp,
-    ) -> Option<Timestamp> {
-        for hour in 0..24i8 {
-            if !has(u64::from(self.hours), hour) {
-                continue;
-            }
-            for minute in 0..60i8 {
-                if !has(self.minutes, minute) {
-                    continue;
-                }
+    fn first_in_day(&self, date: Date, start: &Zoned) -> Option<Timestamp> {
+        let today = date == start.date();
+        let first_hour = if today { start.hour() } else { 0 };
+        for hour in (first_hour..24).filter(|&h| has(u64::from(self.hours), h)) {
+            // Cron fires at second zero, so even a partial minute is already past.
+            let first_minute = if today && hour == first_hour {
+                start.minute() + 1
+            } else {
+                0
+            };
+            for minute in (first_minute..60).filter(|&m| has(self.minutes, m)) {
                 let dt = date.at(hour, minute, 0, 0);
-                if not_before.is_some_and(|s| dt <= s) {
-                    continue;
-                }
-                let offset = match tz.to_ambiguous_timestamp(dt).offset() {
+                let offset = match start.time_zone().to_ambiguous_timestamp(dt).offset() {
                     AmbiguousOffset::Unambiguous { offset } => offset,
                     AmbiguousOffset::Gap { .. } => continue,
                     AmbiguousOffset::Fold { before, .. } => before,
                 };
+                // During a fold the first pass of a later local minute can already be past.
                 if let Ok(ts) = offset.to_timestamp(dt)
-                    && ts > after
+                    && ts > start.timestamp()
                 {
                     return Some(ts);
                 }

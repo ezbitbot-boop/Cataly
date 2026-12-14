@@ -34,9 +34,13 @@ impl Attempts {
                 }
             }
         }
-        tokio::task::spawn_blocking(move || std::fs::remove_file(path))
+        match tokio::task::spawn_blocking(move || std::fs::remove_file(path))
             .await
             .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())
+        {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
     }
 }

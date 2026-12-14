@@ -582,8 +582,7 @@ async fn step(store: &Store, kept: &mut Kept, now: i64) -> Result<Step, String> 
                 *due = at.saturating_add(*period);
                 return Ok(Step::Save);
             }
-            *missed += 1;
-            // Move by periods, but never replay each missed interval after downtime.
+            // Count every elapsed deadline, but emit only one wake after downtime.
             let slot = format!("every:{due}");
             let wait = due.saturating_add(GRACE_MS);
             let spans = now
@@ -591,6 +590,7 @@ async fn step(store: &Store, kept: &mut Kept, now: i64) -> Result<Step, String> 
                 .div_euclid(*period)
                 .saturating_add(1);
             *due = due.saturating_add(period.saturating_mul(spans));
+            *missed = missed.saturating_add(u8::try_from(spans).unwrap_or(MISSED_MAX));
             let again = *missed < MISSED_MAX;
             let why = if again {
                 "a promised update period passed with nothing posted"

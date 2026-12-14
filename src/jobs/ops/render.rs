@@ -1045,7 +1045,7 @@ pub(crate) fn usage_table(
     fetched_ms: Option<i64>,
     lang: Language,
 ) -> Value {
-    let mut text = match limits {
+    let text = match limits {
         None => t(lang, "사용량 정보가 아직 없어요.", "No usage data yet.").to_string(),
         Some([]) => t(lang, "보고된 한도가 없어요.", "No limits reported.").to_string(),
         Some(list) => list
@@ -1063,6 +1063,10 @@ pub(crate) fn usage_table(
             when(at, 'R')
         );
     }
+    detail_card(head, text)
+}
+
+fn detail_card(mut head: String, mut text: String) -> Value {
     fit_texts(&mut [&mut head, &mut text], TEXT_TOTAL_MAX);
     json!({ "type": 4, "data": {
         "flags": EPHEMERAL | COMPONENTS_V2,
@@ -1151,17 +1155,7 @@ pub(crate) fn worker_details(w: &WorkerLine, lang: Language, checking: bool) -> 
             .to_string(),
         );
     }
-    let mut text = lines.join("\n");
-    fit_texts(&mut [&mut head, &mut text], TEXT_TOTAL_MAX);
-    json!({ "type": 4, "data": {
-        "flags": EPHEMERAL | COMPONENTS_V2,
-        "allowed_mentions": { "parse": [] },
-        "components": [{ "type": 17, "accent_color": GREY, "components": [
-            text_display(&head),
-            separator(),
-            text_display(&text),
-        ]}],
-    }})
+    detail_card(head, lines.join("\n"))
 }
 
 /// A worker's load, memory and disk from its last `status`, and when the hub last reached and

@@ -3,6 +3,7 @@
 //! run with their removed dependency checks silently bypassed.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -22,6 +23,12 @@ const STARTED: &str = "started";
 const PENDING: &str = "pending";
 /// Open inputs that are gone; a launch queued before their removal drops them when it starts.
 const REMOVED_INPUTS: [&str; 2] = ["ceilings", "priority"];
+
+/// A positive wait lasts at least one clock tick, at most until the last stored millisecond.
+fn expires_ms(now: i64, hours: f64) -> i64 {
+    let wait = Duration::try_from_secs_f64(hours * 3600.0).unwrap_or(Duration::MAX);
+    now.saturating_add(crate::jobs::duration_ms(wait).max(1))
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Queued {
@@ -125,7 +132,6 @@ impl<R: Runtime> Lanes<R> {
             }
         }
         let now = now_ms();
-        #[allow(clippy::cast_possible_truncation)]
         let q = Queued {
             key: key.clone(),
             input,
@@ -134,7 +140,7 @@ impl<R: Runtime> Lanes<R> {
             after: Vec::new(),
             priority: record::default_priority(),
             created_ms: now,
-            expires_ms: now + (hours * 3_600_000.0) as i64,
+            expires_ms: expires_ms(now, hours),
             state: PENDING.into(),
             told: None,
             note: None,
@@ -383,5 +389,20 @@ impl<R: Runtime> Lanes<R> {
             }));
         }
         Ok(json!({ "queued": out, "damaged": damaged }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::expires_ms;
+
+    #[test]
+    fn positive_queue_lifetimes_give_ordered_future_deadlines() {
+        let now = 1_750_000_000_000;
+        let deadlines = [1e-10, 0.25, 24.0, 1e13, f64::MAX].map(|hours| expires_ms(now, hours));
+        assert_eq!(
+            deadlines,
+            [now + 1, now + 900_000, now + 86_400_000, i64::MAX, i64::MAX]
+        );
     }
 }

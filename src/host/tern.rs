@@ -27,8 +27,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::time::{Instant, timeout};
 
 use super::dialogs::{
-    self, Dialog, DialogKind, Entry, EntryKind, Facts, Goal, GoalStatus, ReadState, RecentOutput,
-    Ring, Status,
+    self, Dialog, DialogKind, Entry, EntryKind, Facts, Goal, GoalStatus, ReadState, Ring, Status,
 };
 use super::model::{
     ChangeTarget, EffortMode, ModelState, Proof, Resolution, Selection, model_version,
@@ -38,6 +37,7 @@ use super::{
     Control, DeliverOutcome, Delivery, EventPage, Role, Runtime, SessionEvent, Snapshot,
     StartError, StartSpec, Started, StopRecord, Timing,
 };
+use crate::config::session::RuntimeKind;
 use crate::log;
 use crate::omp::launch::{Launch, Target};
 use crate::omp::superkit;
@@ -527,39 +527,7 @@ impl Port {
                 attached: Some(tx),
                 ..State::default()
             }),
-            snapshot: watch::channel(Arc::new(Snapshot {
-                handle: spec.handle.clone(),
-                role: spec.role,
-                runtime: "tern",
-                cwd: spec.cwd.display().to_string(),
-                started_ms: now,
-                updated_ms: now,
-                status: Status::Unknown,
-                input_blocked: true,
-                fresh: false,
-                pid: None,
-                session_id: None,
-                session_file: None,
-                goal: None,
-                model: None,
-                upstream: None,
-                thinking: None,
-                progress: None,
-                requested_model: spec.model.clone(),
-                turn_started_ms: None,
-                turn_ended_ms: None,
-                streaming: false,
-                background_pending: false,
-                reason: None,
-                quota_blocked: None,
-                fallback: None,
-                dialogs: Vec::new(),
-                recent: RecentOutput::default(),
-                view: 0,
-                stop: None,
-                last_event: 0,
-            }))
-            .0,
+            snapshot: Snapshot::channel(spec, RuntimeKind::Tern, now),
             events: broadcast::channel(super::EVENT_KEEP).0,
             busy: AtomicBool::new(false),
             settling: AtomicBool::new(false),

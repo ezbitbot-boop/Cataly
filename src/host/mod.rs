@@ -26,7 +26,7 @@ use std::time::Instant;
 
 use serde::Serialize;
 use serde_json::Value;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 pub(crate) use dialogs::{Dialog, Goal, RecentOutput, Status};
 
@@ -43,6 +43,7 @@ pub(crate) fn running_turn(snap: &Snapshot) -> Option<i64> {
     snap.in_turn().then_some(snap.turn_started_ms).flatten()
 }
 
+use crate::config::session::RuntimeKind;
 use crate::omp::launch::Target;
 
 /// What a session is for (HOST req. 6).
@@ -513,6 +514,46 @@ pub(crate) fn fallback_cause(reason: &str) -> &str {
 }
 
 impl Snapshot {
+    /// Before the first readback or event, the session has no confirmed identity or view.
+    fn channel(spec: &StartSpec, runtime: RuntimeKind, now: i64) -> watch::Sender<Arc<Self>> {
+        let initial = Self {
+            handle: spec.handle.clone(),
+            role: spec.role,
+            runtime: runtime.name(),
+            cwd: spec.cwd.display().to_string(),
+            started_ms: now,
+            updated_ms: now,
+            status: Status::Unknown,
+            input_blocked: true,
+            fresh: false,
+            pid: None,
+            session_id: None,
+            session_file: None,
+            goal: None,
+            model: None,
+            upstream: None,
+            thinking: None,
+            progress: None,
+            requested_model: spec.model.clone(),
+            turn_started_ms: None,
+            turn_ended_ms: None,
+            streaming: false,
+            background_pending: false,
+            reason: None,
+            quota_blocked: match runtime {
+                RuntimeKind::Headless => spec.quota_blocked.clone(),
+                RuntimeKind::Tern => None,
+            },
+            fallback: None,
+            dialogs: Vec::new(),
+            recent: RecentOutput::default(),
+            view: 0,
+            stop: None,
+            last_event: 0,
+        };
+        watch::channel(Arc::new(initial)).0
+    }
+
     pub(crate) fn routed_model(&self) -> Option<String> {
         model::ModelState {
             model: self.model.as_deref(),

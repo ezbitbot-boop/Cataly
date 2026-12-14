@@ -494,7 +494,7 @@ impl<H: VoiceHost> Session<H> {
     }
 
     /// A failure: close at once, hold voice.
-    pub(crate) fn fail(&mut self, reason: String) {
+    fn fail(&mut self, reason: String) {
         if self.ended {
             return;
         }
@@ -502,7 +502,7 @@ impl<H: VoiceHost> Session<H> {
         self.finish();
     }
 
-    fn finish(&mut self) {
+    pub(super) fn finish(&mut self) {
         if self.ended {
             return;
         }

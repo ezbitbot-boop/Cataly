@@ -28,7 +28,6 @@ use tokio::sync::watch;
 
 use super::http::{self, Base, Kind, Outcome, Policy, Request};
 use super::intake::{self, Env, Round, Shared, Stop};
-use super::pipeline::Pipeline;
 use super::superkit::Command;
 use super::text::{self, Checks};
 use super::{Facts, Inbound, PartOutcome, Relay};
@@ -691,23 +690,8 @@ pub(crate) async fn run<T: Runtime>(
     env: Arc<Env<T>>,
     shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
-    let off =
-        |c: &Config| (!c.telegram.intake()).then(|| "set [telegram] owner to start intake".into());
-    let (task, stop) = (Arc::clone(&shared), shutdown.clone());
-    let events = Arc::clone(&env.events);
-    intake::supervise(
-        NAME,
-        shared,
-        env.config.clone(),
-        shutdown,
-        events,
-        off,
-        move |config| {
-            let (shared, env, stop) = (Arc::clone(&task), Arc::clone(&env), stop.clone());
-            async move { start(shared, env, config, stop).await }
-        },
-    )
-    .await
+    env.run(NAME, shared, shutdown, |c| c.telegram.intake(), start)
+        .await
 }
 
 async fn start<T: Runtime>(
@@ -752,12 +736,7 @@ async fn start<T: Runtime>(
         checks: config.outgoing.clone(),
         username,
     });
-    let pipeline = Arc::new(Pipeline::new(relay, env.parts(&shutdown), &shared));
-    let round = Arc::new(Round::new(
-        pipeline,
-        env.store.clone(),
-        Arc::clone(&env.lead),
-    ));
+    let round = env.round(relay, &shared, &shutdown);
     let poller = Poller {
         api,
         settings: settings.clone(),

@@ -1,5 +1,6 @@
 //! A fixed ring of the last 1,000 latency samples with percentile summaries (DESIGN 2.3).
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -18,37 +19,27 @@ pub(crate) struct Summary {
     pub(crate) max_us: u64,
 }
 
-/// The ring itself; share it through [`Latency`].
-#[derive(Debug, Default)]
-struct Ring {
-    samples: Vec<u64>,
-    next: usize,
-}
-
 /// A shared latency ring.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Latency(Arc<Mutex<Ring>>);
+pub(crate) struct Latency(Arc<Mutex<VecDeque<u64>>>);
 
 impl Latency {
     pub(crate) fn record(&self, elapsed: Duration) {
         let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
-        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let ring = &mut *guard;
-        if ring.samples.len() < SAMPLES {
-            ring.samples.push(micros);
-        } else if let Some(slot) = ring.samples.get_mut(ring.next) {
-            *slot = micros;
+        let mut samples = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if samples.len() == SAMPLES {
+            samples.pop_front();
         }
-        ring.next = (ring.next + 1) % SAMPLES;
+        samples.push_back(micros);
     }
 
     pub(crate) fn summary(&self) -> Option<Summary> {
-        let mut sorted = self
+        let samples = self
             .0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .samples
             .clone();
+        let mut sorted = Vec::from(samples);
         if sorted.is_empty() {
             return None;
         }

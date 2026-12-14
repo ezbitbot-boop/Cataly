@@ -568,8 +568,35 @@ pub(crate) struct Env<T: Runtime> {
 }
 
 impl<T: Runtime> Env<T> {
-    pub(crate) fn parts(&self, stop: &watch::Receiver<bool>) -> super::pipeline::Parts<T> {
-        super::pipeline::Parts {
+    /// Supervise an owner-gated relay, giving each start its own shutdown receiver.
+    pub(super) async fn run<F: Future<Output = Stop>>(
+        self: Arc<Self>,
+        name: &'static str,
+        shared: Arc<Shared>,
+        shutdown: watch::Receiver<bool>,
+        enabled: impl Fn(&Config) -> bool,
+        start: impl Fn(Arc<Shared>, Arc<Self>, Arc<Config>, watch::Receiver<bool>) -> F,
+    ) -> Result<(), String> {
+        let stop = shutdown.clone();
+        supervise(
+            name,
+            Arc::clone(&shared),
+            self.config.clone(),
+            shutdown,
+            Arc::clone(&self.events),
+            |c| (!enabled(c)).then(|| format!("set [{name}] owner to start intake")),
+            move |config| start(Arc::clone(&shared), Arc::clone(&self), config, stop.clone()),
+        )
+        .await
+    }
+
+    pub(super) fn round<R: Relay>(
+        &self,
+        relay: Arc<R>,
+        shared: &Shared,
+        stop: &watch::Receiver<bool>,
+    ) -> Arc<Round<R, T>> {
+        let parts = super::pipeline::Parts {
             store: self.store.clone(),
             lead: Arc::clone(&self.lead),
             lanes: Arc::clone(&self.lanes),
@@ -577,7 +604,10 @@ impl<T: Runtime> Env<T> {
             events: Arc::clone(&self.events),
             config: self.config.clone(),
             stop: stop.clone(),
-        }
+        };
+        let pipeline = Arc::new(Pipeline::new(relay, parts, shared));
+        let round = Round::new(pipeline, self.store.clone(), Arc::clone(&self.lead));
+        Arc::new(round)
     }
 }
 

@@ -363,7 +363,7 @@ impl Gateway {
         // last one shown waits for the gap's end, and then the newest goes.
         // A presence equal to the one shown last is not sent again.
         let mut presence = self.presence.clone();
-        let mut owed = false;
+        let mut owed = None;
         let mut shown_value = Value::Null;
         let interval = match self
             .greet(
@@ -395,26 +395,16 @@ impl Gateway {
                 () = sleep_until(handshake), if !ready => {
                     return End::Resume("no READY or RESUMED within 20 s".into());
                 }
-                changed = presence_changed(presence.as_mut()), if ready && !owed => {
+                changed = presence_changed(presence.as_mut(), owed), if ready => {
                     if !changed {
                         presence = None;
                         continue;
                     }
                     if shown.elapsed() < self.presence_gap {
-                        owed = true;
+                        owed = Some(shown + self.presence_gap);
                         continue;
                     }
-                    let now = newest(presence.as_mut());
-                    if now != shown_value {
-                        if let Err(e) = send(&mut ws, &json!({"op": 3, "d": now})).await {
-                            return End::Resume(e);
-                        }
-                        shown_value = now;
-                        shown = Instant::now();
-                    }
-                }
-                () = sleep_until(shown + self.presence_gap), if ready && owed => {
-                    owed = false;
+                    owed = None;
                     let now = newest(presence.as_mut());
                     if now != shown_value {
                         if let Err(e) = send(&mut ws, &json!({"op": 3, "d": now})).await {
@@ -496,7 +486,7 @@ impl Gateway {
                                     handler.link(None);
                                     // Presence is sent again after a resume (DISC-OUT req. 84), the
                                     // newest; a change owed till now goes with it.
-                                    owed = false;
+                                    owed = None;
                                     shown_value = newest(presence.as_mut());
                                     if let Err(e) = send(&mut ws, &json!({"op": 3, "d": shown_value})).await {
                                         return End::Resume(e);
@@ -562,9 +552,16 @@ fn newest(followed: Option<&mut watch::Receiver<Value>>) -> Value {
     followed.map_or_else(presence, |p| p.borrow_and_update().clone())
 }
 
-/// Waits for the followed presence to change: `true` then, `false` once its sender is gone, never
-/// without one. It reads nothing: [`newest`] does, when the change is shown.
-async fn presence_changed(followed: Option<&mut watch::Receiver<Value>>) -> bool {
+/// A change owed until the gap ends survives cancellation by other Gateway events.
+/// Only [`newest`] reads the value, so changes during the gap coalesce.
+async fn presence_changed(
+    followed: Option<&mut watch::Receiver<Value>>,
+    owed: Option<Instant>,
+) -> bool {
+    if let Some(deadline) = owed {
+        sleep_until(deadline).await;
+        return true;
+    }
     match followed {
         Some(p) => p.changed().await.is_ok(),
         None => std::future::pending().await,

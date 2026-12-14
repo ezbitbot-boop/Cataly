@@ -144,22 +144,26 @@ impl Flags {
         let wait = p
             .value("--wait")
             .map(|w| {
-                config::parse_duration(w)
+                config::parse_duration(w.trim())
                     .filter(|d| *d <= WAIT_MAX)
                     .ok_or("--wait: expected a duration up to 1h, such as 5m")
             })
             .transpose()?;
         let guild = p
             .value("--guild")
-            .map(|g| Snowflake::parse(g).ok_or("--guild: expected the server's Discord ID"))
+            .map(|g| Snowflake::parse(g.trim()).ok_or("--guild: expected the server's Discord ID"))
             .transpose()?;
         let owner = p
             .value("--owner")
-            .map(|o| match o {
-                "app" => Ok(OwnerFlag::Application),
-                id => Snowflake::parse(id)
-                    .map(OwnerFlag::Id)
-                    .ok_or("--owner: expected your Discord user ID, or app"),
+            .map(|o| {
+                let o = o.trim();
+                if o.eq_ignore_ascii_case("app") {
+                    Ok(OwnerFlag::Application)
+                } else {
+                    Snowflake::parse(o)
+                        .map(OwnerFlag::Id)
+                        .ok_or("--owner: expected your Discord user ID, or app")
+                }
             })
             .transpose()?;
         Ok(Self { guild, owner, wait })
@@ -1834,5 +1838,50 @@ mod tests {
         );
         assert!(intent_on(&json!({ "flags": MESSAGE_CONTENT_LIMITED })));
         assert!(!intent_on(&json!({ "flags": 1 << 23 })));
+    }
+
+    #[test]
+    fn flags_parse_trims_wait_guild_and_owner_while_preserving_zero_wait() {
+        let words: Vec<String> = [
+            "setup",
+            "--wait",
+            " 5m ",
+            "--guild",
+            " 100000000000000001 ",
+            "--owner",
+            " APP ",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let crate::cli::args::Invocation::Run(parsed) =
+            crate::cli::args::parse(&words).expect("args parse")
+        else {
+            panic!("expected Run");
+        };
+        let flags = Flags::parse(&parsed).expect("Flags::parse");
+        assert_eq!(flags.wait, Some(std::time::Duration::from_secs(300)));
+        assert_eq!(
+            flags.guild,
+            Some(crate::relay::discord::Snowflake::parse("100000000000000001").unwrap())
+        );
+        assert!(matches!(flags.owner, Some(OwnerFlag::Application)));
+
+        let id_words: Vec<String> = ["setup", "--wait", "0s", "--owner", " 100000000000000002 "]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let crate::cli::args::Invocation::Run(id_parsed) =
+            crate::cli::args::parse(&id_words).expect("id args parse")
+        else {
+            panic!("expected Run");
+        };
+        let id_flags = Flags::parse(&id_parsed).expect("id Flags::parse");
+        assert_eq!(id_flags.wait, Some(std::time::Duration::ZERO));
+        assert!(matches!(
+            id_flags.owner,
+            Some(OwnerFlag::Id(id))
+                if id == crate::relay::discord::Snowflake::parse("100000000000000002").unwrap()
+        ));
     }
 }

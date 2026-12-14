@@ -36,7 +36,7 @@ fn jwt(b: u8) -> bool {
 }
 
 /// Prefix, the characters allowed after it, and the minimum number of them.
-const PREFIXED: [(&[u8], Class, usize, bool); 18] = [
+const PREFIXED: [(&[u8], Class, usize, bool); 22] = [
     (b"github_pat_", word, 30, true),
     (b"ghp_", alnum, 30, true),
     (b"gho_", alnum, 30, true),
@@ -52,7 +52,11 @@ const PREFIXED: [(&[u8], Class, usize, bool); 18] = [
     (b"xapp-", slack, 10, true),
     (b"sk-", url_safe, 20, true),
     (b"AKIA", upper_digit, 16, true),
+    (b"ASIA", upper_digit, 16, true),
     (b"AIza", url_safe, 30, true),
+    (b"npm_", alnum, 30, true),
+    (b"hf_", alnum, 30, true),
+    (b"pypi-", url_safe, 30, true),
     (b"eyJ", jwt, 30, true),
     // The prefix itself stays visible; only the credential after it is masked.
     (b"Bearer ", bearer, 20, false),
@@ -302,10 +306,16 @@ pub(crate) fn find_rule(bytes: &[u8]) -> Option<&'static str> {
         "GitLab token"
     } else if rest.starts_with(b"sk-") {
         "API key"
-    } else if rest.starts_with(b"AKIA") {
+    } else if rest.starts_with(b"AKIA") || rest.starts_with(b"ASIA") {
         "AWS access key"
     } else if rest.starts_with(b"AIza") {
         "Google API key"
+    } else if rest.starts_with(b"npm_") {
+        "npm token"
+    } else if rest.starts_with(b"hf_") {
+        "Hugging Face token"
+    } else if rest.starts_with(b"pypi-") {
+        "PyPI token"
     } else if rest.starts_with(b"eyJ") {
         "JSON web token"
     } else if bytes.get(start.saturating_sub(7)..start) == Some(&b"Bearer "[..]) {
@@ -574,5 +584,36 @@ mod tests {
             assert_eq!(masked(text, home), text);
         }
         assert_eq!(masked("cd /home/me", None), "cd /home/me");
+    }
+
+    #[test]
+    fn masks_and_names_sts_and_registry_tokens() {
+        let asia = format!("ASIA{}", "K8".repeat(8));
+        let npm = format!("npm_{}", "a9".repeat(18));
+        let hf = format!("hf_{}", "B7".repeat(17));
+        let pypi = format!("pypi-{}", "C_d4-E".repeat(6));
+        for (secret, expected_rule) in [
+            (&asia, "AWS access key"),
+            (&npm, "npm token"),
+            (&hf, "Hugging Face token"),
+            (&pypi, "PyPI token"),
+        ] {
+            assert_eq!(mask(secret), MASK, "{expected_rule}");
+            assert_eq!(find_rule(secret.as_bytes()), Some(expected_rule));
+        }
+        let embedded_npm = format!("my_npm_{}", "a".repeat(36));
+        for safe in [
+            "ASIA1234",
+            "npm_short",
+            "hf_short",
+            "pypi-short",
+            embedded_npm.as_str(),
+        ] {
+            assert!(
+                matches!(mask(safe), Cow::Borrowed(_)),
+                "unexpected mask on {safe}"
+            );
+            assert_eq!(find_rule(safe.as_bytes()), None, "{safe}");
+        }
     }
 }

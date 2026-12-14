@@ -439,10 +439,11 @@ impl<H: VoiceHost> Core<H> {
         }
     }
 
-    /// Holds voice: no session until the owner restarts it (VOICE req. 83).
+    /// Reports Codex failures; other providers stay held until restart (VOICE req. 83).
     async fn fail(&mut self, reason: &str) {
         if let Some(s) = self.session.as_mut() {
-            s.fail(reason.to_string());
+            // This call already reports the failure; do not queue it back as Effect::Fail.
+            s.finish();
         }
         self.failed = Some(reason.to_string());
         if matches!(self.settings.provider, Provider::Codex) {

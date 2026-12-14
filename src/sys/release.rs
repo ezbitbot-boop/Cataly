@@ -285,7 +285,12 @@ impl Sums {
                 .split_once("  ")
                 .or_else(|| line.split_once(" *"))
                 .ok_or(format!("{SUMS} line {} is not '<sha256>  <name>'", n + 1))?;
-            if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) || name.is_empty() {
+            let bad_name = name.is_empty()
+                || name.trim() != name
+                || matches!(name, "." | "..")
+                || name.contains(['/', '\\'])
+                || name.chars().any(char::is_control);
+            if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) || bad_name {
                 return Err(format!("{SUMS} line {} is not '<sha256>  <name>'", n + 1));
             }
             lines.push((name.to_string(), hash.to_ascii_lowercase()));
@@ -743,6 +748,22 @@ mod tests {
         assert!(sums.one("dup").unwrap_err().contains("more than once"));
         assert!(Sums::parse("xyz  name").is_err());
         assert!(Sums::parse("").unwrap().version().is_err());
+        for bad_name in [
+            "../cataly-1.2.0.ts",
+            "sub/cataly-1.2.0.ts",
+            "sub\\cataly-1.2.0.ts",
+            " cataly-1.2.0.ts",
+            "cataly-1.2.0.ts ",
+            ".",
+            "..",
+            "cataly\n-1.2.0.ts",
+            "cataly\x07-1.2.0.ts",
+        ] {
+            assert!(
+                Sums::parse(&format!("{h}  {bad_name}\n")).is_err(),
+                "{bad_name:?}"
+            );
+        }
     }
 
     #[test]

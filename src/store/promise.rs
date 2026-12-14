@@ -262,7 +262,7 @@ impl Reads {
             .collect()
     }
 
-    /// Newest later receipt in the same actual room, excluding all parts of the promising turn.
+    /// Newest later receipt in the same actual room from a different, fully confirmed turn.
     pub(crate) fn followed_post(
         &self,
         anchor: &PostedPart,
@@ -271,9 +271,12 @@ impl Reads {
     ) -> rusqlite::Result<Option<(i64, i64)>> {
         self.0
             .prepare_cached(
-                "SELECT id, at_ms FROM posted_parts WHERE relay = ?1 AND destination = ?2 \
+                "SELECT id, at_ms FROM posted_parts p WHERE relay = ?1 AND destination = ?2 \
                  AND id > ?3 AND (?4 IS NULL OR at_ms >= ?4) \
                  AND NOT (room = ?5 AND source = ?6 AND turn = ?7) \
+                 AND NOT EXISTS (SELECT 1 FROM outbox_parts o WHERE o.relay = p.relay \
+                     AND o.room = p.room AND o.source = p.source AND o.turn = p.turn \
+                     AND o.state <> 'confirmed') \
                  ORDER BY id DESC LIMIT 1",
             )?
             .query_row(

@@ -141,6 +141,14 @@ struct Cursor {
     held: Option<String>,
 }
 
+impl Cursor {
+    // An uncertain import must still be logged if the write fails after serialization.
+    async fn save(&self, store: &Store, scope: &str, version: i64) -> Option<bool> {
+        let doc = serde_json::to_string(self).ok()?;
+        Some(put(store, CURSOR, scope, doc, Some(version)).await)
+    }
+}
+
 impl Offer {
     async fn idle(&self, hub: &Hub, source: &MemorySource) -> Option<u64> {
         if *hub.shutdown.borrow()
@@ -225,15 +233,7 @@ async fn pin_bank(
             cursor.bank = Some(bank.into());
             // Pin the destination before sending anything. A crash before the cursor advances
             // must not send this page to another bank while its first outcome is uncertain.
-            if !put(
-                &hub.store,
-                CURSOR,
-                scope,
-                serde_json::to_string(cursor).ok()?,
-                Some(version),
-            )
-            .await
-            {
+            if !cursor.save(&hub.store, scope, version).await? {
                 return None;
             }
             version += 1;
@@ -244,15 +244,7 @@ async fn pin_bank(
             return None;
         }
         cursor.held = None;
-        if !put(
-            &hub.store,
-            CURSOR,
-            scope,
-            serde_json::to_string(cursor).ok()?,
-            Some(version),
-        )
-        .await
-        {
+        if !cursor.save(&hub.store, scope, version).await? {
             return None;
         }
         version += 1;
@@ -350,14 +342,7 @@ async fn transfer(hub: &Hub, offer: &Offer) -> Option<()> {
             Import::Deferred => return None,
             Import::Uncertain => {
                 cursor.held = Some(id.clone());
-                let _ = put(
-                    &hub.store,
-                    CURSOR,
-                    &scope,
-                    serde_json::to_string(&cursor).ok()?,
-                    Some(version),
-                )
-                .await;
+                cursor.save(&hub.store, &scope, version).await?;
                 crate::log::warn(
                     "worker memory: import outcome uncertain; held",
                     &[("lane", &source.lane), ("receipt", &id)],
@@ -370,15 +355,7 @@ async fn transfer(hub: &Hub, offer: &Offer) -> Option<()> {
         return None;
     }
     cursor.after = page.next;
-    if !put(
-        &hub.store,
-        CURSOR,
-        &scope,
-        serde_json::to_string(&cursor).ok()?,
-        Some(version),
-    )
-    .await
-    {
+    if !cursor.save(&hub.store, &scope, version).await? {
         return None;
     }
     crate::log::info(

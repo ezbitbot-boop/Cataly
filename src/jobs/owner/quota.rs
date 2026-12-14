@@ -169,20 +169,28 @@ fn named(emit: Emit, provider: &str, name: Option<&str>) -> Emit {
 /// that is before the window resets `reset_in_ms` from now. A rate is read only once a quarter of
 /// the window has passed: the first minutes of a window say little about the rest.
 fn runs_out_in(percent: f64, window_ms: i64, reset_in_ms: i64) -> Option<i64> {
-    let elapsed = window_ms - reset_in_ms;
-    if !(percent > 0.0 && percent < 100.0) || reset_in_ms <= 0 || elapsed * 4 < window_ms {
+    if !(percent > 0.0 && percent < 100.0) || reset_in_ms <= 0 {
         return None;
     }
+    let elapsed = window_ms - reset_in_ms;
+    if elapsed.saturating_mul(4) < window_ms {
+        return None;
+    }
+    // Compare shares on the same scale as parse_usage. Rounding the time left to
+    // whole milliseconds first can turn a tie into an early warning.
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-    let left = ((100.0 - percent) / percent * elapsed as f64) as i64;
-    (left < reset_in_ms).then_some(left)
+    let (on_pace, left) = (
+        elapsed as f64 / window_ms as f64 * 100.0,
+        ((100.0 - percent) / percent * elapsed as f64) as i64,
+    );
+    (percent > on_pace && left < reset_in_ms).then_some(left)
 }
 
 /// Whether the window resetting at `reset` is another than the one a warning was recorded for
 /// (`told`, its reset time): reset times of one window differ by less than half its length.
 fn new_window(told: Option<&str>, reset: i64, window_ms: i64) -> bool {
     told.and_then(|at| at.parse::<i64>().ok())
-        .is_none_or(|at| (at - reset).abs().saturating_mul(2) >= window_ms)
+        .is_none_or(|at| i128::from(at.abs_diff(reset)) * 2 >= i128::from(window_ms))
 }
 
 /// One warning for each login OMP dropped: it is listed now and was not at the tick before. A login
@@ -232,6 +240,17 @@ mod tests {
         // A fifth of the window is too little to read a rate from; a quarter is enough.
         assert_eq!(runs_out_in(90.0, 5 * H, 4 * H), None);
         assert!(runs_out_in(90.0, 4 * H, 3 * H).is_some());
+        // Use the same percentage scale as OMP's amount.used / amount.limit.
+        for used in 25..100 {
+            let percent = f64::from(used) / 100.0 * 100.0;
+            let remaining = i64::from(100 - used) * 5 * H / 100;
+            assert_eq!(runs_out_in(percent, 5 * H, remaining), None, "{used}%");
+            assert!(runs_out_in(percent, 5 * H, remaining - 1).is_none());
+            if used > 25 {
+                assert!(runs_out_in(percent, 5 * H, remaining + 1).is_some());
+            }
+        }
+        assert!(runs_out_in(75.0, i64::MAX, i64::MAX / 2).is_some());
         for (percent, reset_in) in [
             (0.0, 2 * H),
             (100.0, 2 * H),

@@ -582,7 +582,7 @@ fn clocks(pat: &Patterns, clause: &str, rule: bool) -> Vec<Clock> {
                     ]
                     .iter()
                     .any(|w| rest.starts_with(w))));
-        if named && !historical(&hour.range()) {
+        if named && !start_of(&whole.range()) && !historical(&hour.range()) {
             found.push(Clock {
                 hour: num(hour.as_str()),
                 minute: 0,

@@ -1152,29 +1152,21 @@ fn discord_intake(
 }
 
 pub(crate) fn parse_duration(text: &str) -> Option<Duration> {
+    if text.is_empty() {
+        return None;
+    }
     let mut total: u64 = 0;
-    let mut number: Option<u64> = None;
-    for c in text.chars() {
-        if let Some(d) = c.to_digit(10) {
-            number = Some(
-                number
-                    .unwrap_or(0)
-                    .checked_mul(10)?
-                    .checked_add(u64::from(d))?,
-            );
-            continue;
-        }
-        let unit = match c {
+    for part in text.split_inclusive(|c: char| !c.is_ascii_digit()) {
+        let mut chars = part.chars();
+        let unit = match chars.next_back()? {
             's' => 1,
             'm' => 60,
             'h' => 3600,
             'd' => 86_400,
             _ => return None,
         };
-        total = total.checked_add(number.take()?.checked_mul(unit)?)?;
-    }
-    if number.is_some() || text.is_empty() {
-        return None;
+        let number = chars.as_str().parse::<u64>().ok()?;
+        total = total.checked_add(number.checked_mul(unit)?)?;
     }
     Some(Duration::from_secs(total))
 }

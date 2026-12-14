@@ -90,12 +90,22 @@ impl Window {
         const USAGE: &str = "expected \"<days> HH:MM-HH:MM\" such as \"mon-fri 09:00-21:00\", \
                              \"sat,sun 10:00-20:00\" or \"daily 00:00-07:00\"";
         let text = text.trim().to_ascii_lowercase();
-        let (days, span) = match text.rsplit_once(' ') {
-            Some((days, span)) => (days_mask(days.trim()).ok_or(USAGE)?, span),
-            None => (0x7f, text.as_str()),
+        let (before_dash, end_str) = text.rsplit_once('-').ok_or(USAGE)?;
+        let end = minutes(end_str).ok_or(USAGE)?;
+        let before_dash = before_dash.trim_end();
+        let (days, start_str) = match before_dash.rfind(char::is_whitespace) {
+            Some(idx) => {
+                let d = before_dash.get(..idx).unwrap_or_default().trim();
+                let mask = if d.is_empty() {
+                    0x7f
+                } else {
+                    days_mask(d).ok_or(USAGE)?
+                };
+                (mask, before_dash.get(idx..).unwrap_or_default())
+            }
+            None => (0x7f, before_dash),
         };
-        let (a, b) = span.split_once('-').ok_or(USAGE)?;
-        let (start, end) = (minutes(a).ok_or(USAGE)?, minutes(b).ok_or(USAGE)?);
+        let start = minutes(start_str).ok_or(USAGE)?;
         if start == end || start >= 24 * 60 {
             return Err(USAGE.into());
         }
@@ -234,11 +244,24 @@ mod tests {
             Window::parse("fri-mon 22:00-24:00").unwrap().text(),
             "mon,fri,sat,sun 22:00-24:00"
         );
+        assert_eq!(
+            Window::parse("09:00 - 21:00").unwrap().text(),
+            "daily 09:00-21:00"
+        );
+        assert_eq!(
+            Window::parse("mon - fri 09:00 - 21:00").unwrap().text(),
+            "mon,tue,wed,thu,fri 09:00-21:00"
+        );
+        assert_eq!(
+            Window::parse("sat, sun\t10:00 - 20:00").unwrap().text(),
+            "sat,sun 10:00-20:00"
+        );
         for bad in [
             "someday 09:00-10:00",
             "mon 9-10",
             "mon 25:00-26:00",
             "mon 10:00-10:00",
+            "mon - 09:00-10:00",
             "",
         ] {
             assert!(Window::parse(bad).is_err(), "{bad}");

@@ -38,7 +38,9 @@ use tokio_tungstenite::tungstenite::Message as Frame;
 
 use super::http::{self, Base, Kind, Outcome, Policy, Request};
 use super::intake::{self, Env, Round, Shared, Stop};
-use super::pipeline::{Pipeline, superkit_notice};
+#[cfg(test)]
+use super::pipeline::Pipeline;
+use super::pipeline::superkit_notice;
 use super::superkit::Command;
 use super::text::{self, Checks};
 use super::{Facts, Inbound, PartOutcome, Relay};
@@ -852,22 +854,8 @@ pub(crate) async fn run<T: Runtime>(
     env: Arc<Env<T>>,
     shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
-    let off = |c: &Config| (!c.slack.intake()).then(|| "set [slack] owner to start intake".into());
-    let (task, stop) = (Arc::clone(&shared), shutdown.clone());
-    let events = Arc::clone(&env.events);
-    intake::supervise(
-        NAME,
-        shared,
-        env.config.clone(),
-        shutdown,
-        events,
-        off,
-        move |config| {
-            let (shared, env, stop) = (Arc::clone(&task), Arc::clone(&env), stop.clone());
-            async move { start(shared, env, config, stop).await }
-        },
-    )
-    .await
+    env.run(NAME, shared, shutdown, |c| c.slack.intake(), start)
+        .await
 }
 
 async fn start<T: Runtime>(
@@ -917,12 +905,7 @@ async fn start<T: Runtime>(
         shared: Arc::clone(&shared),
         receipts: AtomicBool::new(true),
     });
-    let pipeline = Arc::new(Pipeline::new(relay, env.parts(&shutdown), &shared));
-    let round = Arc::new(Round::new(
-        pipeline,
-        env.store.clone(),
-        Arc::clone(&env.lead),
-    ));
+    let round = env.round(relay, &shared, &shutdown);
     // A queue retained across restart must not overtake history either.
     round.recovering(None).await;
     let socket = Socket {

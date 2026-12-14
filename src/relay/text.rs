@@ -52,19 +52,6 @@ pub(crate) fn utf16_len(text: &str) -> usize {
     text.chars().map(char::len_utf16).sum()
 }
 
-/// The longest prefix of `text` within `units` UTF-16 units, as a byte index on a character boundary
-/// (so a character that takes two units is never split).
-fn byte_index_for(text: &str, units: usize) -> usize {
-    let mut used = 0;
-    for (i, c) in text.char_indices() {
-        used += c.len_utf16();
-        if used > units {
-            return i;
-        }
-    }
-    text.len()
-}
-
 fn backtick_run(text: &str, at: usize) -> usize {
     text.get(at..)
         .map_or(0, |rest| rest.bytes().take_while(|b| *b == b'`').count())
@@ -142,23 +129,34 @@ fn inline_span_start(text: &str, cut: usize) -> Option<usize> {
     open.map(|(start, _)| start).filter(|s| *s > 0)
 }
 
-/// Where to cut `rest` within `window` bytes: after the last blank line, else the last newline,
-/// else the last space in the window's second half; else at the window's end.
-fn choose_cut(rest: &str, window: usize) -> usize {
-    let Some(head) = rest.get(..window) else {
-        return window;
-    };
-    let mut half = window / 2;
-    while !head.is_char_boundary(half) {
-        half -= 1;
+/// Byte offset of the cut, or `None` if all of `rest` fits. Only a nonfinal part reserves
+/// room for a closing fence. Measure both the window and its midpoint in UTF-16 units.
+fn choose_cut(rest: &str, available: usize) -> Option<usize> {
+    let window = available.saturating_sub(CLOSE.len());
+    let (mut blank, mut newline, mut space) = (None, None, None);
+    let (mut used, mut end) = (0, 0);
+    for (i, c) in rest.char_indices() {
+        let start = used;
+        used += c.len_utf16();
+        if used <= window || i == 0 {
+            end = i + c.len_utf8();
+        }
+        if used > available {
+            return Some(blank.or(newline).or(space).unwrap_or(end));
+        }
+        if start < window / 2 || used > window {
+            continue;
+        }
+        if c == '\n' {
+            if newline == Some(i) {
+                blank = Some(end);
+            }
+            newline = Some(end);
+        } else if c == ' ' {
+            space = Some(end);
+        }
     }
-    let second = head.get(half..).unwrap_or_default();
-    let found = second
-        .rfind("\n\n")
-        .map(|i| i + 2)
-        .or_else(|| second.rfind('\n').map(|i| i + 1))
-        .or_else(|| second.rfind(' ').map(|i| i + 1));
-    found.map_or(window, |i| half + i)
+    None
 }
 
 /// A relay message and whether its cut removed a line break from the answer.
@@ -188,23 +186,19 @@ pub(crate) fn split_parts(text: &str, limit: usize) -> Option<Vec<SplitPart>> {
     if text.trim().is_empty() {
         return None;
     }
-    if byte_index_for(text, limit) == text.len() {
+    // The UTF-8 byte count bounds the UTF-16 length from above.
+    if text.len() <= limit {
         return Some(vec![text.to_string().into()]);
     }
     let mut parts: Vec<SplitPart> = Vec::new();
     let mut prefix = String::new();
     let mut rest = text;
     while !rest.is_empty() {
-        let fixed = utf16_len(&prefix);
-        // Check only as far as the surviving text could fit in this part.
-        if byte_index_for(rest, limit.saturating_sub(fixed)) == rest.len() {
+        // The generated fence and its language tag are ASCII.
+        let Some(mut cut) = choose_cut(rest, limit.saturating_sub(prefix.len())) else {
             parts.push(format!("{prefix}{rest}").into());
             break;
-        }
-        let budget = limit.saturating_sub(fixed + CLOSE.len()).max(1);
-        let window =
-            byte_index_for(rest, budget).max(rest.chars().next().map_or(1, char::len_utf8));
-        let mut cut = choose_cut(rest, window);
+        };
         let mut part = format!("{prefix}{}", rest.get(..cut).unwrap_or_default());
         let mut fence = scan(&part);
         if !fence.open
@@ -836,6 +830,32 @@ mod tests {
         let parts = split(&solid, 40).unwrap();
         assert_eq!(joined(&parts), solid);
         assert!(parts.iter().all(|p| utf16_len(p) <= 40));
+    }
+
+    #[test]
+    fn cut_priority_uses_the_second_half_in_utf16_units() {
+        // A 36-unit window: the newline wins over the later space only at or after unit 18.
+        for (left, right, newline) in [
+            ("x".repeat(17), "y", false),
+            ("한".repeat(17), "y", false),
+            ("x".repeat(18), "한", true),
+            ("𝔸".repeat(9), "한", true),
+        ] {
+            let middle = right.repeat(10);
+            let end = right.repeat(14);
+            let text = format!("{left}\n{middle} {end}");
+            let parts = split_parts(&text, 40).unwrap();
+            assert_eq!(parts[0].newline_after, newline, "{text}");
+            let expected = if newline {
+                [left, format!("{middle} {end}")]
+            } else {
+                [format!("{left}\n{middle}"), end]
+            };
+            assert_eq!(
+                parts.into_iter().map(|p| p.text).collect::<Vec<_>>(),
+                expected
+            );
+        }
     }
 
     #[test]

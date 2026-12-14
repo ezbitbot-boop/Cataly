@@ -3,7 +3,7 @@
 //! renderers are pure; the few commands they need (`ssh-keygen`, `ssh-keyscan`, `tailscale`) run
 //! through the one bounded runner.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -22,6 +22,7 @@ impl Destination {
     pub(crate) fn parse(text: &str) -> Result<Self, String> {
         let bad = || format!("'{text}' is not user@host or user@host:port");
         let (user, rest) = text.split_once('@').ok_or_else(bad)?;
+        let bracketed = rest.starts_with('[');
         let (host, port) = if let Some(inner) = rest.strip_prefix('[') {
             let (host, after) = inner.split_once(']').ok_or_else(bad)?;
             match after {
@@ -43,10 +44,10 @@ impl Destination {
                 .filter(|p| *p > 0)
                 .ok_or_else(|| format!("'{p}' is not a port"))?,
         };
-        if !word(user) {
+        if !user_ok(user) {
             return Err(format!("'{user}' is not a user name"));
         }
-        if !word(host) {
+        if !host_ok(host, bracketed) {
             return Err(format!("'{host}' is not a host name or address"));
         }
         Ok(Self {
@@ -80,14 +81,35 @@ impl Destination {
     }
 }
 
-/// A user or host word: never an option, never anything a shell or `ssh` reads specially.
-fn word(text: &str) -> bool {
+/// A plain SSH user or host word: never an option, never anything a shell or `ssh` reads specially.
+fn plain_word(text: &str) -> bool {
     !text.is_empty()
         && text.len() <= 253
         && !text.starts_with('-')
         && text
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '%'))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+fn user_ok(user: &str) -> bool {
+    plain_word(user)
+}
+
+fn host_ok(host: &str, bracketed: bool) -> bool {
+    if bracketed {
+        let (ip, zone) = match host.split_once('%') {
+            Some((ip, z)) => (ip, Some(z)),
+            None => (host, None),
+        };
+        return host.len() <= 253
+            && ip.parse::<Ipv6Addr>().is_ok()
+            && zone.is_none_or(|z| {
+                !z.is_empty()
+                    && z.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            });
+    }
+    plain_word(host)
 }
 
 /// A worker name: as job names, at most 64 characters.
@@ -477,6 +499,8 @@ mod tests {
         assert_eq!(d.pin_name(), "[100.101.102.103]:2222");
         let d = Destination::parse("dev@[fd7a::1]:2200").unwrap();
         assert_eq!((d.host.as_str(), d.port), ("fd7a::1", 2200));
+        let d = Destination::parse("dev@[fe80::1%en0]:2222").unwrap();
+        assert_eq!((d.host.as_str(), d.port), ("fe80::1%en0", 2222));
         for bad in [
             "linux-box",
             "dev@",
@@ -486,6 +510,11 @@ mod tests {
             "dev@h:x",
             "d v@h",
             "dev@h;rm",
+            "user:pass@linux-box",
+            "u%r@linux-box",
+            "dev@host%zone",
+            "dev@[linux-box]:2222",
+            "dev@[not:ipv6]",
         ] {
             assert!(Destination::parse(bad).is_err(), "{bad}");
         }

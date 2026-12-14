@@ -37,19 +37,24 @@ const CHECKS: &str = "/commits/nodes/0/commit/statusCheckRollup";
 const MORE_CHECKS: &str = "/commits/nodes/0/commit/statusCheckRollup/contexts/pageInfo/hasNextPage";
 
 /// `owner`, `name` and number of `owner/name#N`, when each is safe to write into a query.
-fn parts(pr: &str) -> Option<(&str, &str, u64)> {
+fn parts(pr: &str) -> Option<(&str, &str, i32)> {
     let (repo, number) = pr.split_once('#')?;
     let (owner, name) = repo.split_once('/')?;
     let plain = |p: &str| {
         !p.is_empty()
+            && p != "."
+            && p != ".."
             && p.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
     };
-    (plain(owner) && plain(name)).then_some((owner, name, number.parse().ok()?))
+    let parsed = (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| number.parse::<i32>().ok().filter(|n| *n >= 1))
+        .flatten()?;
+    (plain(owner) && plain(name)).then_some((owner, name, parsed))
 }
 
 /// The query for `prs`, one alias (`p0`, `p1`, ...) each, in order.
-fn query(prs: &[(&str, &str, u64)]) -> String {
+fn query(prs: &[(&str, &str, i32)]) -> String {
     let mut text = String::from("query{");
     for (i, (owner, name, number)) in prs.iter().enumerate() {
         let _ = write!(
@@ -77,13 +82,13 @@ pub(super) async fn read(
     gh: &Gh<'_, '_>,
     prs: &[String],
 ) -> Result<HashMap<String, String>, String> {
-    let asked: Vec<(&String, (&str, &str, u64))> = prs
+    let asked: Vec<(&String, (&str, &str, i32))> = prs
         .iter()
         .filter_map(|pr| parts(pr).map(|p| (pr, p)))
         .collect();
     let mut prints = HashMap::with_capacity(asked.len());
     for chunk in asked.chunks(CHUNK) {
-        let refs: Vec<(&str, &str, u64)> = chunk.iter().map(|(_, p)| *p).collect();
+        let refs: Vec<(&str, &str, i32)> = chunk.iter().map(|(_, p)| *p).collect();
         let field = format!("query={}", query(&refs));
         // The endpoint goes last, as in every other `gh api` call.
         let answer = gh.json(&["api", "-f", &field, "graphql"]).await?;
@@ -187,7 +192,18 @@ mod tests {
     #[test]
     fn the_query_names_each_pull_request_and_refuses_odd_keys() {
         assert_eq!(parts("me/tool#12"), Some(("me", "tool", 12)));
-        for odd in ["me/to\"ol#1", "me/tool", "me#1", "me/tool#x", "a b/c#1"] {
+        for odd in [
+            "me/to\"ol#1",
+            "me/tool",
+            "me#1",
+            "me/tool#x",
+            "a b/c#1",
+            "me/tool#0",
+            "me/tool#+1",
+            "me/tool#2147483648",
+            "./tool#1",
+            "me/..#1",
+        ] {
             assert_eq!(parts(odd), None, "{odd}");
         }
         let q = query(&[("me", "tool", 12), ("o", "r.x", 3)]);
