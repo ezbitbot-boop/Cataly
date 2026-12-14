@@ -60,3 +60,14 @@ exceptions = [
 [licenses.private]
 # The workspace's own crates (`publish = false`).
 ignore = true
+
+[bans]
+# Every external dependency in workspace manifests must pin a version range; allow internal workspace path deps.
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

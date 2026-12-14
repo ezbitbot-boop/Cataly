@@ -130,7 +130,8 @@ pub(super) fn voice_command(
 
 /// A CDN URL without its expiring signature parameters (`ex`, `is`, `hm`).
 fn stable_url(url: &str) -> String {
-    let Some((base, query)) = url.split_once('?') else {
+    let (without_frag, frag) = url.split_at(url.find('#').unwrap_or(url.len()));
+    let Some((base, query)) = without_frag.split_once('?') else {
         return url.to_string();
     };
     let kept: Vec<&str> = query
@@ -138,9 +139,9 @@ fn stable_url(url: &str) -> String {
         .filter(|p| !matches!(p.split('=').next(), Some("ex" | "is" | "hm")))
         .collect();
     if kept.is_empty() {
-        base.to_string()
+        format!("{base}{frag}")
     } else {
-        format!("{base}?{}", kept.join("&"))
+        format!("{base}?{}{frag}", kept.join("&"))
     }
 }
 
@@ -333,15 +334,15 @@ impl Press {
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
-                .filter_map(|row| row.get("components").and_then(Value::as_array))
-                .flatten()
-                .chain(
-                    data.get("components")
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|c| c.get("component")),
-                )
+                .flat_map(|c| {
+                    if let Some(row) = c.get("components").and_then(Value::as_array) {
+                        row.as_slice()
+                    } else if let Some(inner) = c.get("component") {
+                        std::slice::from_ref(inner)
+                    } else {
+                        &[]
+                    }
+                })
                 .filter_map(|c| {
                     Some((
                         text_of(c, "custom_id")?.to_string(),
@@ -534,5 +535,64 @@ mod tests {
         let mut bad = raw;
         bad["token"] = json!("a/b");
         assert!(Press::parse(&bad, now).is_none());
+    }
+
+    #[test]
+    fn stable_url_preserves_fragment_when_stripping_signature_params() {
+        assert_eq!(
+            stable_url("https://cdn.discordapp.com/a.pdf?x=4&ex=1&is=2&hm=3#page=2"),
+            "https://cdn.discordapp.com/a.pdf?x=4#page=2"
+        );
+        assert_eq!(
+            stable_url("https://cdn.discordapp.com/a.pdf?ex=1&is=2&hm=3#page=2"),
+            "https://cdn.discordapp.com/a.pdf#page=2"
+        );
+    }
+
+    #[test]
+    fn press_requires_exact_credentials_and_preserves_modal_order() {
+        let now = std::time::Instant::now();
+        let mut padded = json!({
+            "id": "1",
+            "token": "abc_DEF.1-2",
+            "application_id": "8",
+            "channel_id": "7",
+            "type": 3,
+            "data": {"component_type": 2, "custom_id": "cq:1"},
+            "message": {"id": "55"},
+            "member": {"user": {"id": " 42 "}}
+        });
+        let p = Press::parse(&padded, now).unwrap();
+        let app = Snowflake::parse("8").unwrap();
+        assert!(!p.by_owner(app, owner()));
+        padded["token"] = json!(" abc_DEF.1-2 ");
+        assert!(Press::parse(&padded, now).is_none());
+
+        let modal = json!({
+            "id": "1",
+            "token": "abc_DEF.1-2",
+            "application_id": "8",
+            "channel_id": "7",
+            "type": 5,
+            "data": {
+                "custom_id": "m:1",
+                "components": [
+                    {"type": 18, "component": {"custom_id": "first", "value": "1"}},
+                    {"type": 1, "components": [{"custom_id": "second", "value": "2"}]},
+                    {"type": 18, "component": {"custom_id": "third", "value": "3"}}
+                ]
+            },
+            "message": {"id": "55"},
+            "member": {"user": {"id": "42"}}
+        });
+        let parsed = Press::parse(&modal, now).unwrap();
+        assert_eq!(
+            parsed.inputs,
+            vec![
+                ("first".to_string(), "1".to_string()),
+                ("second".to_string(), "2".to_string()),
+                ("third".to_string(), "3".to_string()),
+            ]
+        );
     }
 }

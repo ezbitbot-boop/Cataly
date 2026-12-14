@@ -3,7 +3,7 @@
 //! owner decision 10), and the optional channel facts and earlier-conversation lines for every relay
 //! (DISC-IN req. 53-58). Tokens never appear here: each relay reads its own owner-only file.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 use super::{ConfigError, Section};
@@ -60,6 +60,12 @@ pub(crate) struct SlackSettings {
     pub(crate) allow: Vec<String>,
 }
 
+fn dedup_preserve<T: Eq + std::hash::Hash + Clone>(mut items: Vec<T>) -> Vec<T> {
+    let mut seen = HashSet::new();
+    items.retain(|item| seen.insert(item.clone()));
+    items
+}
+
 impl SlackSettings {
     pub(crate) fn intake(&self) -> bool {
         self.owner.is_some()
@@ -67,7 +73,11 @@ impl SlackSettings {
 
     /// The sender allowlist: the owner, then the listed members (SLACK-08).
     pub(crate) fn senders(&self) -> Vec<String> {
-        self.owner.iter().chain(&self.allow).cloned().collect()
+        let others = self
+            .allow
+            .iter()
+            .filter(|id| Some(*id) != self.owner.as_ref());
+        self.owner.iter().chain(others).cloned().collect()
     }
 }
 
@@ -101,6 +111,10 @@ pub(crate) fn slack_id(text: &str) -> bool {
     chars.next().is_some_and(|c| c.is_ascii_uppercase())
         && (2..=32).contains(&text.len())
         && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+}
+
+fn slack_member(text: &str) -> bool {
+    text.starts_with(['U', 'W']) && slack_id(text)
 }
 
 /// A Slack conversation ID: C, G or D, then upper-case letters and digits (SLACK req. 37).
@@ -193,7 +207,7 @@ pub(super) fn parse(
                 .as_array()
                 .and_then(|a| a.iter().map(tg_value).collect());
             match list {
-                Some(l) => telegram.chats = l,
+                Some(l) => telegram.chats = dedup_preserve(l),
                 None => errors.push(t.error("chats", "expected a list of Telegram chat IDs")),
             }
         }
@@ -208,15 +222,15 @@ pub(super) fn parse(
         // The member role is gone: every Slack account is the app's bot user.
         s.retired("role", retired);
         if let Some(owner) = s.string(errors, "owner") {
-            if owner.starts_with(['U', 'W']) && slack_id(owner) {
+            if slack_member(owner) {
                 slack.owner = Some(owner.to_string());
             } else {
                 errors.push(s.error("owner", "expected a Slack member ID such as U0123ABCD"));
             }
         }
         if let Some(allow) = s.strings(errors, "allow") {
-            if allow.iter().all(|a| slack_id(a)) {
-                slack.allow = allow;
+            if allow.iter().all(|a| slack_member(a)) {
+                slack.allow = dedup_preserve(allow);
             } else {
                 errors.push(s.error("allow", "expected Slack member IDs"));
             }
@@ -290,6 +304,22 @@ mod tests {
         ] {
             assert!(paths.contains(&p), "{paths:?}");
         }
+        for bad_allow in ["C0123ABCD", "B0123ABCD"] {
+            let err =
+                crate::config::parse(&format!("[slack]\nallow = [\"{bad_allow}\"]\n")).unwrap_err();
+            assert!(
+                err.iter().any(|e| e.path == "slack.allow"),
+                "{bad_allow}: {err:?}"
+            );
+        }
+        let deduped = crate::config::parse(
+            "[telegram]\nchats = [5, \"5\", \"-6\", -6]\n\
+             [slack]\nowner = \"U0OWNER\"\nallow = [\"U0OTHER\", \"U0OWNER\", \"U0OTHER\"]\n",
+        )
+        .unwrap();
+        assert_eq!(deduped.telegram.chats, [5, -6]);
+        assert_eq!(deduped.slack.allow, ["U0OTHER", "U0OWNER"]);
+        assert_eq!(deduped.slack.senders(), ["U0OWNER", "U0OTHER"]);
     }
 
     #[test]

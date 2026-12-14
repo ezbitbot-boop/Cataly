@@ -34,34 +34,71 @@ pub(crate) struct WorkerSettings {
     pub(crate) check: Duration,
 }
 
+fn parse_host_port(authority: &str, allow_port: bool) -> Option<String> {
+    let host = if allow_port
+        && !authority.ends_with(']')
+        && let Some((host, port)) = authority.rsplit_once(':')
+    {
+        if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().ok()? == 0 {
+            return None;
+        }
+        host
+    } else {
+        authority
+    };
+    if let Some(v6) = host.strip_prefix('[') {
+        let address = v6.strip_suffix(']')?.parse::<std::net::Ipv6Addr>().ok()?;
+        return Some(format!("[{address}]"));
+    }
+    if matches!(host, "" | "." | "..")
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return None;
+    }
+    Some(host.to_ascii_lowercase())
+}
+
 /// A normalised Git origin: `host/owner/name`, from an HTTPS, SSH or scp-like URL.
 pub(crate) fn normalise_origin(url: &str) -> Option<String> {
     let url = url.trim();
-    let rest = if let Some((scheme, rest)) = url.split_once("://") {
-        if !matches!(scheme, "https" | "http" | "ssh" | "git") {
+    if url.contains(['?', '#']) || url.contains(char::is_whitespace) {
+        return None;
+    }
+    let (host, path) = if let Some((scheme, rest)) = url.split_once("://") {
+        if !matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "https" | "http" | "ssh" | "git"
+        ) {
             return None;
         }
-        let rest = rest.rsplit_once('@').map_or(rest, |(_, r)| r);
-        // `host:port/path` keeps the host only.
-        let (host, path) = rest.split_once('/')?;
-        let host = host.split_once(':').map_or(host, |(h, _)| h);
-        format!("{host}/{path}")
-    } else if let Some((left, path)) = url.split_once(':') {
-        // scp-like `user@host:owner/name`.
-        let host = left.rsplit_once('@').map_or(left, |(_, h)| h);
-        if host.is_empty() || host.contains('/') {
+        let (authority, path) = rest.split_once('/')?;
+        let host_part = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        (parse_host_port(host_part, true)?, path)
+    } else if let Some((left, path)) = url.split_once("]:") {
+        let host_part = left.rsplit_once('@').map_or(left, |(_, h)| h);
+        if left.contains('/') || !host_part.starts_with('[') {
             return None;
         }
-        format!("{host}/{path}")
+        (parse_host_port(&format!("{host_part}]"), false)?, path)
+    } else if let Some((left, path)) = url
+        .split_once(':')
+        .filter(|(l, _)| !l.contains('/') && !l.contains('['))
+    {
+        let host_part = left.rsplit_once('@').map_or(left, |(_, h)| h);
+        (parse_host_port(host_part, false)?, path)
     } else {
-        url.to_string()
+        let trimmed = url.trim_start_matches('/');
+        let (host_part, path) = trimmed.split_once('/')?;
+        (parse_host_port(host_part, false)?, path)
     };
-    let rest = rest.trim_end_matches('/');
-    let rest = rest.strip_suffix(".git").unwrap_or(rest);
-    let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
-    if parts.len() < 3
+    let path = path.trim_end_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() < 2
         || parts.iter().any(|p| {
-            *p == ".."
+            matches!(*p, "." | "..")
                 || !p
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
@@ -69,9 +106,7 @@ pub(crate) fn normalise_origin(url: &str) -> Option<String> {
     {
         return None;
     }
-    let host = parts.first()?.to_ascii_lowercase();
-    let path = parts.get(1..)?.join("/");
-    Some(format!("{host}/{path}"))
+    Some(format!("{host}/{}", parts.join("/")))
 }
 
 fn memory_repo(url: &str) -> bool {
@@ -198,8 +233,10 @@ mod tests {
             "github.com/a/b",
             "https://token@github.com/a/b",
             "file:///a/b",
+            "https://github.com:bad/a/b",
+            "https://github.com:0/a/b",
         ] {
-            assert!(!memory_repo(bad));
+            assert!(!memory_repo(bad), "{bad}");
         }
         for good in [
             "https://github.com/a/b",
@@ -216,6 +253,7 @@ mod tests {
             "https://github.com/vntrevx/cataly-core.git",
             "https://github.com/vntrevx/cataly-core",
             "https://token@GitHub.com/vntrevx/cataly-core/",
+            "HTTPS://GitHub.com/vntrevx/cataly-core.git",
             "git@github.com:vntrevx/cataly-core.git",
             "ssh://git@github.com:22/vntrevx/cataly-core.git",
             "github.com/vntrevx/cataly-core",
@@ -226,9 +264,23 @@ mod tests {
                 "{url}"
             );
         }
+        for url in [
+            "ssh://git@[FD7A:115C::1]:2222/vntrevx/cataly-core.git",
+            "git@[fd7a:115c::1]:vntrevx/cataly-core.git",
+        ] {
+            assert_eq!(
+                normalise_origin(url).as_deref(),
+                Some("[fd7a:115c::1]/vntrevx/cataly-core"),
+                "{url}"
+            );
+        }
         assert_eq!(
             normalise_origin("https://gitlab.com/group/sub/proj.git").as_deref(),
             Some("gitlab.com/group/sub/proj")
+        );
+        assert_eq!(
+            normalise_origin("/tmp/.tmp123/work/origin.git").as_deref(),
+            Some("tmp/.tmp123/work/origin")
         );
         for bad in [
             "",
@@ -237,12 +289,22 @@ mod tests {
             "https://h/o",
             "file:///tmp/x",
             "h/../n/x",
+            "/tmp/origin.git",
+            "/tmp/./origin.git",
+            "https://github.com/./repo",
+            "https://github.com/owner/.",
+            "https://github.com:bad/a/b",
+            "https://github.com:0/a/b",
+            "https://github.com/a/b?token=1",
+            "https://github.com/a/b#frag",
         ] {
             assert_eq!(normalise_origin(bad), None, "{bad}");
         }
         // Normalising twice changes nothing.
         let once = normalise_origin("git@github.com:a/b.git").unwrap();
         assert_eq!(normalise_origin(&once).unwrap(), once);
+        let once_v6 = normalise_origin("git@[fd7a:115c::1]:vntrevx/cataly-core.git").unwrap();
+        assert_eq!(normalise_origin(&once_v6).unwrap(), once_v6);
     }
 
     #[test]

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- CI checks documentation links, release notes, scripts, workflow permissions and dependency
+  sources in the existing build jobs. Pull requests use the base branch's provenance policy.
+  Issue forms guide bug reports and feature requests.
 - The Discord Models menu adds suggestions and thinking levels from the selected
   headless OMP session. Settings also accept `persistent` for OMP versions that support it.
 - Set `work_threads = "work"` or `"cataly"` in `[cataly.categories.<id>]` to choose who

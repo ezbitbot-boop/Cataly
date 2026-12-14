@@ -1,0 +1,58 @@
+name: Feature request
+description: Propose a new capability, platform improvement, or workflow enhancement.
+title: "[Feature]: "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Describe the user problem and expected behavior first. Cataly aims to stay small,
+        depend on stock OMP without patches, and keep upgrades/rollbacks safe across the last
+        two releases.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What task is hard, missing, or unreliable today?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe how Cataly should behave from the owner's perspective.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platforms
+    attributes:
+      label: Affected platforms
+      multiple: true
+      options:
+        - Linux (x64 / arm64)
+        - macOS (Apple Silicon / Intel)
+        - Windows (x64)
+        - OMP bridge extension (`extension/`)
+        - CI / packaging / distribution
+    validations:
+      required: false
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Workarounds or other designs you considered and why they fall short.
+    validations:
+      required: false
+
+  - type: textarea
+    id: compatibility
+    attributes:
+      label: Compatibility and rollback impact
+      description: Does this change `config.toml`, SQLite store schemas, or IPC contracts? Note any rollback constraints.
+    validations:
+      required: false

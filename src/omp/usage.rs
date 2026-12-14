@@ -260,9 +260,13 @@ impl AccountNames {
 fn instant_ms(v: &Value) -> Option<i64> {
     if let Some(n) = v.as_f64().filter(|n| n.is_finite() && *n > 0.0) {
         // Values below 10^11 are seconds (until the year 5138).
+        let scaled = if n < 1e11 { n * 1000.0 } else { n };
+        // Use the same timestamp range as the text form, rejecting saturated casts.
         #[allow(clippy::cast_possible_truncation)]
-        let ms = if n < 1e11 { n * 1000.0 } else { n } as i64;
-        return Some(ms);
+        let ms = scaled as i64;
+        return jiff::Timestamp::from_millisecond(ms)
+            .ok()
+            .map(jiff::Timestamp::as_millisecond);
     }
     v.as_str()
         .and_then(|s| s.parse::<jiff::Timestamp>().ok())
@@ -290,6 +294,63 @@ fn label_window_ms(label: &str) -> Option<i64> {
         .filter(|ms| *ms > 0)
 }
 
+fn parse_limit(limit: &Value, provider: &str, account: usize) -> Result<Limit, String> {
+    let label = limit
+        .get("label")
+        .and_then(Value::as_str)
+        .map_or("", str::trim)
+        .to_string();
+    let id = limit
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| (!label.is_empty()).then(|| label.clone()))
+        .ok_or("a usage limit has neither id nor label")?;
+    let used = first(limit, &[&["amount", "used"]]).and_then(Value::as_f64);
+    let max = first(limit, &[&["amount", "limit"]]).and_then(Value::as_f64);
+    let used_percent = match (used, max) {
+        (Some(u), Some(m)) if u >= 0.0 && m > 0.0 && u.is_finite() && m.is_finite() => {
+            Some(u / m * 100.0)
+        }
+        _ => first(limit, &[&["amount", "usedFraction"], &["usedFraction"]])
+            .and_then(Value::as_f64)
+            .filter(|f| f.is_finite() && *f >= 0.0)
+            .map(|f| f * 100.0),
+    }
+    .filter(|percent| percent.is_finite());
+    let reset_ms = first(
+        limit,
+        &[
+            &["resetsAt"],
+            &["resetAt"],
+            &["window", "resetsAt"],
+            &["window", "resetAt"],
+            &["amount", "resetsAt"],
+        ],
+    )
+    .and_then(instant_ms);
+    let window_ms = first(
+        limit,
+        &[&["window", "durationMs"], &["windowMs"], &["durationMs"]],
+    )
+    .and_then(Value::as_i64)
+    .filter(|ms| *ms > 0)
+    .or_else(|| label_window_ms(&label));
+    Ok(Limit {
+        provider: provider.to_string(),
+        account,
+        id,
+        label,
+        used_percent,
+        reset_ms,
+        window_ms,
+        paid: first(limit, &[&["scope", "windowId"]]).and_then(Value::as_str) == Some("extra")
+            || first(limit, &[&["amount", "unit"]]).and_then(Value::as_str) == Some("usd"),
+    })
+}
+
 /// Parses `omp usage --json` output.
 pub(crate) fn parse_usage(bytes: &[u8]) -> Result<Usage, String> {
     let root: Value =
@@ -304,6 +365,8 @@ pub(crate) fn parse_usage(bytes: &[u8]) -> Result<Usage, String> {
         let provider = report
             .get("provider")
             .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .ok_or("a usage report has no provider")?
             .to_string();
         let account = if let Some((_, n)) = ordinals.iter_mut().find(|(p, _)| *p == provider) {
@@ -323,64 +386,17 @@ pub(crate) fn parse_usage(bytes: &[u8]) -> Result<Usage, String> {
             .and_then(Value::as_array)
             .ok_or("a usage report has no limits list")?;
         for limit in limits {
-            let label = limit
-                .get("label")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            let id = limit
-                .get("id")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .or_else(|| (!label.is_empty()).then(|| label.clone()))
-                .ok_or("a usage limit has neither id nor label")?;
-            let used = first(limit, &[&["amount", "used"]]).and_then(Value::as_f64);
-            let max = first(limit, &[&["amount", "limit"]]).and_then(Value::as_f64);
-            let used_percent = match (used, max) {
-                (Some(u), Some(m)) if m > 0.0 && u.is_finite() && m.is_finite() => {
-                    Some(u / m * 100.0)
-                }
-                _ => first(limit, &[&["amount", "usedFraction"], &["usedFraction"]])
-                    .and_then(Value::as_f64)
-                    .filter(|f| f.is_finite())
-                    .map(|f| f * 100.0),
-            };
-            let reset_ms = first(
-                limit,
-                &[
-                    &["resetsAt"],
-                    &["resetAt"],
-                    &["window", "resetsAt"],
-                    &["window", "resetAt"],
-                    &["amount", "resetsAt"],
-                ],
-            )
-            .and_then(instant_ms);
-            let window_ms = first(
-                limit,
-                &[&["window", "durationMs"], &["windowMs"], &["durationMs"]],
-            )
-            .and_then(Value::as_i64)
-            .filter(|ms| *ms > 0)
-            .or_else(|| label_window_ms(&label));
-            usage.limits.push(Limit {
-                provider: provider.clone(),
-                account,
-                id,
-                label,
-                used_percent,
-                reset_ms,
-                window_ms,
-                paid: first(limit, &[&["scope", "windowId"]]).and_then(Value::as_str)
-                    == Some("extra")
-                    || first(limit, &[&["amount", "unit"]]).and_then(Value::as_str) == Some("usd"),
-            });
+            usage.limits.push(parse_limit(limit, &provider, account)?);
         }
     }
     // An entry without a provider or number is not one this reader knows; the list is optional.
     let dropped = root.get("disabledCredentials").and_then(Value::as_array);
     for login in dropped.into_iter().flatten() {
-        let provider = login.get("provider").and_then(Value::as_str);
+        let provider = login
+            .get("provider")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let id = login.get("id").and_then(Value::as_u64);
         if let (Some(provider), Some(id)) = (provider, id) {
             usage.expired_logins.push(ExpiredLogin {
@@ -1173,6 +1189,20 @@ pub(crate) mod tests {
         assert!(parse_usage(b"nope").is_err());
         assert!(parse_usage(br#"{"reports":{}}"#).is_err());
         assert!(parse_usage(br#"{"reports":[{"limits":[]}]}"#).is_err());
+        assert!(parse_usage(br#"{"reports":[{"provider":"   ","limits":[]}]}"#).is_err());
+        assert!(
+            parse_usage(br#"{"reports":[{"provider":"p","limits":[{"id":"   ","label":"  "}]}]}"#)
+                .is_err()
+        );
+        let parsed = parse_usage(
+            br#"{"reports":[{"provider":"p","limits":[{"id":"   ","label":" 5h ","amount":{"used":-5,"limit":100},"resetsAt":1e30},{"id":"w","label":"w","usedFraction":-0.2}]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.limits[0].id, "5h");
+        assert_eq!(parsed.limits[0].label, "5h");
+        assert_eq!(parsed.limits[0].used_percent, None);
+        assert_eq!(parsed.limits[0].reset_ms, None);
+        assert_eq!(parsed.limits[1].used_percent, None);
         let lease = parse_lease(br#"{"held":["a"],"unknown":[]}"#).unwrap();
         assert_eq!(lease.held, ["a"]);
         assert!(parse_lease(br#"{"held":[1],"unknown":[]}"#).is_err());

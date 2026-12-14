@@ -247,7 +247,12 @@ impl<R: Runtime> Lanes<R> {
         let (ok, status) = local(&["status", "--porcelain"]).await?;
         let link = self.worker_up(worker).await?;
         let root = PathBuf::from(&link.hello.root);
-        let clone = link.root_path(&["repos".as_ref(), format!("{origin}.git").as_ref()]);
+        // Keep IPv6 brackets for the URL, but not its colons in a Windows directory name.
+        let mut repo = format!("{origin}.git");
+        if link.hello.os == "windows" && origin.starts_with('[') {
+            repo = repo.replace(':', "-");
+        }
+        let clone = link.root_path(&["repos".as_ref(), repo.as_ref()]);
         let lane = link.root_path(&["lanes".as_ref(), key.as_ref()]);
         let there = Place::Worker(worker.to_string());
         let run = |argv: Vec<String>, cwd: PathBuf, limit: Duration| {

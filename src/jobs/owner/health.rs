@@ -126,6 +126,17 @@ fn hub_checks(ctx: &Ctx, config: &Config) -> Vec<Check> {
     out
 }
 
+fn sandbox_check(sandboxed: bool) -> Option<Check> {
+    sandboxed.then(|| {
+        check(
+            "sandbox",
+            "warn",
+            "macOS denied the hub permission to start /bin/ps; an inherited Seatbelt sandbox may also restrict child tools and services",
+            Some("restart the hub outside the agent sandbox (for a user service: cataly service refresh)"),
+        )
+    })
+}
+
 /// The configured lead's line in `cataly health`. Never a warning: a lead that cannot start alerts
 /// the owner on its own, and a sleeping lead is a normal state. A recovering start shows its
 /// evidence (target, phase and elapsed time, attempts and next retry, cleanup and lease) and the
@@ -212,6 +223,9 @@ async fn checks_and_host(ctx: &Ctx) -> Result<(Vec<Check>, Low), JobsError> {
     let config = ctx.config();
     let now = crate::sys::now_ms();
     let mut out = hub_checks(ctx, &config);
+    if let Some(c) = sandbox_check(crate::sys::host::macos_seatbelt_sandboxed().await) {
+        out.push(c);
+    }
     let rows = ctx.store.read(crate::store::Reads::jobs).await?;
     for (name, job) in &config.jobs {
         let Some(every) = job.trigger.every().filter(|_| job.enabled) else {
@@ -270,6 +284,24 @@ async fn checks_and_host(ctx: &Ctx) -> Result<(Vec<Check>, Low), JobsError> {
         }
     }
     out.extend(files.iter().map(|f| file_age(f, now)));
+    if config.decisions.is_some() {
+        out.push(
+            match crate::hub::decisions::Decisions::health_warning(&ctx.store, now).await? {
+                Some(detail) => check(
+                    "decisions",
+                    "warn",
+                    detail,
+                    Some("check the [decisions] Discord room permissions and discord.token, or inspect open decisions"),
+                ),
+                None => check(
+                    "decisions",
+                    "ok",
+                    "open decisions are up to date on Discord",
+                    None,
+                ),
+            },
+        );
+    }
     Ok((out, host))
 }
 
@@ -733,5 +765,83 @@ mod tests {
         let checks = super::hub_checks(&ctx, &ctx.config());
         assert_eq!(find(&checks, "lead"), None, "no intake, no lead needed");
         assert_eq!(find(&checks, "discord.token"), None);
+    }
+
+    #[test]
+    fn sandbox_check_warns_only_when_sandboxed() {
+        assert_eq!(super::sandbox_check(false), None);
+        let warning = super::sandbox_check(true).unwrap();
+        assert_eq!(warning.name, "sandbox");
+        assert_eq!(warning.level, "warn");
+        assert!(warning.detail.contains("Seatbelt sandbox"));
+        assert!(warning.next.as_deref().is_some_and(|n| !n.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn decisions_check_tracks_held_records_only_when_board_enabled() {
+        use crate::store::coord::{CoordWrite, DECISION};
+
+        // Held pre-release post row is ignored when [decisions] is not configured.
+        let (off_ctx, _stop, _dir) = ctx_with("", "health-decisions-off");
+        let held_doc = serde_json::json!({
+            "key": "stuck-item",
+            "title": "Pick release",
+            "summary": "Waiting for Discord confirmation",
+            "message": "discord:100000000000000010/100000000000000020",
+            "link": "https://discord.com/channels/9/100000000000000010/100000000000000020",
+            "watch": ["100000000000000010"],
+            "verified_route": false,
+            "opened_ms": 1,
+            "asked_ms": 1,
+            "doubt": true
+        })
+        .to_string();
+        off_ctx
+            .store
+            .coord(CoordWrite::Put {
+                kind: DECISION.into(),
+                id: "stuck-item".into(),
+                doc: held_doc.clone(),
+                expect: None,
+            })
+            .await
+            .unwrap();
+        let off_checks = super::checks(&off_ctx).await.unwrap();
+        assert!(off_checks.iter().all(|c| c.name != "decisions"));
+
+        // With [decisions] enabled, a held/broken decision surfaces `decisions` warn -> health.problem -> health.cleared.
+        let cfg = "[destinations.board]\nkind = \"discord\"\nchannel = \"100000000000000013\"\n\
+                   [decisions]\ndestination = \"board\"\n\
+                   [jobs.h]\nkind = \"health\"\n\
+                   [health]\nignore = [\"omp\", \"bridge\", \"discord.token\"]\n";
+        let (ctx, _stop, _dir) = ctx_with(cfg, "health-decisions-on");
+        let clean = super::checks(&ctx).await.unwrap();
+        let ok = clean.iter().find(|c| c.name == "decisions").unwrap();
+        assert_eq!(ok.level, "ok");
+
+        ctx.store
+            .coord(CoordWrite::Put {
+                kind: DECISION.into(),
+                id: "stuck-item".into(),
+                doc: held_doc,
+                expect: None,
+            })
+            .await
+            .unwrap();
+        let warned = super::checks(&ctx).await.unwrap();
+        let dec = warned.iter().find(|c| c.name == "decisions").unwrap();
+        assert_eq!(dec.level, "warn");
+        assert!(dec.detail.contains("stuck-item"), "{}", dec.detail);
+        assert_eq!(live_tick(&ctx, "h").await, Vec::<String>::new());
+        assert_eq!(live_tick(&ctx, "h").await, ["health.problem"]);
+
+        ctx.store
+            .coord(CoordWrite::Delete {
+                kind: DECISION.into(),
+                id: "stuck-item".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(live_tick(&ctx, "h").await, ["health.cleared"]);
     }
 }

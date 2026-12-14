@@ -192,13 +192,15 @@ jobs:
       FEATURES: ${{ matrix.voice && '--workspace --features voice' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup
         with:
           target: ${{ matrix.target }}
           variant: ${{ matrix.voice && 'voice' || '' }}
       - name: Format
         if: ${{ !matrix.voice }}
-        run: cargo fmt --check
+        run: cargo fmt --all -- --check
       - name: Clippy
         run: |
           read -ra args <<< "$FEATURES"
@@ -235,6 +237,41 @@ jobs:
         if: ${{ !cancelled() && !matrix.voice }}
         working-directory: extension
         run: bun run typecheck
+      - name: Audit bridge dependencies for critical advisories
+        if: ${{ !cancelled() && matrix.target == 'linux-arm64' && !matrix.voice }}
+        working-directory: extension
+        run: bun audit --audit-level=critical
+      # The Linux ARM runner is always GitHub-hosted, with ShellCheck, Node and Python.
+      - name: Check documentation and release notes
+        if: ${{ !cancelled() && matrix.target == 'linux-arm64' && !matrix.voice }}
+        run: python3 scripts/ci-docs-check.py
+      - name: Check shell scripts and npm launcher
+        if: ${{ !cancelled() && matrix.target == 'linux-arm64' && !matrix.voice }}
+        run: |
+          shellcheck -x install.sh .githooks/pre-commit scripts/*.sh
+          node --check npm/cataly/bin/cataly.js
+      - name: Rustdoc (workspace with voice)
+        if: ${{ !cancelled() && matrix.target == 'linux-arm64' && matrix.voice }}
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --no-deps --workspace --features voice
+      - name: Parse Windows scripts (PowerShell 5.1)
+        if: ${{ !cancelled() && runner.os == 'Windows' && !matrix.voice }}
+        shell: powershell
+        run: &parse-powershell |
+          $ErrorActionPreference = 'Stop'
+          foreach ($file in @('install.ps1', 'scripts/build-windows-setup.ps1', 'scripts/windows-smoke.ps1')) {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $file).Path, [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) {
+              throw "$file`: $($errors.Message -join '; ')"
+            }
+          }
+      - name: Parse Windows scripts (PowerShell 7)
+        if: ${{ !cancelled() && runner.os == 'Windows' && !matrix.voice }}
+        shell: pwsh
+        run: *parse-powershell
 
   # The release binaries, with and without voice, each against its size limit, and the idle hub's
   # memory: a job of its own, so it runs beside the tests rather than after them.
@@ -250,6 +287,8 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup
         with:
           target: ${{ matrix.target }}
@@ -317,6 +356,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup
         with:
           target: linux-x64
@@ -350,6 +391,8 @@ jobs:
       CATALY_TEST_PATIENCE: ${{ matrix.patience }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup
         id: setup
         with:
@@ -429,6 +472,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup
         with:
           target: ${{ matrix.target }}

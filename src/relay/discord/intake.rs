@@ -1450,25 +1450,25 @@ impl<T: Runtime> Intake<T> {
         let parent = if let Some((_, parent)) = cached {
             parent
         } else {
+            let parent = match tokio::time::timeout(LOOKUP_TIMEOUT, self.rest.channel(channel))
+                .await
             {
-                let parent =
-                    match tokio::time::timeout(LOOKUP_TIMEOUT, self.rest.channel(channel)).await {
-                        Ok(Ok(info)) => {
-                            let thread =
-                                matches!(info.get("type").and_then(Value::as_u64), Some(10..=12));
-                            str_field(&info, "parent_id")
-                                .and_then(Snowflake::parse)
-                                .filter(|p| thread && self.scope().listed.contains_key(p))
-                        }
-                        _ => None,
-                    };
-                let mut scope = self.scope();
-                if scope.lookups.len() >= LOOKUPS_MAX {
-                    scope.lookups.pop_front();
+                Ok(Ok(info)) => {
+                    let thread = matches!(info.get("type").and_then(Value::as_u64), Some(10..=12));
+                    str_field(&info, "parent_id")
+                        .and_then(Snowflake::parse)
+                        .filter(|p| thread && self.scope().listed.contains_key(p))
                 }
-                scope.lookups.push_back((channel, parent));
-                parent
+                Ok(Err(e)) if e.closed() => None,
+                // A timeout or transient failure says nothing about the channel's parent.
+                _ => return None,
+            };
+            let mut scope = self.scope();
+            if scope.lookups.len() >= LOOKUPS_MAX {
+                scope.lookups.pop_front();
             }
+            scope.lookups.push_back((channel, parent));
+            parent
         }?;
         let mark = channel.seq().max(Snowflake::at_ms(self.started_ms));
         let message = types::ids(raw).map_or(i64::MAX, |(m, _)| m.seq());

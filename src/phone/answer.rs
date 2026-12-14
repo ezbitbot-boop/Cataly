@@ -92,7 +92,7 @@ impl Reader {
                 }
             }},
         });
-        let auth = HeaderValue::from_str(&format!("Bearer {}", self.key))
+        let auth = HeaderValue::from_str(&format!("Bearer {}", self.key.trim()))
             .map_err(|_| "the OpenAI key holds characters a header cannot carry".to_string())?;
         let req = Request {
             method: Method::POST,
@@ -129,20 +129,42 @@ fn output_text(v: &Value) -> String {
         .collect()
 }
 
+fn strip_fences(text: &str) -> &str {
+    let trimmed = text.trim();
+    let Some(body) = trimmed
+        .strip_prefix("```")
+        .and_then(|s| s.strip_suffix("```"))
+    else {
+        return trimmed;
+    };
+    match body.split_once('\n') {
+        Some((tag, json)) if tag.trim().eq_ignore_ascii_case("json") => json.trim(),
+        _ => body.trim(),
+    }
+}
+
+fn clean_choice(raw: &str) -> Option<&str> {
+    let cleaned =
+        raw.trim_matches(|c: char| c.is_whitespace() || matches!(c, '.' | '번' | '#' | '(' | ')'));
+    cleaned
+        .chars()
+        .any(char::is_alphanumeric)
+        .then_some(cleaned)
+}
+
 fn parse(text: &str) -> Result<Answer, String> {
-    let v: Value = serde_json::from_str(text.trim())
+    let v: Value = serde_json::from_str(strip_fences(text))
         .map_err(|_| "the answer was not the JSON asked for".to_string())?;
     let field = |k: &str| {
         v.get(k)
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
     };
     Ok(Answer {
-        text: field("answer"),
-        choice: field("choice").map(|c| c.trim_end_matches(['.', '번']).to_string()),
-        summary: field("summary"),
+        text: field("answer").map(str::to_string),
+        choice: field("choice").and_then(clean_choice).map(str::to_string),
+        summary: field("summary").map(str::to_string),
     })
 }
 
@@ -240,5 +262,71 @@ mod tests {
         let v = json!({"output": [{"type": "reasoning"}, {"type": "message",
             "content": [{"type": "output_text", "text": "{\"answer\""}, {"type": "output_text", "text": ":\"x\"}"}]}]});
         assert_eq!(output_text(&v), "{\"answer\":\"x\"}");
+    }
+
+    #[tokio::test]
+    async fn choice_cleaning_fenced_json_and_key_trim() {
+        assert_eq!(
+            parse(r#"{"answer":"ok","choice":".","summary":"s"}"#)
+                .unwrap()
+                .choice,
+            None
+        );
+        assert_eq!(
+            parse(r#"{"answer":"ok","choice":"번","summary":"s"}"#)
+                .unwrap()
+                .choice,
+            None
+        );
+        assert_eq!(
+            parse(r#"{"answer":"ok","choice":" 2 번. ","summary":"s"}"#)
+                .unwrap()
+                .choice
+                .as_deref(),
+            Some("2")
+        );
+        assert_eq!(
+            parse(r#"{"answer":"ok","choice":"(3)","summary":"s"}"#)
+                .unwrap()
+                .choice
+                .as_deref(),
+            Some("3")
+        );
+        assert_eq!(
+            parse(r##"{"answer":"ok","choice":"#4","summary":"s"}"##)
+                .unwrap()
+                .choice
+                .as_deref(),
+            Some("4")
+        );
+
+        let fenced =
+            parse("```json\n{\"answer\":\"yes\",\"choice\":\"1\",\"summary\":\"done\"}\n```")
+                .unwrap();
+        assert_eq!(fenced.text.as_deref(), Some("yes"));
+        assert_eq!(fenced.choice.as_deref(), Some("1"));
+
+        let body = r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"{\"answer\":\"yes\",\"choice\":\"\",\"summary\":\"done\"}"}]}]}"#;
+        let (base, seen) = http::tests::canned(vec![format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )])
+        .await;
+        let reader = Reader {
+            base,
+            key: "test-answer-key\n".into(),
+            model: "gpt-test".into(),
+            owner: "owner".into(),
+            other: false,
+        };
+        let ans = reader.read("q?", &[], "owner: yes").await.unwrap();
+        assert_eq!(ans.text.as_deref(), Some("yes"));
+        let requests = seen.lock().unwrap();
+        let req = requests.first().unwrap();
+        assert!(
+            req.lines()
+                .any(|l| l.eq_ignore_ascii_case("authorization: Bearer test-answer-key")),
+            "{req}"
+        );
     }
 }

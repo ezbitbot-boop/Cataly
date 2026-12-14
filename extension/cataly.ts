@@ -127,7 +127,7 @@ export function privateDir(dir: string, uid: number): boolean {
 export function socketPath(deps: Deps, platform = process.platform): string {
 	const { CATALY_SOCKET: given, XDG_RUNTIME_DIR: run } = deps.env;
 	if (platform === "win32") return given ?? ""; // The native helper resolves its default.
-	if (given?.startsWith("/") && /[^/]/.test(given)) return given;
+	if (given?.startsWith("/")) return given;
 	const candidate = run?.startsWith("/") ? `${run}${run.endsWith("/") ? "" : "/"}cataly/hub.sock` : undefined;
 	return candidate && Buffer.byteLength(candidate) <= (platform === "darwin" ? 103 : 107) ? candidate : `/tmp/cataly-${deps.uid()}/hub.sock`;
 }

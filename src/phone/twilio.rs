@@ -45,15 +45,19 @@ impl Credentials {
         auth_token: Option<&str>,
         api_key: Option<(&str, &str)>,
     ) -> Result<Self, String> {
+        let account_sid = account_sid.trim();
         if !sid(account_sid, "AC") {
             return Err("account_sid: expected AC and 32 hex digits".into());
         }
-        let (user, secret) = match (auth_token, api_key) {
-            (_, Some((key, secret))) if sid(key, "SK") && !secret.trim().is_empty() => {
-                (key.to_string(), secret.trim().to_string())
-            }
-            (_, Some(_)) => {
-                return Err("api_key: expected SK and 32 hex digits, and its secret".into());
+        let (user, secret) = match (auth_token.map(str::trim), api_key) {
+            (_, Some((key, secret))) => {
+                let key = key.trim();
+                let secret = secret.trim();
+                if sid(key, "SK") && !secret.is_empty() {
+                    (key.to_string(), secret.to_string())
+                } else {
+                    return Err("api_key: expected SK and 32 hex digits, and its secret".into());
+                }
             }
             (Some(token), None)
                 if token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit()) =>
@@ -238,7 +242,7 @@ impl Twilio {
     pub(crate) async fn owns(&self, number: &str) -> Result<Option<bool>, String> {
         let path = format!(
             "/IncomingPhoneNumbers.json?{}",
-            form(&[("PhoneNumber", number)])
+            form(&[("PhoneNumber", number.trim())])
         );
         let v = self.send(Method::GET, &path, None, Kind::Read).await?;
         Ok(v.get("incoming_phone_numbers")
@@ -278,15 +282,17 @@ impl Twilio {
             .ok_or_else(|| "Twilio started a call but sent no call SID".into())
     }
 
+    fn call_path(call: &str) -> Result<String, String> {
+        let call = call.trim();
+        if !sid(call, "CA") {
+            return Err("call: expected CA and 32 hex digits".into());
+        }
+        Ok(format!("/Calls/{call}.json"))
+    }
+
     pub(crate) async fn state(&self, call: &str) -> Result<CallState, String> {
-        let v = self
-            .send(
-                Method::GET,
-                &format!("/Calls/{call}.json"),
-                None,
-                Kind::Read,
-            )
-            .await?;
+        let path = Self::call_path(call)?;
+        let v = self.send(Method::GET, &path, None, Kind::Read).await?;
         Ok(CallState {
             status: v
                 .get("status")
@@ -304,15 +310,11 @@ impl Twilio {
 
     /// Ends the call (an absolute change, safe to repeat).
     pub(crate) async fn hang_up(&self, call: &str) -> Result<(), String> {
+        let path = Self::call_path(call)?;
         let body = form(&[("Status", "completed")]);
-        self.send(
-            Method::POST,
-            &format!("/Calls/{call}.json"),
-            Some(body),
-            Kind::Idempotent,
-        )
-        .await
-        .map(|_| ())
+        self.send(Method::POST, &path, Some(body), Kind::Idempotent)
+            .await
+            .map(|_| ())
     }
 }
 
@@ -367,5 +369,72 @@ mod tests {
         let t = stream_twiml("wss://x.example/stream/a&b", "t\"k");
         assert!(t.contains("url=\"wss://x.example/stream/a&amp;b\""));
         assert!(t.contains("value=\"t&quot;k\""));
+    }
+
+    #[test]
+    fn credentials_trim_sid_token_and_api_key() {
+        let acct = format!("AC{}", "0123456789abcdef".repeat(2));
+        let tok = "fedcba9876543210".repeat(2);
+        let key = format!("SK{}", "0123456789abcdef".repeat(2));
+
+        let with_token =
+            Credentials::new(&format!(" {acct} "), Some(&format!("\t{tok}\n")), None).unwrap();
+        let token_file = with_token.file_text();
+        assert!(token_file.contains(&acct));
+        assert!(token_file.contains(&tok));
+        assert!(!token_file.contains(&format!(" {acct}")));
+
+        let with_key = Credentials::new(
+            &format!(" {acct} "),
+            None,
+            Some((&format!(" {key} "), " sec ")),
+        )
+        .unwrap();
+        let key_file = with_key.file_text();
+        assert!(key_file.contains(&acct));
+        assert!(key_file.contains(&key));
+        assert!(!key_file.contains(&format!(" {key}")));
+    }
+
+    #[tokio::test]
+    async fn call_sid_guard_and_path_normalization() {
+        let acct = format!("AC{}", "0123456789abcdef".repeat(2));
+        let tok = "fedcba9876543210".repeat(2);
+        let call_sid = format!("CA{}", "0123456789abcdef".repeat(2));
+        let body = r#"{"status":"completed","incoming_phone_numbers":[]}"#;
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let (base, seen) = http::tests::canned(vec![reply; 3]).await;
+        let creds = Credentials::new(&acct, Some(&tok), None).unwrap();
+        let client = Twilio::new(base, creds);
+
+        for bad in ["../Accounts.json", "CA123"] {
+            assert!(client.state(bad).await.is_err());
+            assert!(client.hang_up(bad).await.is_err());
+        }
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "invalid SIDs must not connect"
+        );
+
+        let padded = format!(" {call_sid} ");
+        assert_eq!(client.state(&padded).await.unwrap().status, "completed");
+        client.hang_up(&padded).await.unwrap();
+        assert_eq!(client.owns(" +15555550100 ").await.unwrap(), None);
+        let requests = seen.lock().unwrap();
+        let lines: Vec<_> = requests.iter().map(|r| r.lines().next().unwrap()).collect();
+        let prefix = format!("/api/2010-04-01/Accounts/{acct}");
+        assert_eq!(
+            lines,
+            [
+                format!("GET {prefix}/Calls/{call_sid}.json HTTP/1.1"),
+                format!("POST {prefix}/Calls/{call_sid}.json HTTP/1.1"),
+                format!(
+                    "GET {prefix}/IncomingPhoneNumbers.json?PhoneNumber=%2B15555550100 HTTP/1.1"
+                ),
+            ]
+        );
     }
 }

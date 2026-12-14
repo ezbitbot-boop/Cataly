@@ -32,6 +32,7 @@ pub(crate) struct Paths {
 /// The environment does not allow a usable layout.
 #[derive(Debug)]
 pub(crate) enum PathError {
+    InvalidSocket,
     #[cfg(unix)]
     NoHome,
     #[cfg(windows)]
@@ -41,6 +42,7 @@ pub(crate) enum PathError {
 impl fmt::Display for PathError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidSocket => f.write_str("CATALY_SOCKET is not a usable socket path"),
             #[cfg(unix)]
             Self::NoHome => f.write_str("HOME is not set to an absolute path"),
             #[cfg(windows)]
@@ -68,6 +70,9 @@ impl Paths {
     ) -> Result<Self, PathError> {
         let absolute = |key: &str| get(key).map(PathBuf::from).filter(|p| p.is_absolute());
         let socket_override = absolute("CATALY_SOCKET");
+        if let Some(socket) = &socket_override {
+            check_socket_override(socket)?;
+        }
         #[cfg(unix)]
         let (config_file, state_dir, runtime_dir) = {
             let home = absolute("HOME").ok_or(PathError::NoHome)?;
@@ -178,6 +183,23 @@ fn socket_fits(dir: &Path) -> bool {
     dir.join("hub.sock").as_os_str().len() <= SOCKET_PATH_MAX
 }
 
+/// An unusable explicit address must never redirect a session to another hub.
+fn check_socket_override(path: &Path) -> Result<(), PathError> {
+    // Path::file_name normalises away trailing separators and `/.`.
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let last = bytes
+        .rsplit(|b| *b == b'/' || (cfg!(windows) && *b == b'\\'))
+        .next();
+    if path.file_name().is_none() || matches!(last, Some(b"" | b".")) {
+        return Err(PathError::InvalidSocket);
+    }
+    #[cfg(unix)]
+    if bytes.len() > SOCKET_PATH_MAX || path.is_dir() {
+        return Err(PathError::InvalidSocket);
+    }
+    Ok(())
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -246,6 +268,18 @@ mod tests {
         let relative =
             Paths::resolve(env(&[("HOME", "/h"), ("CATALY_SOCKET", "x.sock")]), 7).unwrap();
         assert_eq!(relative.socket, PathBuf::from("/tmp/cataly-7/hub.sock"));
+        let long_sock = format!("/{}/hub.sock", "x".repeat(120));
+        for invalid in ["/", "/tmp/.", "/tmp/..", "/run/hub/", long_sock.as_str()] {
+            let result = Paths::resolve(
+                env(&[
+                    ("HOME", "/h"),
+                    ("XDG_RUNTIME_DIR", "/run/user/7"),
+                    ("CATALY_SOCKET", invalid),
+                ]),
+                7,
+            );
+            assert!(matches!(result, Err(PathError::InvalidSocket)), "{invalid}");
+        }
     }
 
     #[test]

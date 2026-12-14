@@ -83,8 +83,19 @@ pub(crate) async fn add_worktree(
     branch: &str,
     base: &str,
 ) -> Result<(), String> {
-    if Path::new(path).exists() {
-        return Err(format!("the worktree path {path} exists"));
+    // Check for blanks without changing the recorded path or Git's revision expression.
+    for (label, arg) in [("path", path), ("branch", branch), ("base", base)] {
+        if arg.trim().is_empty() {
+            return Err(format!("worktree {label} must not be empty"));
+        }
+        if arg.starts_with('-') {
+            return Err(format!("worktree {label} must not start with '-'"));
+        }
+    }
+    match repo.join(path).symlink_metadata() {
+        Ok(_) => return Err(format!("the worktree path {path} exists")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("cannot check the worktree path {path}: {e}")),
     }
     let (ok, _) = git(
         &Place::Local,
@@ -146,5 +157,100 @@ pub(crate) async fn unsent(place: &Place, dir: &Path) -> Option<String> {
             _ => Some(format!("{}: commits unreadable", dir.display())),
         },
         Err(e) => Some(format!("{}: commits unreadable ({e})", dir.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    use super::*;
+    use crate::sys::fs::tests::scratch;
+
+    fn git_cmd(repo: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .status()
+            .expect("spawn git");
+        assert!(status.success(), "git {args:?} failed: {status}");
+    }
+
+    fn init_repo(tag: &str) -> (crate::sys::fs::tests::Scratch, PathBuf) {
+        let dir = scratch(tag);
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_cmd(&repo, &["init"]);
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        git_cmd(&repo, &["add", "README.md"]);
+        git_cmd(
+            &repo,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e",
+                "commit",
+                "--no-gpg-sign",
+                "-m",
+                "init",
+            ],
+        );
+        (dir, repo)
+    }
+
+    #[tokio::test]
+    async fn add_worktree_refuses_existing_relative_path_and_dangling_symlink() {
+        let (_dir, repo) = init_repo("lanes-git-exists");
+        std::fs::create_dir_all(repo.join("wt-existing")).unwrap();
+        let err = add_worktree(&repo, "wt-existing", "feat/existing", "HEAD")
+            .await
+            .unwrap_err();
+        assert_eq!(err, "the worktree path wt-existing exists");
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(repo.join("missing-target"), repo.join("wt-dangling"))
+                .unwrap();
+            let err = add_worktree(&repo, "wt-dangling", "feat/dangling", "HEAD")
+                .await
+                .unwrap_err();
+            assert_eq!(err, "the worktree path wt-dangling exists");
+        }
+    }
+
+    #[tokio::test]
+    async fn add_worktree_rejects_blank_or_flag_inputs_and_keeps_the_path() {
+        let (_dir, repo) = init_repo("lanes-git-guards");
+        for (path, branch, base) in [
+            ("", "feat/a", "HEAD"),
+            ("   ", "feat/a", "HEAD"),
+            ("wt-a", "   ", "HEAD"),
+            ("wt-a", "feat/a", "   "),
+            ("--force", "feat/a", "HEAD"),
+            ("wt-a", "-f", "HEAD"),
+            ("wt-a", "feat/a", "--orphan"),
+        ] {
+            let err = add_worktree(&repo, path, branch, base).await.unwrap_err();
+            assert!(
+                err.contains("must not be empty") || err.contains("must not start with '-'"),
+                "unexpected error for ({path:?}, {branch:?}, {base:?}): {err}"
+            );
+        }
+
+        let path = if cfg!(windows) {
+            "  wt-clean"
+        } else {
+            "  wt-clean  "
+        };
+        add_worktree(&repo, path, "feat/one", "HEAD")
+            .await
+            .expect("valid worktree arguments should succeed");
+        assert!(repo.join(path).join("README.md").exists());
     }
 }

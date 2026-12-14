@@ -413,6 +413,11 @@ pub(crate) enum Invocation {
     Help(Option<&'static Spec>),
 }
 
+fn unknown_command(words: &[String]) -> String {
+    let typed: Vec<&str> = words.iter().take(2).map(String::as_str).collect();
+    format!("unknown command '{}'; see cataly --help", typed.join(" "))
+}
+
 fn command(first: &str, words: &[String]) -> Result<&'static Spec, String> {
     let tail = words.iter().skip(1);
     COMMANDS
@@ -423,18 +428,51 @@ fn command(first: &str, words: &[String]) -> Result<&'static Spec, String> {
                 && c.path.iter().skip(1).zip(tail.clone()).all(|(p, w)| p == w)
         })
         .max_by_key(|c| c.path.len())
-        .ok_or_else(|| {
-            let typed: Vec<&str> = words.iter().take(2).map(String::as_str).collect();
-            format!("unknown command '{}'; see cataly --help", typed.join(" "))
-        })
+        .ok_or_else(|| unknown_command(words))
+}
+
+/// A group such as `worker` has no synopsis of its own.
+fn help_for(path: &[String]) -> Option<Invocation> {
+    if let Some(spec) = COMMANDS.iter().find(|c| c.path == path) {
+        return Some(Invocation::Help(Some(spec)));
+    }
+    if let [group] = path
+        && COMMANDS
+            .iter()
+            .any(|c| c.path.starts_with(&[group.as_str()]))
+    {
+        return Some(Invocation::Help(None));
+    }
+    None
 }
 
 /// Parses the words after the program name; the error is the one-line refusal.
 pub(crate) fn parse(words: &[String]) -> Result<Invocation, String> {
-    let first = match words.first().map(String::as_str) {
-        None | Some("help" | "--help" | "-h") => return Ok(Invocation::Help(None)),
-        Some(first) => first,
+    invocation(words).map_err(|message| message.replace(char::is_control, " "))
+}
+
+fn invocation(words: &[String]) -> Result<Invocation, String> {
+    let Some((first, rest)) = words.split_first() else {
+        return Ok(Invocation::Help(None));
     };
+    if matches!(first.as_str(), "--help" | "-h") {
+        return Ok(Invocation::Help(None));
+    }
+    if first == "help" {
+        if matches!(
+            rest.first().map(String::as_str),
+            None | Some("--help" | "-h")
+        ) {
+            return Ok(Invocation::Help(None));
+        }
+        return help_for(rest).ok_or_else(|| unknown_command(rest));
+    }
+    if let [flag] = rest
+        && matches!(flag.as_str(), "--help" | "-h")
+        && let Some(help) = help_for(std::slice::from_ref(first))
+    {
+        return Ok(help);
+    }
     let spec = command(first, words)?;
     let mut parsed = Parsed {
         spec,
@@ -458,7 +496,9 @@ pub(crate) fn parse(words: &[String]) -> Result<Invocation, String> {
             }
             parsed.values.push((name, value.clone()));
         } else if let Some(name) = spec.flags.iter().find(|f| **f == word) {
-            parsed.flags.push(name);
+            if !parsed.flag(name) {
+                parsed.flags.push(name);
+            }
         } else if word.starts_with('-') && word.len() > 1 {
             return Err(format!("unknown flag {word} for '{}'", spec.path.join(" ")));
         } else if parsed.args.len() < spec.args.len() {
@@ -544,7 +584,7 @@ mod tests {
 
     #[test]
     fn verbs_flags_and_values() {
-        let p = run(&["events", "--since", "10m", "--follow", "--json"]);
+        let p = run(&["events", "--since", "10m", "--follow", "--json", "--json"]);
         assert!(p.is(&["events"]) && p.flag("--follow") && p.flag("--json"));
         assert_eq!(p.value("--since"), Some("10m"));
         let p = run(&["status", "work", "nightly", "--all"]);
@@ -583,10 +623,11 @@ mod tests {
                 &["events", "--limit", "1", "--limit", "2"][..],
                 "given twice",
             ),
+            (&["launch", "--help"][..], "unknown command 'launch --help'"),
         ] {
             let err = parse(&words(input)).unwrap_err();
             assert!(err.contains(needle), "{input:?}: {err}");
-            assert!(!err.contains('\n'));
+            assert!(!err.contains(char::is_control));
         }
     }
 
@@ -601,6 +642,18 @@ mod tests {
             Invocation::Help(h) => assert!(usage(h).starts_with("cataly job run <name>")),
             Invocation::Run(_) => panic!("help expected"),
         }
+        match parse(&words(&["help", "job", "run"])).unwrap() {
+            Invocation::Help(Some(spec)) => assert_eq!(spec.path, ["job", "run"]),
+            other => panic!("expected command-specific help, got {other:?}"),
+        }
+        assert!(matches!(
+            parse(&words(&["worker", "--help"])).unwrap(),
+            Invocation::Help(None)
+        ));
+        assert!(matches!(
+            parse(&words(&["help", "worker"])).unwrap(),
+            Invocation::Help(None)
+        ));
         assert!(usage(None).contains("config check"));
     }
 }

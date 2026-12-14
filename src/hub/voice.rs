@@ -316,9 +316,15 @@ impl Gate {
             return true;
         };
         let sent = command.message.sent_ms();
+        // A small clock lead may revoke consent, never grant it.
+        let age = now_ms() - sent;
+        let earliest = match action {
+            VoiceCommand::Stop => -COMMAND_MAX_AGE_MS,
+            VoiceCommand::Start { .. } => 0,
+        };
         if !self.up
             || sent < self.live_since_ms
-            || !(0..=COMMAND_MAX_AGE_MS).contains(&(now_ms() - sent))
+            || !(earliest..=COMMAND_MAX_AGE_MS).contains(&age)
             || self.last_command.is_some_and(|id| command.message <= id)
         {
             return true;
@@ -1035,6 +1041,19 @@ mod tests {
         presence(&mut gate, "5", None);
         presence(&mut gate, "5", Some("3"));
         assert!(gate.auto_ready(route));
+        gate.start_codex(route, conversation);
+        let active = Arc::clone(&gate.codex.as_ref().unwrap().call);
+        let ahead = |ms| OwnerVoiceCommand {
+            message: Snowflake::parse(&Snowflake::at_ms(now_ms() + ms).to_string()).unwrap(),
+            ..stop
+        };
+        assert!(gate.command(route, ahead(120_000), |_| unreachable!()));
+        assert!(active.active(), "a distant timestamp cannot stop the call");
+        assert!(gate.command(route, ahead(10_000), |_| unreachable!()));
+        assert!(!active.active(), "a live stop tolerates clock skew");
+        presence(&mut gate, "5", None);
+        presence(&mut gate, "5", Some("3"));
+        assert!(gate.auto_ready(route));
         gate.seen(Some(1), Seen::Unlisted(stop.room));
         assert!(!gate.auto_ready(route));
     }
@@ -1104,6 +1123,12 @@ mod tests {
         assert!(!old.active());
         assert!(gate.codex.is_none());
         let start = Some(VoiceCommand::Start { work: false });
+        let future = OwnerVoiceCommand {
+            message: Snowflake::parse(&Snowflake::at_ms(now_ms() + 10_000).to_string()).unwrap(),
+            ..command("5", "4", 6, start)
+        };
+        assert!(gate.command(route, future, make));
+        assert!(gate.codex.is_none(), "a future start grants no consent");
         assert!(gate.command(route, command("5", "4", 6, start), make));
         let next = &gate.codex.as_ref().unwrap().call;
         assert!(!next.work && next.active());

@@ -74,6 +74,11 @@ Cargo cache per OS, CPU, target and `Cargo.lock`, and Bun with its cache per `ex
   one at a time per macOS runner. On Apple Silicon, `lanes` and `workers` run after the OMP
   contracts on the same runners: the minimum OMP job takes the default tests and the latest
   OMP job takes the voice tests. Nightly runs still check only the OMP contracts.
+  The Linux ARM default build also runs `python3 scripts/ci-docs-check.py` (UTF-8, relative
+  links, changelog and release notes), ShellCheck, the npm launcher syntax check and
+  `bun audit --audit-level=critical` in `extension/`. Its voice build checks the workspace
+  documentation with `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --workspace --features voice`.
+  The default Windows build parses the PowerShell scripts under PowerShell 5.1 and 7.
 - `release build (<target>)`: both release builds, binary size and idle memory, beside `build`.
 - `cargo deny`: advisories, bans, licences and sources (cargo-deny 0.22.1, checked against its
   published SHA-256), then `scripts/dependency-count.sh`: the packages the default and the voice

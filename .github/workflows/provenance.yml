@@ -35,4 +35,11 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: sh scripts/provenance-check.sh "$BASE" "$HEAD_SHA"
+        run: |
+          # A PR must not be able to replace the policy used to check its own diff.
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            git show "$BASE:scripts/provenance-check.sh" > "$RUNNER_TEMP/provenance-check.sh"
+            sh "$RUNNER_TEMP/provenance-check.sh" "$BASE" "$HEAD_SHA"
+          else
+            sh scripts/provenance-check.sh "$BASE" "$HEAD_SHA"
+          fi

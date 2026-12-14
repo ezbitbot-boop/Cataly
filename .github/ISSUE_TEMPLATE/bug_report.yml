@@ -1,0 +1,91 @@
+name: Bug report
+description: Report a crash, unexpected behavior, or platform regression in Cataly.
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please do **not** report security vulnerabilities in a public issue.
+        Redact bot tokens, API keys, phone numbers, and personal hostnames before pasting logs.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear summary of the bug and how it affects Cataly.
+      placeholder: Describe what went wrong...
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Minimal commands, configuration snippet, or interaction steps.
+      placeholder: |
+        1. Run `cataly ...`
+        2. Trigger ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What you expected to happen instead.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: target
+    attributes:
+      label: Platform / target
+      options:
+        - linux-x64
+        - linux-arm64
+        - darwin-arm64 (Apple Silicon)
+        - darwin-x64 (Intel Mac)
+        - windows-x64
+        - Other / built from source
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Cataly version
+      description: Output of `cataly version --json` (or commit SHA if built from source).
+      placeholder: e.g. 0.2.19 (commit abcdef12)
+    validations:
+      required: true
+
+  - type: input
+    id: omp_version
+    attributes:
+      label: Stock OMP version
+      description: Output of `omp --version` (Cataly requires stock OMP >= 19.1.1).
+      placeholder: e.g. 19.1.1
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or `cataly health --json` output
+      description: Paste redacted logs or diagnostic output.
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Pre-submission checks
+      options:
+        - label: I have redacted all tokens, API keys, credentials, and private paths.
+          required: true
+        - label: I checked existing open issues to avoid duplicates.
+          required: true

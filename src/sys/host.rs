@@ -1,6 +1,7 @@
 //! Host readers (HOST req. 101): memory, disk and the hub's own resident memory on Linux, macOS
 //! and Windows. CPU figures are Unix load averages or Windows busy time. macOS memory and load
-//! are read through `sysctl`; only the status page's own-RSS figure runs one bounded `ps` call.
+//! are read through `sysctl`; the status page's own-RSS figure and a one-time sandbox probe use
+//! bounded `ps` calls.
 //! Container headroom reads cgroups, so it and its parsers exist on Linux only.
 
 use std::fmt;
@@ -338,12 +339,18 @@ mod platform {
 #[cfg(target_os = "macos")]
 mod platform {
     use super::{HELPER_TIMEOUT, HostError, Load, Memory, cores, parse_ps_rss};
-    use crate::sys::command::{KILL_GRACE, Output, Spec, run};
+    use crate::sys::command::{CommandError, Finished, KILL_GRACE, Output, Spec, run};
     use sysctl::{Ctl, CtlValue, Sysctl};
 
-    async fn helper(argv: &[&str]) -> Result<String, HostError> {
-        let argv: Vec<String> = argv.iter().map(|a| (*a).to_string()).collect();
-        let spec = Spec {
+    pub(super) async fn ps() -> Result<Finished, CommandError> {
+        let argv = [
+            "/bin/ps".into(),
+            "-o".into(),
+            "rss=".into(),
+            "-p".into(),
+            std::process::id().to_string(),
+        ];
+        run(&Spec {
             argv: &argv,
             cwd: None,
             env: &[],
@@ -351,14 +358,8 @@ mod platform {
             kill_grace: KILL_GRACE,
             output_cap: 4096,
             output: Output::Capture,
-        };
-        let done = run(&spec)
-            .await
-            .map_err(|e| HostError::Read(e.to_string()))?;
-        if !done.success() {
-            return Err(HostError::Read(format!("{} failed", argv.join(" "))));
-        }
-        String::from_utf8(done.stdout).map_err(|_| HostError::Parse("helper output"))
+        })
+        .await
     }
 
     fn ctl(name: &str) -> Result<CtlValue, HostError> {
@@ -433,11 +434,11 @@ mod platform {
 
     /// macOS does not tell the two parts of the resident memory apart through `ps`.
     pub(crate) async fn process_memory() -> super::ProcessMemory {
-        let pid = std::process::id().to_string();
-        let rss = helper(&["/bin/ps", "-o", "rss=", "-p", &pid])
+        let rss = ps()
             .await
-            .and_then(|raw| parse_ps_rss(&raw))
-            .ok();
+            .ok()
+            .filter(Finished::success)
+            .and_then(|done| parse_ps_rss(std::str::from_utf8(&done.stdout).ok()?).ok());
         super::ProcessMemory {
             rss,
             ..Default::default()
@@ -451,6 +452,26 @@ mod platform;
 #[cfg(windows)]
 pub(crate) use platform::{cpu, disk};
 pub(crate) use platform::{memory, process_memory};
+
+/// Seatbelt can deny the launch of `/bin/ps`. A timeout or a failed exit is not evidence.
+#[cfg(target_os = "macos")]
+pub(crate) async fn macos_seatbelt_sandboxed() -> bool {
+    static SANDBOXED: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
+    *SANDBOXED
+        .get_or_init(|| async {
+            matches!(
+                platform::ps().await,
+                Err(super::command::CommandError::Spawn { source, .. })
+                    if source.kind() == std::io::ErrorKind::PermissionDenied
+            )
+        })
+        .await
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn macos_seatbelt_sandboxed() -> std::future::Ready<bool> {
+    std::future::ready(false)
+}
 
 #[cfg(unix)]
 pub(crate) fn cpu() -> std::future::Ready<Cpu> {
@@ -612,5 +633,37 @@ mod tests {
             assert!(anon > 0 && anon < resident, "{anon} of {resident}");
         }
         assert!(disk(Path::new("/")).unwrap().total > 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[ignore = "invoked inside sandbox-exec by detects_macos_seatbelt_via_sandbox_exec"]
+    async fn seatbelt_child_probe() {
+        assert!(macos_seatbelt_sandboxed().await);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn detects_macos_seatbelt_via_sandbox_exec() {
+        assert!(!macos_seatbelt_sandboxed().await);
+        let exe = std::env::current_exe().unwrap();
+        let output = std::process::Command::new("/usr/bin/sandbox-exec")
+            .args([
+                "-p",
+                "(version 1)(allow default)",
+                exe.to_str().unwrap(),
+                "--exact",
+                "sys::host::tests::seatbelt_child_probe",
+                "--ignored",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "sandbox-exec child probe failed ({:?}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

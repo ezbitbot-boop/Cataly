@@ -18,13 +18,28 @@ impl Notifier {
     /// Reads `NOTIFY_SOCKET` and `WATCHDOG_USEC` (honoured only when `WATCHDOG_PID` is absent or ours).
     pub(crate) fn from_env() -> Self {
         let socket = std::env::var_os("NOTIFY_SOCKET").and_then(|s| s.into_string().ok());
-        let usec = std::env::var("WATCHDOG_USEC")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok());
-        let pid_ok = std::env::var("WATCHDOG_PID")
-            .ok()
-            .is_none_or(|p| p.parse::<u32>().ok() == Some(std::process::id()));
-        Self::new(socket.as_deref(), usec.filter(|_| pid_ok))
+        let watchdog_usec = std::env::var("WATCHDOG_USEC").ok();
+        // A present but non-UTF-8 PID is invalid, not an absent PID.
+        let watchdog_pid = std::env::var_os("WATCHDOG_PID");
+        Self::from_env_vars(
+            socket.as_deref(),
+            watchdog_usec.as_deref(),
+            watchdog_pid
+                .as_deref()
+                .map(|p| p.to_str().unwrap_or_default()),
+            std::process::id(),
+        )
+    }
+
+    fn from_env_vars(
+        socket: Option<&str>,
+        watchdog_usec: Option<&str>,
+        watchdog_pid: Option<&str>,
+        our_pid: u32,
+    ) -> Self {
+        let usec = watchdog_usec.and_then(|v| v.trim().parse::<u64>().ok());
+        let pid_ok = watchdog_pid.is_none_or(|p| p.trim().parse::<u32>().ok() == Some(our_pid));
+        Self::new(socket, usec.filter(|_| pid_ok))
     }
 
     pub(crate) fn new(socket: Option<&str>, watchdog_usec: Option<u64>) -> Self {
@@ -37,7 +52,7 @@ impl Notifier {
         });
         let watchdog = watchdog_usec
             .filter(|u| *u > 0 && target.is_some())
-            .map(|u| Duration::from_micros(u / 2).min(WATCHDOG_PING));
+            .map(|u| Duration::from_micros(u.div_ceil(2)).min(WATCHDOG_PING));
         Self { target, watchdog }
     }
 
@@ -66,10 +81,16 @@ impl Notifier {
 }
 
 fn address(path: &str) -> Option<SocketAddr> {
+    // A socket address is exact: trimming can turn a relative path into an absolute one.
     if let Some(name) = path.strip_prefix('@') {
+        if name.is_empty() {
+            return None;
+        }
         abstract_address(name)
-    } else {
+    } else if path.starts_with('/') {
         SocketAddr::from_pathname(path).ok()
+    } else {
+        None
     }
 }
 
@@ -127,5 +148,39 @@ mod tests {
         let n = Notifier::new(None, Some(30_000_000));
         assert_eq!(n.watchdog_interval(), None);
         n.ready();
+    }
+
+    #[test]
+    fn small_watchdog_floor_and_exact_socket_addresses() {
+        let dir = scratch("notify-edge");
+        let path = dir.join("n.sock");
+        let _server = UnixDatagram::bind(&path).unwrap();
+
+        let tiny = Notifier::new(path.to_str(), Some(1));
+        assert_eq!(tiny.watchdog_interval(), Some(Duration::from_micros(1)));
+
+        let padded = format!("  {} \n", path.display());
+        for invalid in ["", "   ", "@", " @ ", padded.as_str()] {
+            let n = Notifier::new(Some(invalid), Some(4_000_000));
+            assert!(n.target.is_none(), "{invalid:?} should be rejected");
+            assert_eq!(n.watchdog_interval(), None);
+        }
+    }
+
+    #[test]
+    fn env_parsing_trims_watchdog_values_and_checks_pid() {
+        let dir = scratch("notify-env");
+        let path = dir.join("n.sock");
+        let _server = UnixDatagram::bind(&path).unwrap();
+        let socket = path.to_str();
+
+        let valid = Notifier::from_env_vars(socket, Some(" 4000000 \n"), Some(" 42 "), 42);
+        assert_eq!(valid.watchdog_interval(), Some(Duration::from_secs(2)));
+
+        let wrong_pid = Notifier::from_env_vars(socket, Some(" 4000000 "), Some(" 99 "), 42);
+        assert_eq!(wrong_pid.watchdog_interval(), None);
+
+        let bad_pid = Notifier::from_env_vars(socket, Some("4000000"), Some("not-a-pid"), 42);
+        assert_eq!(bad_pid.watchdog_interval(), None);
     }
 }

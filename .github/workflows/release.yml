@@ -267,4 +267,3 @@ jobs:
             echo
             echo "Next, on the owner's machine in a clean checkout of v$V: \`$next\`"
           } >> "$GITHUB_STEP_SUMMARY"
-

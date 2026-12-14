@@ -9,5 +9,5 @@
 		"types": ["bun"],
 		"lib": ["ESNext"]
 	},
-	"files": ["cataly.ts"]
+	"files": ["cataly.ts", "worker-memory.ts", "fakes.ts"]
 }

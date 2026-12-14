@@ -224,7 +224,7 @@ fn enabled(
     use crate::relay::discord::Snowflake;
 
     let snowflake = |errors: &mut Vec<ConfigError>, v: &mut Section<'_>, key: &str| {
-        let s = v.string(errors, key);
+        let s = v.string(errors, key).map(str::trim);
         let id = s
             .filter(|s| Snowflake::parse(s).is_some())
             .and_then(|s| s.parse::<u64>().ok());
@@ -234,7 +234,7 @@ fn enabled(
         required(id, errors, v, key)
     };
     let name = |errors: &mut Vec<ConfigError>, v: &mut Section<'_>, key: &str| {
-        let s = v.string(errors, key).map(str::to_string);
+        let s = v.string(errors, key).map(|s| s.trim().to_string());
         if s.as_deref().is_some_and(|s| !valid_name(s)) {
             errors.push(v.error(key, "expected 1-64 letters, digits, '.', '-' or '_'"));
             return None;
@@ -242,7 +242,7 @@ fn enabled(
         required(s, errors, v, key)
     };
     let model = |errors: &mut Vec<ConfigError>, v: &mut Section<'_>, key: &str| {
-        let s = v.string(errors, key).map(str::to_string);
+        let s = v.string(errors, key).map(|s| s.trim().to_string());
         if s.as_deref().is_some_and(|s| !valid_model(s)) {
             errors.push(v.error(
                 key,
@@ -255,7 +255,10 @@ fn enabled(
     };
     let voice_channel = snowflake(errors, v, "voice_channel");
     let text_channel = snowflake(errors, v, "text_channel");
-    let provider_name = match v.string(errors, "provider") {
+    let provider_norm = v
+        .string(errors, "provider")
+        .map(|s| s.trim().to_ascii_lowercase());
+    let provider_name = match provider_norm.as_deref() {
         None | Some("openai") => "openai",
         Some("gemini") => "gemini",
         Some("codex") => "codex",
@@ -286,7 +289,10 @@ fn enabled(
                 errors.push(v.error(key, "not used with provider = \"codex\""));
             }
         }
-        let voice = v.string(errors, "voice").unwrap_or(CODEX_VOICE).to_string();
+        let voice = v.string(errors, "voice").map_or_else(
+            || CODEX_VOICE.to_string(),
+            |s| s.trim().to_ascii_lowercase(),
+        );
         if !matches!(
             voice.as_str(),
             "arbor" | "breeze" | "cove" | "ember" | "juniper" | "maple" | "sol" | "spruce" | "vale"
@@ -348,17 +354,18 @@ fn enabled(
         only(errors, v, &["live_prices"], "gemini");
         let backend_model = model(errors, v, "backend_model");
         let backend_prices = prices(errors, v, "backend_prices");
-        let reasoning_effort = v
-            .string(errors, "reasoning_effort")
-            .map_or(defaults::REASONING_EFFORT, |e| e)
-            .to_string();
+        let reasoning_effort = v.string(errors, "reasoning_effort").map_or_else(
+            || defaults::REASONING_EFFORT.to_string(),
+            |e| e.trim().to_ascii_lowercase(),
+        );
         if !valid_effort(&reasoning_effort) {
             errors.push(v.error("reasoning_effort", "expected minimal, low, medium or high"));
         }
         let delegation = match v.string(errors, "delegation") {
             None => Some(DelegationMode::Responses),
             Some(s) => {
-                let mode = DelegationMode::parse(s);
+                let norm = s.trim().to_ascii_lowercase();
+                let mode = DelegationMode::parse(&norm);
                 if mode.is_none() {
                     errors.push(v.error("delegation", "expected responses or client"));
                 }
@@ -377,7 +384,7 @@ fn enabled(
     let preferences = v.string(errors, "preferences").unwrap_or("").to_string();
     let zone = v
         .string(errors, "zone")
-        .unwrap_or(defaults::ZONE)
+        .map_or(defaults::ZONE, str::trim)
         .to_string();
     if jiff::tz::TimeZone::get(&zone).is_err() {
         errors.push(v.error("zone", "unknown IANA time zone"));
@@ -428,10 +435,13 @@ fn enabled(
     let transport = match v.string(errors, "transport") {
         None if codex => Transport::WebRtc,
         None => Transport::WebSocket,
-        Some(t) => Transport::parse(t).unwrap_or_else(|| {
-            errors.push(v.error("transport", "expected websocket or webrtc"));
-            Transport::WebSocket
-        }),
+        Some(t) => {
+            let norm = t.trim().to_ascii_lowercase();
+            Transport::parse(&norm).unwrap_or_else(|| {
+                errors.push(v.error("transport", "expected websocket or webrtc"));
+                Transport::WebSocket
+            })
+        }
     };
     if gemini && transport == Transport::WebRtc {
         errors.push(v.error("transport", "Gemini Live runs over websocket only"));
@@ -449,7 +459,7 @@ fn enabled(
     let api_base = if codex {
         default_base
     } else {
-        v.string(errors, "api_base").unwrap_or(default_base)
+        v.string(errors, "api_base").map_or(default_base, str::trim)
     }
     .to_string();
     if let Err(e) = cataly_voice::link::Endpoint::parse(&api_base) {
@@ -788,5 +798,78 @@ summary_prices = { input = 0.3, cached_input = 0.3, cache_write = 0.3, output = 
             panic!("refused expected: live_prices without Gemini");
         };
         assert!(errors.iter().any(|e| e.path == "voice.live_prices"));
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn voice_string_settings_trim_whitespace_and_normalize_keywords() {
+        let abs_key = format!("{}/voice-key ", crate::config::tests::PATH_PREFIX);
+        let padded = format!(
+            r#"
+[discord]
+guild = "100000000000000001"
+owner = "100000000000000002"
+channels = ["100000000000000005"]
+[voice]
+enabled = true
+provider = " OpenAI "
+voice_channel = " 100000000000000003 "
+text_channel = " 100000000000000004 "
+speech_model = " openai/gpt-live-1 "
+backend_model = " gpt-5.6-luna "
+summary_model = " gpt-6-luna "
+voice = " marin "
+reasoning_effort = " Low "
+delegation = " Client "
+zone = " UTC "
+transport = " WebSocket "
+api_base = " https://api.openai.com "
+key_file = "{abs_key}"
+search_price = 0.01
+backend_prices = {{ input = 0.2, cached_input = 0.02, cache_write = 0.25, output = 1.2 }}
+summary_prices = {{ input = 0.1, cached_input = 0.01, cache_write = 0.125, output = 0.5 }}
+"#
+        );
+        let VoiceConfig::On(on) = voice_of(&padded) else {
+            panic!("trimmed voice settings expected to parse cleanly");
+        };
+        assert_eq!(on.settings.voice_channel, 100_000_000_000_000_003);
+        assert_eq!(on.settings.text_channel, 100_000_000_000_000_004);
+        assert_eq!(on.settings.speech_model, "openai/gpt-live-1");
+        assert_eq!(on.settings.summary_model, "gpt-6-luna");
+        assert_eq!(on.settings.voice, "marin");
+        assert_eq!(on.settings.zone, "UTC");
+        assert_eq!(on.settings.transport, cataly_voice::Transport::WebSocket);
+        assert_eq!(on.settings.api_base, "https://api.openai.com");
+        assert_eq!(on.key_file.as_deref(), Some(std::path::Path::new(&abs_key)));
+        assert!(matches!(
+            on.settings.provider,
+            cataly_voice::Provider::OpenAi {
+                ref backend_model,
+                ref reasoning_effort,
+                delegation: cataly_voice::DelegationMode::Client,
+                ..
+            } if backend_model == "gpt-5.6-luna" && reasoning_effort == "low"
+        ));
+
+        let codex = r#"
+[discord]
+guild = "100000000000000001"
+owner = "100000000000000002"
+channels = ["100000000000000004"]
+[voice]
+enabled = true
+provider = " Codex "
+voice_channel = " 100000000000000003 "
+text_channel = " 100000000000000004 "
+voice = " Cove "
+transport = " WebRTC "
+"#;
+        let VoiceConfig::On(codex_on) = voice_of(codex) else {
+            panic!("trimmed codex voice settings expected to parse cleanly");
+        };
+        assert_eq!(codex_on.settings.provider, cataly_voice::Provider::Codex);
+        assert_eq!(codex_on.settings.voice, "cove");
+        assert_eq!(codex_on.settings.transport, cataly_voice::Transport::WebRtc);
     }
 }

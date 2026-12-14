@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Cataly documentation & website
+    url: https://cataly.dev/
+    about: Read installation guides, architecture overview, and configuration references.

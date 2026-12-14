@@ -132,14 +132,7 @@ fn discover(t: &mut Tick<'_>, listed: &[Listed], listed_closed: &HashMap<&str, b
                     .with("title", one_line(&pr.title, TITLE_MAX))
                     .with("state", &pr.state)
                     .with("author", one_line(&pr.author, 40))
-                    .with(
-                        "url",
-                        if pr.url.starts_with("https://") {
-                            &pr.url
-                        } else {
-                            "-"
-                        },
-                    ),
+                    .with("url", pr::link(Some(&pr.url))),
             );
         }
     }
@@ -165,7 +158,12 @@ fn notify(t: &mut Tick<'_>, g: &Github, notices: &[Value]) {
         if !REASONS.contains(&reason) || !g.repos.iter().any(|w| w.repo == repo) {
             continue;
         }
-        let identity = format!("{}@{}", text("/id"), text("/updated_at"));
+        let id = text("/id").trim();
+        let updated_at = text("/updated_at").trim();
+        if id.is_empty() || updated_at.is_empty() {
+            continue;
+        }
+        let identity = format!("{id}@{updated_at}");
         if t.memory.get(&identity, NOTICE).is_some() {
             continue;
         }
@@ -189,5 +187,78 @@ fn notify(t: &mut Tick<'_>, g: &Github, notices: &[Value]) {
         if at.parse::<i64>().is_ok_and(|at| t.now - at > SEEN_FOR_MS) {
             t.memory.clear(&identity, NOTICE);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NOTICE, notify, pr};
+    use crate::config::owner::{Github, Own, WatchedRepo};
+    use crate::jobs::memory::Memory;
+    use crate::jobs::owner::Tick;
+    use crate::jobs::tests::ctx_with;
+
+    #[test]
+    fn safe_https_url_trims_and_rejects_whitespace_or_control_chars() {
+        assert_eq!(
+            pr::link(Some("  https://github.com/vntrevx/Cataly/pull/1  ")),
+            "https://github.com/vntrevx/Cataly/pull/1"
+        );
+        assert_eq!(pr::link(Some("https://github.com/a b")), "-");
+        assert_eq!(pr::link(Some("https://github.com/a\nb")), "-");
+        assert_eq!(pr::link(Some("http://github.com/a")), "-");
+    }
+
+    #[test]
+    fn notify_skips_missing_or_blank_identity_fields_and_trims_valid_ones() {
+        let (ctx, _stop, _dir) =
+            ctx_with("[jobs.host]\nkind = \"pressure\"\n", "github-notify-guards");
+        let job = ctx.config().jobs.get("host").cloned().unwrap();
+        let mut t = Tick {
+            ctx: &ctx,
+            job: &job,
+            dry: false,
+            scheduled: true,
+            first: false,
+            memory: Memory::new("gh", false, Vec::new()),
+            emits: Vec::new(),
+            now: 1000,
+            soft_failure: None,
+        };
+        let cfg = Github {
+            gh: "gh".into(),
+            repos: vec![WatchedRepo {
+                repo: "vntrevx/cataly".into(),
+                authors: Vec::new(),
+            }],
+            notifications: true,
+            own: Own::default(),
+        };
+        let notices = [
+            serde_json::json!({
+                "id": "   ",
+                "updated_at": "2026-12-14T00:00:00Z",
+                "reason": "review_requested",
+                "repository": { "full_name": "vntrevx/Cataly" },
+                "subject": { "title": "bad", "type": "PullRequest" }
+            }),
+            serde_json::json!({
+                "id": "42",
+                "updated_at": "  ",
+                "reason": "review_requested",
+                "repository": { "full_name": "vntrevx/Cataly" },
+                "subject": { "title": "bad", "type": "PullRequest" }
+            }),
+            serde_json::json!({
+                "id": " 42 ",
+                "updated_at": " 2026-12-14T00:00:00Z ",
+                "reason": "review_requested",
+                "repository": { "full_name": "vntrevx/Cataly" },
+                "subject": { "title": "good", "type": "PullRequest" }
+            }),
+        ];
+        notify(&mut t, &cfg, &notices);
+        assert_eq!(t.emits.len(), 1);
+        assert!(t.memory.get("42@2026-12-14T00:00:00Z", NOTICE).is_some());
     }
 }

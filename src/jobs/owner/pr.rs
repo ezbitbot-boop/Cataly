@@ -85,11 +85,36 @@ pub(super) struct Visit<'a> {
 
 /// `owner/name#N` for a PR reference or a GitHub PR URL (WS req. 40); owner and name lower case.
 pub(crate) fn parse_ref(text: &str) -> Option<String> {
+    const PREFIX: &str = "https://github.com/";
     let text = text.trim();
-    let (repo, number) = if let Some(rest) = text.strip_prefix("https://github.com/") {
-        let mut parts = rest.trim_end_matches('/').split('/');
+    if text.contains(char::is_whitespace) || text.contains(crate::jobs::event::blanked) {
+        return None;
+    }
+    let (repo, number) = if let Some((_, rest)) = text
+        .split_at_checked(PREFIX.len())
+        .filter(|(prefix, _)| prefix.eq_ignore_ascii_case(PREFIX))
+    {
+        let rest = rest
+            .split(['?', '#'])
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches('/');
+        let mut parts = rest.split('/');
         let (owner, name, kind, n) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
-        if kind != "pull" || parts.next().is_some() {
+        let valid_tail = match parts.next() {
+            None => true,
+            Some("files" | "checks" | "changes" | "conflicts") => parts.next().is_none(),
+            Some("commits") => match parts.next() {
+                None => true,
+                Some(sha) => {
+                    (7..=40).contains(&sha.len())
+                        && sha.bytes().all(|b| b.is_ascii_hexdigit())
+                        && parts.next().is_none()
+                }
+            },
+            Some(_) => false,
+        };
+        if kind != "pull" || !valid_tail {
             return None;
         }
         (format!("{owner}/{name}"), n)
@@ -97,15 +122,17 @@ pub(crate) fn parse_ref(text: &str) -> Option<String> {
         let (repo, n) = text.split_once('#')?;
         (repo.to_string(), n)
     };
+    if !number.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let n: u64 = number.parse().ok().filter(|n| *n > 0)?;
     let (owner, name) = repo.split_once('/')?;
     let ok = |p: &str| {
-        !p.is_empty()
+        !matches!(p, "" | "." | "..")
             && p.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
     };
-    (ok(owner) && ok(name) && !name.contains('/'))
-        .then(|| format!("{}#{n}", repo.to_ascii_lowercase()))
+    (ok(owner) && ok(name)).then(|| format!("{}#{n}", repo.to_ascii_lowercase()))
 }
 
 /// GitHub text is untrusted: one line, no control or direction characters, cut.
@@ -113,11 +140,15 @@ fn clean(text: &str) -> String {
     one_line(text.trim(), EXCERPT)
 }
 
-/// Links are shown only when they are https and contain no spaces.
-fn link(url: Option<&str>) -> String {
-    url.filter(|u| u.starts_with("https://") && !u.contains(char::is_whitespace))
+/// Discovery and feedback show only HTTPS links without spaces or invisible controls.
+pub(super) fn link(url: Option<&str>) -> &str {
+    url.map(str::trim)
+        .filter(|u| {
+            u.starts_with("https://")
+                && !u.contains(char::is_whitespace)
+                && !u.contains(crate::jobs::event::blanked)
+        })
         .unwrap_or("-")
-        .to_string()
 }
 
 pub(super) struct Gh<'t, 'a> {
@@ -691,8 +722,31 @@ mod tests {
             parse_ref("https://github.com/Me/Tool/pull/7").as_deref(),
             Some("me/tool#7")
         );
+        for url in [
+            "https://github.com/Me/Tool/pull/7/files",
+            "https://github.com/Me/Tool/pull/7/commits",
+            "https://github.com/Me/Tool/pull/7/commits/a1b2c3d",
+            "https://github.com/Me/Tool/pull/7/checks",
+            "https://github.com/Me/Tool/pull/7/changes",
+            "https://github.com/Me/Tool/pull/7/conflicts",
+            "https://github.com/Me/Tool/pull/7#discussion_r99",
+            "https://github.com/Me/Tool/pull/7/files?diff=split#r1",
+            "https://GitHub.com/Me/Tool/pull/7/",
+        ] {
+            assert_eq!(parse_ref(url).as_deref(), Some("me/tool#7"), "{url}");
+        }
         assert_eq!(parse_ref("https://github.com/Me/Tool/issues/7"), None);
-        for bad in ["tool#1", "me/tool#0", "me/tool#x", "me/to ol#1", "a/b/c#1"] {
+        for bad in [
+            "tool#1",
+            "me/tool#0",
+            "me/tool#x",
+            "me/to ol#1",
+            "a/b/c#1",
+            "https://github.com/Me/Tool/pull/7/unknown",
+            "https://github.com/Me/Tool/pull/7/files/extra",
+            "https://github.com/Me/Tool/pull/7/commits/not-hex",
+            "https://github.com/Me/Tool/pull/7/commits/abc",
+        ] {
             assert_eq!(parse_ref(bad), None, "{bad}");
         }
         assert_eq!(link(Some("https://x/y")), "https://x/y");

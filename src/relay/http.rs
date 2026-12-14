@@ -11,7 +11,7 @@
 //! Once an attempt may have taken effect, the call ends done or uncertain, never rejected. Errors
 //! never carry the URL or headers, so tokens cannot leak into logs.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -203,10 +203,21 @@ impl Base {
         let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
         let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
             let (h, tail) = v6.split_once(']').ok_or("bad IPv6 host")?;
-            (h.to_string(), tail.strip_prefix(':'))
+            if h.parse::<Ipv6Addr>().is_err() {
+                return Err("bad IPv6 host".into());
+            }
+            let port = match tail {
+                "" => None,
+                _ => Some(tail.strip_prefix(':').ok_or("bad IPv6 host")?),
+            };
+            (h.to_string(), port)
         } else {
+            if authority.contains(['[', ']']) {
+                return Err("bad host".into());
+            }
             match authority.rsplit_once(':') {
-                Some((h, p)) => (h.to_string(), Some(p)),
+                Some((h, p)) if !h.contains(':') => (h.to_string(), Some(p)),
+                Some(_) => return Err("IPv6 host must use brackets".into()),
                 None => (authority.to_string(), None),
             }
         };
@@ -214,7 +225,11 @@ impl Base {
             return Err("the URL has no host".into());
         }
         let port = match port {
-            Some(p) => p.parse::<u16>().map_err(|_| "bad port".to_string())?,
+            Some(raw) => raw
+                .parse::<u16>()
+                .ok()
+                .filter(|port| *port > 0 && !raw.starts_with('+'))
+                .ok_or("bad port")?,
             None if tls => 443,
             None => 80,
         };
@@ -858,6 +873,13 @@ pub(crate) mod tests {
             "https://discord.com/#f",
             "ftp://x",
             "https://:80",
+            "http://[::1]evil.com/x",
+            "https://[::1]extra",
+            "https://[localhost]:443",
+            "https://bad]host/path",
+            "https://::1/path",
+            "http://::1:8080/path",
+            "https://discord.com:0/api",
         ] {
             assert!(Base::parse(bad).is_err(), "{bad}");
         }

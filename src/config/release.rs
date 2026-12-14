@@ -1,5 +1,6 @@
 //! `[update]` (IR-21, IR-22: the daily release notice).
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use super::{ConfigError, LOG_DESTINATION, Language, Section};
@@ -126,9 +127,20 @@ pub(super) fn parse(
             }
         }
         if let Some(names) = u.strings(errors, "destinations") {
+            let mut seen = HashSet::new();
+            let mut destinations = Vec::new();
+            for name in names.iter().map(|name| name.trim()) {
+                if name == LOG_DESTINATION || !seen.insert(name) {
+                    continue;
+                }
+                if name.is_empty() {
+                    errors.push(u.error("destinations", "destination name cannot be empty"));
+                } else {
+                    destinations.push(name.to_string());
+                }
+            }
             // Names are checked against `[destinations]` once that table is read.
-            update.destinations =
-                Some(names.into_iter().filter(|n| n != LOG_DESTINATION).collect());
+            update.destinations = Some(destinations);
         }
         u.finish(errors);
     }
@@ -149,5 +161,18 @@ mod tests {
         .unwrap();
         assert!(!c.update.check);
         assert!(config::parse("[update]\napi_base = \"https://api.github.com\"\n").is_err());
+        let dedup = config::parse(
+            "[destinations.ops]\nkind = \"discord\"\nchannel = \"100000000000000012\"\n\
+             [update]\ndestinations = [\" ops \", \"ops\", \"log\"]\n",
+        )
+        .unwrap();
+        assert_eq!(dedup.update.destinations, Some(vec!["ops".to_string()]));
+        let empty = config::parse("[update]\ndestinations = [\"   \"]\n").unwrap_err();
+        assert!(
+            empty
+                .iter()
+                .any(|e| e.path == "update.destinations" && e.message.contains("empty")),
+            "{empty:?}"
+        );
     }
 }

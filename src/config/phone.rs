@@ -262,9 +262,22 @@ pub(crate) fn e164(text: &str) -> bool {
         && !digits.starts_with('0')
 }
 
+fn clean_line(text: &str) -> bool {
+    !text.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            )
+    })
+}
+
 /// A model or voice name: 1 to 100 letters, digits, `.`, `-`, `_` or `/`.
 fn valid_name(text: &str) -> bool {
     (1..=100).contains(&text.len())
+        && !text
+            .split('/')
+            .any(|p| p.is_empty() || matches!(p, "." | ".."))
         && text
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'/'))
@@ -422,7 +435,7 @@ fn read(errors: &mut Vec<ConfigError>, s: &mut Section<'_>, out: &mut PhoneSetti
         out.keep_days = u32::try_from(n).unwrap_or(defaults::KEEP_DAYS);
     }
     if let Some(program) = s.string(errors, "cloudflared") {
-        if program.is_empty() {
+        if program.trim().is_empty() || !clean_line(program) {
             errors.push(s.error("cloudflared", "expected the program's name or path"));
         } else {
             out.cloudflared = program.to_string();
@@ -469,21 +482,25 @@ fn read(errors: &mut Vec<ConfigError>, s: &mut Section<'_>, out: &mut PhoneSetti
     for key in ["call_for", "skip_for"] {
         if let Some(list) = s.strings(errors, key) {
             if list.len() > 20
-                || list
-                    .iter()
-                    .any(|l| l.trim().is_empty() || l.chars().count() > 300)
+                || list.iter().any(|l| {
+                    let t = l.trim();
+                    t.is_empty() || t.chars().count() > 300 || !clean_line(t)
+                })
             {
                 errors.push(s.error(key, "expected at most 20 lines of 1 to 300 characters"));
-            } else if key == "call_for" {
-                out.call_for = list;
             } else {
-                out.skip_for = list;
+                let cleaned: Vec<String> = list.into_iter().map(|l| l.trim().to_string()).collect();
+                if key == "call_for" {
+                    out.call_for = cleaned;
+                } else {
+                    out.skip_for = cleaned;
+                }
             }
         }
     }
     if let Some(name) = s.string(errors, "name") {
         let name = name.trim();
-        if (1..=40).contains(&name.chars().count()) && !name.contains(['\n', '"']) {
+        if (1..=40).contains(&name.chars().count()) && !name.contains('"') && clean_line(name) {
             out.name = Some(name.to_string());
         } else {
             errors.push(s.error("name", "expected 1 to 40 characters on one line"));
@@ -551,5 +568,32 @@ mod tests {
         let kat = phone("[phone]\nprovider = \"koreaaitel\"\ninbound = true\n");
         assert!(kat.refused.is_empty(), "{:?}", kat.refused);
         assert!(kat.settings.inbound);
+    }
+
+    #[test]
+    fn single_line_and_non_blank_phone_settings() {
+        for (snippet, path) in [
+            ("name = \"a\\rb\"\n", "phone.name"),
+            ("name = \"a\\u202Eb\"\n", "phone.name"),
+            ("call_for = [\"ok\\ninjected\"]\n", "phone.call_for"),
+            ("skip_for = [\"  \"]\n", "phone.skip_for"),
+            ("cloudflared = \"   \"\n", "phone.cloudflared"),
+            ("voice = \"../bad\"\n", "phone.voice"),
+            ("speech_model = \"/bad\"\n", "phone.speech_model"),
+            ("answer_model = \"bad/\"\n", "phone.answer_model"),
+        ] {
+            let p = phone(&format!("[phone]\n{snippet}"));
+            assert!(
+                p.refused.iter().any(|e| e.path == path),
+                "{snippet}: {:?}",
+                p.refused
+            );
+        }
+        let ok = phone(
+            "[phone]\ncall_for = [\"  urgent deploy  \"]\ncloudflared = \"  cloudflared  \"\n",
+        );
+        assert!(ok.refused.is_empty(), "{:?}", ok.refused);
+        assert_eq!(ok.settings.call_for, ["urgent deploy"]);
+        assert_eq!(ok.settings.cloudflared, "  cloudflared  ");
     }
 }

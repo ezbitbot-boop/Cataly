@@ -34,7 +34,8 @@ const NAME_TAIL: &str = ". Introduce yourself by it; the product is still Cataly
 /// Sets the lead's name and/or personality text on the owner's word `word`.
 pub(crate) async fn set(hub: &Hub, word: &Word, input: &Value) -> Result<String, String> {
     let name = p::NAME
-        .text(input)
+        .raw(input)
+        .and_then(Value::as_str)
         .map(|n| check_name(n, word))
         .transpose()?;
     let text = p::TEXT
@@ -88,10 +89,17 @@ pub(crate) async fn set(hub: &Hub, word: &Word, input: &Value) -> Result<String,
 
 /// A name of one line the owner's own words contain.
 fn check_name<'a>(name: &'a str, word: &Word) -> Result<&'a str, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("name must not be empty".into());
+    }
     if name.chars().count() > NAME_MAX || name.contains(['\n', '\r']) {
         return Err(format!(
             "name must be one line of at most {NAME_MAX} characters"
         ));
+    }
+    if name.chars().any(char::is_control) {
+        return Err("name must not contain control characters".into());
     }
     if marks(name) {
         return Err("name must not contain <!-- or -->".into());
@@ -397,6 +405,22 @@ mod tests {
             let said = word(&format!("be like this: {bad}"));
             assert!(check_text(bad, &said).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn check_name_trims_whitespace_and_rejects_empty_or_control_chars() {
+        let owner = word("From now on call yourself Mimi, please");
+        assert_eq!(check_name("  Mimi  ", &owner), Ok("Mimi"));
+        assert_eq!(
+            check_name("", &owner).unwrap_err(),
+            "name must not be empty"
+        );
+        assert_eq!(
+            check_name("   \t  ", &owner).unwrap_err(),
+            "name must not be empty"
+        );
+        let ctrl = word("Call yourself Mi\u{0007}mi, please");
+        assert!(check_name("Mi\u{0007}mi", &ctrl).is_err());
     }
 
     /// The personality text is words the owner's message holds, verbatim: a paraphrase, an addition

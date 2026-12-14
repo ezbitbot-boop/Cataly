@@ -547,6 +547,53 @@ impl Decisions {
             .map(|d| d.len())
     }
 
+    /// One-line summary when the decisions board has damaged/held records or open decisions whose
+    /// Discord post has stayed unposted, in doubt, or stale past [`RETRY_MS`].
+    pub(crate) async fn health_warning(
+        store: &Store,
+        now: i64,
+    ) -> Result<Option<String>, crate::store::StoreError> {
+        let docs = store.read(|r| r.coord_all(DECISION)).await?;
+        let mut issues = Vec::new();
+        for doc in docs {
+            let Ok(d) = serde_json::from_str::<Decision>(&doc.body) else {
+                issues.push(format!("{}: damaged record", doc.id));
+                continue;
+            };
+            if d.unverified_post() {
+                issues.push(format!("{}: held pre-release post", d.key));
+                continue;
+            }
+            if d.doubt || d.posted.is_none() || d.stale {
+                // Every failed create rewrites the record and tried_ms. Only a change to
+                // what Discord should show starts a new grace period.
+                let changed = d.replied_ms.unwrap_or(d.asked_ms);
+                if now.saturating_sub(changed) > RETRY_MS {
+                    let state = if d.doubt {
+                        "post in doubt"
+                    } else if d.posted.is_none() {
+                        "not posted"
+                    } else {
+                        "message not updated"
+                    };
+                    issues.push(format!("{}: {state}", d.key));
+                }
+            }
+        }
+        if issues.is_empty() {
+            return Ok(None);
+        }
+        let count = issues.len();
+        let mut shown = issues.into_iter().take(3).collect::<Vec<_>>().join(", ");
+        if count > 3 {
+            shown.push_str(", ...");
+        }
+        let plural = if count == 1 { "" } else { "s" };
+        Ok(Some(format!(
+            "{count} open decision{plural} not up to date on Discord ({shown})"
+        )))
+    }
+
     /// `decisions`, `decision.open` and `decision.close`.
     pub(crate) async fn op(&self, op: &str, input: &Value) -> Result<String, String> {
         match op {
@@ -1317,6 +1364,111 @@ mod tests {
         assert!(
             refused.contains("reads as a secret") && !refused.contains(&token),
             "{refused}"
+        );
+    }
+
+    #[tokio::test]
+    async fn health_warning_surfaces_stuck_and_clears_on_post() {
+        let (store, _h, _dir) = crate::store::tests::open_temp("decisions-health-warning");
+        let base_now = crate::sys::now_ms();
+        assert_eq!(
+            Decisions::health_warning(&store, base_now).await.unwrap(),
+            None
+        );
+
+        let put = |key: &str, body: String| {
+            let store = &store;
+            let key = key.to_string();
+            async move {
+                store
+                    .coord(CoordWrite::Put {
+                        kind: DECISION.into(),
+                        id: key,
+                        doc: body,
+                        expect: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+        };
+
+        let mut d = decision();
+        d.asked_ms = base_now;
+        d.tried_ms = base_now;
+        put(&d.key, serde_json::to_string(&d).unwrap()).await;
+
+        // Within retry grace window: silent.
+        assert_eq!(
+            Decisions::health_warning(&store, base_now + 10_000)
+                .await
+                .unwrap(),
+            None
+        );
+        // Overdue unposted.
+        let unposted = Decisions::health_warning(&store, base_now + 120_000)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(unposted.contains("db-choice: not posted"), "{unposted}");
+
+        // Retrying an overdue post must not restart the grace period.
+        d.doubt = true;
+        d.tried_ms = base_now + 119_000;
+        put(&d.key, serde_json::to_string(&d).unwrap()).await;
+        let doubt = Decisions::health_warning(&store, base_now + 120_000)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(doubt.contains("db-choice: post in doubt"), "{doubt}");
+
+        // Posted & stale -> message not updated.
+        d.doubt = false;
+        d.posted = Some("100000000000000099".into());
+        d.stale = true;
+        put(&d.key, serde_json::to_string(&d).unwrap()).await;
+        let stale = Decisions::health_warning(&store, base_now + 120_000)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stale.contains("db-choice: message not updated"), "{stale}");
+
+        // Multiple (>3) overdue items truncate cleanly.
+        for idx in 1..=3 {
+            let extra = Decision {
+                key: format!("extra-{idx}"),
+                asked_ms: base_now,
+                tried_ms: base_now,
+                ..decision()
+            };
+            put(&extra.key, serde_json::to_string(&extra).unwrap()).await;
+        }
+        let many = Decisions::health_warning(&store, base_now + 120_000)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            many.starts_with("4 open decisions not up to date on Discord")
+                && many.ends_with(", ...)"),
+            "{many}"
+        );
+
+        // Remove extras and mark main decision synced -> clears completely.
+        for idx in 1..=3 {
+            store
+                .coord(CoordWrite::Delete {
+                    kind: DECISION.into(),
+                    id: format!("extra-{idx}"),
+                })
+                .await
+                .unwrap();
+        }
+        d.stale = false;
+        put(&d.key, serde_json::to_string(&d).unwrap()).await;
+        assert_eq!(
+            Decisions::health_warning(&store, base_now + 120_000)
+                .await
+                .unwrap(),
+            None
         );
     }
 }

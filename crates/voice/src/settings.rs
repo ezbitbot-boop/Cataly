@@ -200,7 +200,7 @@ pub mod defaults {
 /// writes where the config names none, and what the gated live test runs with unless told
 /// otherwise. The prices only feed the spending cap's estimate; the owner checks them against
 /// the provider's current price list, since the cap is only as good as they are. The top level
-/// holds `OpenAI`'s values, [`gemini`] Gemini's.
+/// holds `OpenAI`'s values, [`gemini`](starting::gemini) Gemini's.
 pub mod starting {
     use super::Prices;
     /// Realtime speech model.

@@ -17,10 +17,14 @@ const UPLOAD_TIMEOUT: Duration = Duration::from_secs(150);
 
 pub(super) fn text(v: &Value, key: &str) -> String {
     match v.get(key) {
-        Some(Value::String(s)) => s.clone(),
+        Some(Value::String(s)) => clean_line(s),
         Some(Value::Null) | None => "-".into(),
         Some(other) => other.to_string(),
     }
+}
+
+fn clean_line(s: &str) -> String {
+    s.replace(char::is_control, " ")
 }
 
 /// A session's todo progress and context use, as OMP last reported them (`todos 2/5 (Write the
@@ -30,9 +34,7 @@ pub(super) fn progress_text(progress: &Value) -> Option<String> {
         let current = t
             .get("current")
             .and_then(Value::as_str)
-            .map_or_else(String::new, |c| {
-                format!(" ({})", c.replace(char::is_control, " "))
-            });
+            .map_or_else(String::new, |c| format!(" ({})", clean_line(c)));
         format!("todos {}/{}{current}", text(t, "done"), text(t, "total"))
     });
     let context = progress
@@ -46,6 +48,13 @@ pub(super) fn progress_text(progress: &Value) -> Option<String> {
 }
 
 pub(super) fn print_view(v: &Value) {
+    for line in view_lines(v) {
+        out::line(&line);
+    }
+}
+
+fn view_lines(v: &Value) -> Vec<String> {
+    let mut lines = Vec::new();
     let held = v.get("phase").and_then(Value::as_str) == Some("held");
     let reason = v
         .get("reason")
@@ -59,17 +68,17 @@ pub(super) fn print_view(v: &Value) {
             } else {
                 r
             };
-            format!(" ({r})")
+            format!(" ({})", clean_line(r))
         });
     match v.get("asleep").filter(|a| a.is_object()) {
-        Some(a) => out::line(&format!(
+        Some(a) => lines.push(format!(
             "Cataly   asleep since {}, session {}; it wakes when a message needs it",
             a.get("since_ms")
                 .and_then(Value::as_i64)
                 .map_or_else(|| "-".into(), crate::jobs::instant_text),
             text(a, "session_id")
         )),
-        None => out::line(&format!("Cataly   {}{reason}", text(v, "phase"))),
+        None => lines.push(format!("Cataly   {}{reason}", text(v, "phase"))),
     }
     if let Some(s) = v.get("session").filter(|s| s.is_object()) {
         // On a fallback the configured model leads, then the fallback and its cause.
@@ -93,7 +102,7 @@ pub(super) fn print_view(v: &Value) {
             }
             None => text(s, "model"),
         };
-        out::line(&format!(
+        lines.push(format!(
             "session  {} {} on {model}, status {}",
             text(s, "session_id"),
             text(s, "session_file"),
@@ -105,15 +114,16 @@ pub(super) fn print_view(v: &Value) {
             } else {
                 "back at its next turn"
             };
-            out::line(&format!("fallback {}; {back}", text(f, "reason")));
+            lines.push(format!("fallback {}; {back}", text(f, "reason")));
         }
         if let Some(q) = s.get("quota_blocked").and_then(Value::as_str) {
-            out::line(&format!("quota    blocked: {q}"));
+            lines.push(format!("quota    blocked: {}", clean_line(q)));
         }
         if s.get("background_pending") == Some(&Value::Bool(true)) {
-            out::line(
+            lines.push(
                 "background  a job the interrupted turn started still runs; stop, update, \
-                 sleep and close wait for OMP to settle",
+                 sleep and close wait for OMP to settle"
+                    .into(),
             );
         }
         let dialogs = s
@@ -121,31 +131,32 @@ pub(super) fn print_view(v: &Value) {
             .and_then(Value::as_array)
             .map_or(0, Vec::len);
         if dialogs > 0 {
-            out::line(&format!("dialogs  {dialogs} pending"));
+            lines.push(format!("dialogs  {dialogs} pending"));
         }
         if let Some(progress) = s.get("progress").and_then(progress_text) {
-            out::line(&format!("progress {progress}"));
+            lines.push(format!("progress {progress}"));
         }
     }
     if let Some(reports) = v.get("tools").and_then(Value::as_array) {
         for report in reports {
             if let Ok(report) = crate::proto::ToolCapabilities::deserialize(report) {
-                print_tools(&report);
+                lines.push(tools_line(&report));
             }
         }
     }
-    out::line(&format!(
+    lines.push(format!(
         "inbox    {} waiting, {} notes for the next wake, {} sent, {} in doubt",
         text(v, "waiting"),
         text(v, "notes"),
         text(v, "sent"),
         text(v, "in_doubt")
     ));
-    print_startup(v);
+    startup_lines(v, &mut lines);
+    lines
 }
 
 /// The model recovery or check, startup evidence and, while held, what the owner was told.
-fn print_startup(v: &Value) {
+fn startup_lines(v: &Value, lines: &mut Vec<String>) {
     if let Some(reason) = v
         .get("session")
         .and_then(|s| s.get("reason"))
@@ -154,10 +165,13 @@ fn print_startup(v: &Value) {
             .split_whitespace()
             .any(|word| crate::host::model::Recovery::parse(word).is_some())
     {
-        out::line(&format!("model    {reason}"));
-        out::line("         Use: cataly chat model <recovery-selector>");
+        lines.push(format!("model    {}", clean_line(reason)));
+        lines.push("         Use: cataly chat model <recovery-selector>".into());
     } else if let Some(check) = v.get("model_check").and_then(Value::as_str) {
-        out::line(&format!("model    check: {check}; it keeps working"));
+        lines.push(format!(
+            "model    check: {}; it keeps working",
+            clean_line(check)
+        ));
     }
     for line in v
         .get("startup")
@@ -166,21 +180,25 @@ fn print_startup(v: &Value) {
         .flatten()
         .filter_map(Value::as_str)
     {
-        out::line(line);
+        lines.push(clean_line(line));
     }
     if let Some(notice) = v.get("notice").and_then(Value::as_str) {
-        out::line("");
+        lines.push(String::new());
         for line in notice.lines() {
-            out::line(line);
+            lines.push(clean_line(line));
         }
     }
 }
 
-/// The same session inventory line in both `status` and `chat status`.
-pub(super) fn print_tools(report: &crate::proto::ToolCapabilities) {
+fn tools_line(report: &crate::proto::ToolCapabilities) -> String {
     let names = report.nonstock.join(", ");
     let names = if names.is_empty() { "none" } else { &names };
-    out::line(&format!("tools    {}: non-stock {names}", report.session));
+    clean_line(&format!("tools    {}: non-stock {names}", report.session))
+}
+
+/// The same session inventory line in both `status` and `chat status`.
+pub(super) fn print_tools(report: &crate::proto::ToolCapabilities) {
+    out::line(&tools_line(report));
 }
 
 fn simple(hub: &mut Client, name: &str, params: Value, as_json: bool) -> Result<(), Failure> {
@@ -199,42 +217,49 @@ fn simple(hub: &mut Client, name: &str, params: Value, as_json: bool) -> Result<
 }
 
 pub(super) fn print_relay(relay: &str, v: &Value) {
-    let h = v.get("health").cloned().unwrap_or(Value::Null);
+    for line in relay_lines(relay, v) {
+        out::line(&line);
+    }
+}
+
+fn relay_lines(relay: &str, v: &Value) -> Vec<String> {
+    let mut lines = Vec::new();
+    let h = v.get("health").unwrap_or(&Value::Null);
     let reason = h
         .get("reason")
         .and_then(Value::as_str)
-        .map_or_else(String::new, |r| format!(" ({r})"));
-    out::line(&format!(
+        .map_or_else(String::new, |r| format!(" ({})", clean_line(r)));
+    lines.push(format!(
         "{relay:<8} {}{reason}, {}",
-        text(&h, "state"),
+        text(h, "state"),
         if v.get("healthy") == Some(&Value::Bool(true)) {
             "healthy"
         } else {
             "not healthy"
         }
     ));
-    out::line(&format!(
+    lines.push(format!(
         "bot      {} for owner {}, buttons {}",
-        text(&h, "bot"),
-        text(&h, "owner"),
+        text(h, "bot"),
+        text(h, "owner"),
         if h.get("buttons") == Some(&Value::Bool(true)) {
             "on"
         } else {
             "off"
         }
     ));
-    let c = v.get("counts").cloned().unwrap_or(Value::Null);
-    out::line(&format!(
+    let c = v.get("counts").unwrap_or(&Value::Null);
+    lines.push(format!(
         "rooms    {} watched, {} followed threads, {} held",
-        text(&c, "rooms"),
-        text(&h, "followed_threads"),
-        text(&c, "held")
+        text(c, "rooms"),
+        text(h, "followed_threads"),
+        text(c, "held")
     ));
-    out::line(&format!(
+    lines.push(format!(
         "queue    {} waiting, {} answers to post, {} owed replies open",
-        text(&c, "queued"),
-        text(&c, "answers_waiting"),
-        text(&c, "owed_open")
+        text(c, "queued"),
+        text(c, "answers_waiting"),
+        text(c, "owed_open")
     ));
     for held in v
         .get("held")
@@ -242,7 +267,7 @@ pub(super) fn print_relay(relay: &str, v: &Value) {
         .into_iter()
         .flatten()
     {
-        out::line(&format!(
+        lines.push(format!(
             "held     room {}: {}",
             text(held, "room"),
             text(held, "reason")
@@ -250,7 +275,7 @@ pub(super) fn print_relay(relay: &str, v: &Value) {
     }
     if let Some(lag) = v.get("receive_lag").filter(|l| !l.is_null()) {
         let ms = |k: &str| lag.get(k).and_then(Value::as_u64).unwrap_or(0) / 1000;
-        out::line(&format!(
+        lines.push(format!(
             "lag      p50 {} ms, p90 {} ms, p99 {} ms, max {} ms ({} readings)",
             ms("p50_us"),
             ms("p90_us"),
@@ -260,8 +285,9 @@ pub(super) fn print_relay(relay: &str, v: &Value) {
         ));
     }
     if let Some(e) = h.get("last_error").and_then(Value::as_str) {
-        out::line(&format!("last     {e}"));
+        lines.push(format!("last     {}", clean_line(e)));
     }
+    lines
 }
 
 /// `discord`, `telegram` and `slack` verbs; `None` for anything else.
@@ -307,6 +333,19 @@ pub(super) fn relay_verbs(
     Some(result)
 }
 
+fn parse_after(raw: Option<&str>) -> Result<u64, Failure> {
+    raw.map_or(Ok(0), |a| a.trim().parse::<u64>())
+        .map_err(|_| Failure::Usage("--after takes a sequence number".into()))
+}
+
+fn model_arg(raw: &str) -> Result<&str, Failure> {
+    let model = raw.trim();
+    if model.is_empty() {
+        return Err(Failure::Usage("expected a model name".into()));
+    }
+    Ok(model)
+}
+
 /// `chat` verbs; `None` for anything else.
 pub(super) fn verbs(p: &Parsed, hub: &mut Client, as_json: bool) -> Option<Result<(), Failure>> {
     let arg = |n: usize| p.args.get(n).cloned().unwrap_or_default();
@@ -350,7 +389,10 @@ pub(super) fn verbs(p: &Parsed, hub: &mut Client, as_json: bool) -> Option<Resul
                 })
             }),
         ["chat", "interrupt"] => simple(hub, method::LEAD_INTERRUPT, json!({}), as_json),
-        ["chat", "model"] => simple(hub, method::LEAD_MODEL, json!({ "model": arg(0) }), as_json),
+        ["chat", "model"] => match model_arg(&arg(0)) {
+            Ok(model) => simple(hub, method::LEAD_MODEL, json!({ "model": model }), as_json),
+            Err(e) => Err(e),
+        },
         ["chat", "accept-model"] => simple(hub, method::LEAD_ACCEPT_MODEL, json!({}), as_json),
         ["chat", "answer"] => match serde_json::from_str::<Value>(&arg(1)) {
             Ok(answer) => simple(
@@ -361,34 +403,31 @@ pub(super) fn verbs(p: &Parsed, hub: &mut Client, as_json: bool) -> Option<Resul
             ),
             Err(e) => Err(Failure::Usage(format!("the answer is not JSON: {e}"))),
         },
-        ["chat", "events"] => {
-            let after = p.value("--after").map_or(Ok(0), str::parse::<u64>);
-            match after {
-                Ok(after) => hub
-                    .call(method::LEAD_EVENTS, json!({ "after": after }), CALL_TIMEOUT)
-                    .map_err(Failure::from)
-                    .and_then(|v| {
-                        show(v, as_json, |v: Value| {
-                            if v.get("missed") == Some(&Value::Bool(true)) {
-                                out::line("(older events were missed)");
-                            }
-                            for e in v
-                                .get("events")
-                                .and_then(Value::as_array)
-                                .into_iter()
-                                .flatten()
-                            {
-                                out::line(&format!(
-                                    "{:>5}  {}",
-                                    e.get(0).map_or_else(String::new, Value::to_string),
-                                    e.get(1).map_or_else(String::new, Value::to_string)
-                                ));
-                            }
-                        })
-                    }),
-                Err(_) => Err(Failure::Usage("--after takes a sequence number".into())),
-            }
-        }
+        ["chat", "events"] => match parse_after(p.value("--after")) {
+            Ok(after) => hub
+                .call(method::LEAD_EVENTS, json!({ "after": after }), CALL_TIMEOUT)
+                .map_err(Failure::from)
+                .and_then(|v| {
+                    show(v, as_json, |v: Value| {
+                        if v.get("missed") == Some(&Value::Bool(true)) {
+                            out::line("(older events were missed)");
+                        }
+                        for e in v
+                            .get("events")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                        {
+                            out::line(&format!(
+                                "{:>5}  {}",
+                                e.get(0).map_or_else(String::new, Value::to_string),
+                                e.get(1).map_or_else(String::new, Value::to_string)
+                            ));
+                        }
+                    })
+                }),
+            Err(e) => Err(e),
+        },
         _ => return None,
     };
     Some(result)
@@ -425,5 +464,83 @@ fn send(p: &Parsed, hub: &mut Client, as_json: bool) -> Result<(), Failure> {
             "the message could not be delivered".into(),
         )),
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn after_and_model_arguments_trim_and_reject_blank_models() {
+        assert_eq!(parse_after(Some(" 42 ")).ok(), Some(42));
+        assert_eq!(parse_after(None).ok(), Some(0));
+        assert!(matches!(parse_after(Some("   ")), Err(Failure::Usage(_))));
+        assert_eq!(model_arg("  gpt-5  ").ok(), Some("gpt-5"));
+        assert!(matches!(model_arg("   "), Err(Failure::Usage(_))));
+    }
+
+    #[test]
+    fn view_and_relay_lines_sanitize_control_characters() {
+        let view = view_lines(&json!({
+            "phase": "idle",
+            "reason": "line1\n\x1b[31mfake",
+            "waiting": 0,
+            "notes": 0,
+            "sent": 0,
+            "in_doubt": 0,
+            "model_check": "ok\r\nforged",
+            "startup": ["boot\x1b[2Jline"],
+            "session": {
+                "session_id": "s1",
+                "session_file": "f1\n\x1b[2J",
+                "status": "ready",
+                "model": "gpt-5",
+                "quota_blocked": "limit\nnewline",
+                "fallback": {
+                    "model": "gpt-4o",
+                    "limit": true,
+                    "reason": "rate\rlimit\x1b"
+                }
+            }
+        }));
+        for line in &view {
+            assert!(
+                !line.chars().any(char::is_control),
+                "control char in {line:?}"
+            );
+        }
+
+        let relay = relay_lines(
+            "discord",
+            &json!({
+                "healthy": false,
+                "health": {
+                    "state": "down",
+                    "reason": "bad\ntoken\x1b",
+                    "bot": "cataly\x1b[31m",
+                    "owner": "me",
+                    "buttons": true,
+                    "followed_threads": 0,
+                    "last_error": "boom\r\nline"
+                },
+                "counts": {
+                    "rooms": 1,
+                    "held": 1,
+                    "queued": 0,
+                    "answers_waiting": 0,
+                    "owed_open": 0
+                },
+                "held": [
+                    { "room": "r1", "reason": "wait\n\x1b" }
+                ]
+            }),
+        );
+        for line in &relay {
+            assert!(
+                !line.chars().any(char::is_control),
+                "control char in {line:?}"
+            );
+        }
     }
 }

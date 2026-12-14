@@ -73,15 +73,18 @@ pub(super) fn parse(
     else {
         return;
     };
-    if let Some(m) = s.string(errors, "model") {
+    if let Some(m) = s.string(errors, "model").map(str::trim) {
         if model_selector(m) {
             lanes.model = Some(m.to_string());
         } else {
             errors.push(s.error("model", "expected provider/id"));
         }
     }
-    if let Some(cwd) = s.string(errors, "cwd") {
-        if std::path::Path::new(cwd).is_absolute() {
+    if let Some(raw) = s.string(errors, "cwd") {
+        let cwd = raw.trim();
+        if raw.chars().any(char::is_control) {
+            errors.push(s.error("cwd", "must not contain control characters"));
+        } else if std::path::Path::new(cwd).is_absolute() {
             lanes.cwd = Some(PathBuf::from(cwd));
         } else {
             errors.push(s.error("cwd", "must be an absolute path"));
@@ -198,6 +201,33 @@ mod tests {
                 .iter()
                 .any(|e| e.path == "lanes.owner_alerts" && e.message == "expected true or false"),
             "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn model_and_cwd_are_trimmed_and_control_characters_refused() {
+        let abs = format!("{}/tmp/work", crate::config::tests::PATH_PREFIX);
+        let cfg = crate::config::parse(&format!("[lanes]\nmodel = \" p/m \"\ncwd = \" {abs} \"\n"))
+            .unwrap();
+        assert_eq!(cfg.lanes.model.as_deref(), Some("p/m"));
+        assert_eq!(cfg.lanes.cwd.as_deref(), Some(std::path::Path::new(&abs)));
+
+        let ctrl_input = format!("{abs}\\nevil");
+        let ctrl_err =
+            crate::config::parse(&format!("[lanes]\ncwd = \"{ctrl_input}\"\n")).unwrap_err();
+        assert!(
+            ctrl_err
+                .iter()
+                .any(|e| e.path == "lanes.cwd" && e.message.contains("control")),
+            "{ctrl_err:?}"
+        );
+
+        let blank_err = crate::config::parse("[lanes]\ncwd = \"   \"\n").unwrap_err();
+        assert!(
+            blank_err
+                .iter()
+                .any(|e| e.path == "lanes.cwd" && e.message == "must be an absolute path"),
+            "{blank_err:?}"
         );
     }
 }

@@ -45,7 +45,9 @@ fn token_like(s: &str) -> bool {
 
 impl Credentials {
     pub(crate) fn new(account_id: &str, api_key: &str) -> Result<Self, String> {
-        if !token_like(account_id) || account_id.contains('/') {
+        let account_id = account_id.trim();
+        let api_key = api_key.trim();
+        if !token_like(account_id) || account_id.contains(['/', '?', '#', '%', '@', '\\']) {
             return Err(
                 "account_id: expected the Account ID from the console (Developer, API keys)".into(),
             );
@@ -260,7 +262,7 @@ const HANDSHAKE: Duration = Duration::from_secs(10);
 async fn open(base: &Base, path: &str, key: Option<&str>) -> Result<http::WebSocket, String> {
     let io = http::connect(base.is_tls(), base.host(), base.port()).await?;
     let scheme = if base.is_tls() { "wss" } else { "ws" };
-    let url = format!("{scheme}://{}:{}{path}", base.host(), base.port());
+    let url = format!("{scheme}://{}{path}", base.authority());
     let mut request = url
         .into_client_request()
         .map_err(|e| format!("bad 한국AI통신 URL: {e}"))?;
@@ -298,31 +300,39 @@ async fn open(base: &Base, path: &str, key: Option<&str>) -> Result<http::WebSoc
 /// Whether a media host is 한국AI통신's own (formerly `ClawOps`, and its media hosts
 /// are on claw-ops.com), or the API's host.
 fn own_host(host: &str, api: &Base) -> bool {
-    host == api.host()
+    let lower = host.to_ascii_lowercase();
+    host.eq_ignore_ascii_case(api.host())
         || ["koreaaitel.com", "claw-ops.com"]
             .iter()
-            .any(|d| host == *d || host.ends_with(&format!(".{d}")))
+            .any(|d| lower == *d || lower.ends_with(&format!(".{d}")))
 }
 
 /// Opens the media WebSocket at the URL the control connection named: on 한국AI통신's own hosts
 /// (or the API's host, loopback in tests).
 async fn media(api: &Base, url: &str) -> Result<http::WebSocket, String> {
-    let (tls, rest) = if let Some(rest) = url.strip_prefix("wss://") {
-        (true, rest)
-    } else if let Some(rest) = url.strip_prefix("ws://") {
-        (false, rest)
+    let url = url.trim();
+    let Some((scheme_raw, rest)) = url.split_once("://") else {
+        return Err("한국AI통신 named a media URL that is not a WebSocket".into());
+    };
+    let tls = if scheme_raw.eq_ignore_ascii_case("wss") {
+        true
+    } else if scheme_raw.eq_ignore_ascii_case("ws") {
+        false
     } else {
         return Err("한국AI통신 named a media URL that is not a WebSocket".into());
     };
-    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
-    let host = authority.rsplit_once(':').map_or(authority, |(h, _)| h);
-    if !own_host(host, api) {
-        return Err(format!(
-            "한국AI통신 named a media host outside its own: {host}"
-        ));
+    if api.is_tls() && !tls {
+        return Err("한국AI통신 named an unencrypted media URL".into());
     }
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
     let scheme = if tls { "https" } else { "http" };
     let base = Base::parse(&format!("{scheme}://{authority}"))?;
+    if !own_host(base.host(), api) {
+        return Err(format!(
+            "한국AI통신 named a media host outside its own: {}",
+            base.host()
+        ));
+    }
     open(&base, &format!("/{path}"), None).await
 }
 
@@ -492,10 +502,64 @@ mod tests {
             ("api.claw-ops.com", true),
             ("media.koreaaitel.com", true),
             ("api.koreaaitel.com", true),
+            ("MEDIA.KoreaAiTel.com", true),
             ("claw-ops.com.example.com", false),
             ("evilkoreaaitel.com", false),
         ] {
             assert_eq!(own_host(host, &api), own, "{host}");
+        }
+    }
+
+    #[test]
+    fn credentials_trim_and_reject_url_metacharacters() {
+        let trimmed = Credentials::new(" AC1a2b3c4d ", " kat_secret_value ").unwrap();
+        assert_eq!(trimmed.account_id, "AC1a2b3c4d");
+        assert!(trimmed.file_text().contains("api_key=kat_secret_value\n"));
+        for bad in [
+            "a/b",
+            "acct?x=1",
+            "acct#frag",
+            "acct%2f..",
+            "user@acct",
+            "acct\\sub",
+        ] {
+            assert!(Credentials::new(bad, "kat_secret_value").is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn media_url_guards_tls_userinfo_and_ipv6_loopback() {
+        let https_api = Base::parse("https://api.koreaaitel.com").unwrap();
+        let Err(downgrade) = media(&https_api, "ws://media.koreaaitel.com/stream").await else {
+            panic!("plaintext ws:// must be refused for an https API");
+        };
+        assert!(
+            downgrade.contains("unencrypted"),
+            "plaintext ws:// must be refused for an https API, got: {downgrade}"
+        );
+
+        let Err(userinfo) = media(&https_api, "wss://evil.com@media.koreaaitel.com/stream").await
+        else {
+            panic!("userinfo must be refused");
+        };
+        assert!(
+            userinfo.contains("credentials"),
+            "userinfo must be refused by Base::parse before host check, got: {userinfo}"
+        );
+
+        if let Ok(listener) = tokio::net::TcpListener::bind("[::1]:0").await {
+            let port = listener.local_addr().unwrap().port();
+            let loopback_api = Base::parse(&format!("http://[::1]:{port}")).unwrap();
+            let server = tokio::spawn(async move {
+                let (conn, _) = listener.accept().await.unwrap();
+                tokio_tungstenite::accept_async(conn).await.unwrap()
+            });
+            let url = format!(" WS://[::1]:{port}/stream ");
+            let _stream = media(&loopback_api, &url).await.unwrap();
+            let _peer = tokio::time::timeout(HANDSHAKE, server)
+                .await
+                .unwrap()
+                .unwrap();
         }
     }
 }
