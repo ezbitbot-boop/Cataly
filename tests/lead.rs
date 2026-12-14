@@ -1973,6 +1973,7 @@ fn as_0_2_7_held(hub: &TestHub, file: &str) {
          DROP TRIGGER binding_forgets_promise_notices; \
          DROP TABLE posted_parts; DROP TABLE promise_notices; \
          ALTER TABLE outbox_parts DROP COLUMN newline_after; \
+         DROP TABLE model_changes; \
          PRAGMA user_version = 12;",
     )
     .unwrap();
