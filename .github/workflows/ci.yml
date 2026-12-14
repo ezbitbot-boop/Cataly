@@ -155,6 +155,7 @@ jobs:
           echo "has_smoke=$(jq -r '.include | length > 0' <<< "$smoke_matrix")" >> "$GITHUB_OUTPUT"
           build_matrix=$(echo "$matrix" | jq -c --argjson cue "$CUE" --argjson linux "$linux_runner" --argjson essentials "$essentials" '{include: [.include[] |
             if .target == "linux-x64" and $cue then . + {runs_on: $linux, test_jobs: "3", patience: 2} else . end |
+            if .target == "darwin-arm64" then . + {shard: "core"}, . + {shard: "long"} else . end |
             . + {voice: false}, (select($essentials | not) + {voice: true})]}')
           echo "$build_matrix"
           echo "build_matrix=$build_matrix" >> "$GITHUB_OUTPUT"
@@ -174,9 +175,10 @@ jobs:
   # scripts/ci-test.sh: every test target of `cargo test`, the same tests and the same build, each
   # binary started as cargo starts it, CATALY_TEST_JOBS (`test_jobs`, by default one per CPU) at
   # once. The macOS runners run them one at a time, as `cargo test` does: with several at once,
-  # tests that time the hub failed there (3 and 4 CPUs, ci/speed pull request #447).
+  # tests that time the hub failed there (3 and 4 CPUs, ci/speed pull request #447). Apple
+  # Silicon splits each feature set across two runners, not more processes on one runner.
   build:
-    name: ${{ matrix.voice && 'build with voice' || 'build' }} (${{ matrix.target }})
+    name: ${{ matrix.shard == 'long' && 'long tests' || 'build' }}${{ matrix.voice && ' with voice' || '' }} (${{ matrix.target }})
     if: github.event_name != 'schedule'
     needs: targets
     strategy:
@@ -196,14 +198,17 @@ jobs:
           target: ${{ matrix.target }}
           variant: ${{ matrix.voice && 'voice' || '' }}
       - name: Format
-        if: ${{ !matrix.voice }}
+        if: ${{ !matrix.voice && matrix.shard != 'long' }}
         run: cargo fmt --check
       - name: Clippy
+        if: matrix.shard != 'long'
         run: |
           read -ra args <<< "$FEATURES"
           cargo clippy --locked "${args[@]}" --all-targets -- -D warnings
       - name: Test
         if: runner.os != 'Windows'
+        env:
+          CATALY_TEST_SHARD: ${{ matrix.shard }}
         run: |
           read -ra args <<< "$FEATURES"
           sh scripts/ci-test.sh "${args[@]}"
@@ -221,15 +226,15 @@ jobs:
           cargo test --locked --no-fail-fast "${args[@]}"
       # The later steps run even when an earlier one failed, so one run shows every failure.
       - name: Bridge dependencies (Bun, OMP's types for the type check)
-        if: ${{ !cancelled() && !matrix.voice }}
+        if: ${{ !cancelled() && !matrix.voice && matrix.shard != 'long' }}
         working-directory: extension
         run: bun install --frozen-lockfile
       - name: Bridge tests (Bun)
-        if: ${{ !cancelled() && !matrix.voice }}
+        if: ${{ !cancelled() && !matrix.voice && matrix.shard != 'long' }}
         working-directory: extension
         run: bun test
       - name: Bridge type check (Bun)
-        if: ${{ !cancelled() && !matrix.voice }}
+        if: ${{ !cancelled() && !matrix.voice && matrix.shard != 'long' }}
         working-directory: extension
         run: bun run typecheck
 

@@ -69,9 +69,11 @@ Cargo cache per OS, CPU, target and `Cargo.lock`, and Bun with its cache per `ex
 
 - `build (<target>)`: the format check, clippy and the tests without voice, the Bun tests and
   type check of the extension. `build with voice (<target>)`, beside it: clippy and the tests of
-  the workspace with voice. The tests run through `scripts/ci-test.sh`: one build, then each test
-  target as its own `cargo test`, one per CPU at once on GitHub's Linux runners, three at once on
-  the self-hosted runners below (which share one machine) and one at a time on macOS.
+  the workspace with voice. `scripts/ci-test.sh` runs one test target per CPU at once on GitHub's
+  Linux runners, three at once on the self-hosted runners below (which share one machine) and
+  one at a time per macOS runner. On Apple Silicon, `long tests (darwin-arm64)` and
+  `long tests with voice (darwin-arm64)` run `lanes`, `workers` and `install` on separate
+  runners alongside the corresponding build jobs. Both are required for release.
 - `release build (<target>)`: both release builds, binary size and idle memory, beside `build`.
 - `cargo deny`: advisories, bans, licences and sources (cargo-deny 0.22.1, checked against its
   published SHA-256), then `scripts/dependency-count.sh`: the packages the default and the voice

@@ -68,7 +68,12 @@ fn main_run(status: &str, conclusion: Option<&str>) -> Value {
 
 fn full_jobs() -> Vec<Value> {
     let passed = |name: &str| json!({"name": name, "conclusion": "success"});
-    let mut jobs = vec![passed("targets"), passed("cargo deny")];
+    let mut jobs = vec![
+        passed("targets"),
+        passed("cargo deny"),
+        passed("long tests (darwin-arm64)"),
+        passed("long tests with voice (darwin-arm64)"),
+    ];
     for target in [
         "linux-x64",
         "linux-arm64",
