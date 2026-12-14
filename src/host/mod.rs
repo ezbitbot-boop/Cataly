@@ -645,6 +645,29 @@ pub(crate) trait Control: Send + Sync + 'static {
         selector: &str,
         target: Option<model::ChangeTarget<'_>>,
     ) -> impl Future<Output = Result<model::Resolution, String>> + Send;
+    /// Only an interrupted switch, not a startup model warning, needs recovery.
+    fn model_recovery(&self) -> Option<model::Recovery> {
+        None
+    }
+    fn persist_model(&self, selector: &str) -> Result<bool, String> {
+        match model::Recovery::parse(selector) {
+            None if selector.starts_with("recover:") => {
+                Err("invalid model recovery selection".into())
+            }
+            None => Ok(true),
+            Some((id, _)) => self
+                .model_recovery()
+                .filter(|r| r.id == id)
+                .map(|r| r.persist)
+                .ok_or_else(|| "this model recovery is no longer available".into()),
+        }
+    }
+    fn finish_model(
+        &self,
+        _change: &model::ChangeReceipt,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        std::future::ready(Err("this session has no pending model change".into()))
+    }
     /// One OMP goal operation (`create`, `pause`, `resume`, `drop`, `get`) followed by a fresh
     /// readback; returns the goal the readback shows (HOST-19).
     fn goal(

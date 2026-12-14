@@ -31,7 +31,7 @@ use self::render::{Host, Issue, Level, Limit, Panel, People, Recent};
 use super::{Ctx, Jobs, JobsError};
 use crate::config::ops::{AlertKind, OpsSettings};
 use crate::config::{Config, Destination, DiscordSettings, Language, Owner, Work, file};
-use crate::host::{Runtime, lead::Lead};
+use crate::host::{Control, Runtime, lead::Lead};
 use crate::jobs::owner::pressure;
 use crate::lanes::BoxFut;
 use crate::lanes::board::{self, Board, EVERY_MS, Post};
@@ -1032,6 +1032,18 @@ fn worst_per_account(usage: &Usage, aliases: &BTreeMap<String, String>) -> Vec<L
         .collect()
 }
 
+/// A disk edit can revoke the panel's authority before the hub reloads it.
+fn same_model_panel(config: &Config, disk: &Config) -> bool {
+    disk.discord.owner == config.discord.owner
+        && disk.discord.guild == config.discord.guild
+        && disk.ops.destination == config.ops.destination
+        && config
+            .ops
+            .destination
+            .as_deref()
+            .is_none_or(|name| disk.destination(name) == config.destination(name))
+}
+
 impl Jobs {
     /// Prompts the panel task to gather the current state.
     pub(crate) fn wake_ops_panel(&self) {
@@ -1054,23 +1066,46 @@ impl Jobs {
             .try_lock()
             .map_err(|_| "busy: a configuration change is in progress")?;
         let config = self.ctx.config();
-        let observed = config
-            .lead
-            .as_ref()
-            .ok_or("the hub has no [cataly] settings")?;
-        if !authorized() {
-            return Err(refusal(config.hub.language).into());
-        }
+        let session = lead.live()?;
+        let check = || -> Result<(), String> {
+            if !authorized() {
+                return Err(refusal(config.hub.language).into());
+            }
+            let snapshot = session.snapshot();
+            if snapshot.handle != handle
+                || snapshot.session_id.as_deref() != Some(session_id)
+                || !Arc::ptr_eq(&session, &lead.live()?)
+            {
+                return Err("Cataly session changed".into());
+            }
+            Ok(())
+        };
+        check()?;
+        // Recovery retains the original write scope, even when selected on the panel.
+        let observed = session
+            .persist_model(selector)?
+            .then(|| {
+                config
+                    .lead
+                    .as_ref()
+                    .ok_or("the hub has no [cataly] settings")
+            })
+            .transpose()?;
         let resolved = lead
             .set_panel_model(handle, session_id, selector, &authorized)
             .await?;
-        let mut expected = observed.clone();
-        expected.model = resolved.model();
-        expected.thinking = resolved.requested;
-        let selected = match expected.thinking.as_deref() {
-            Some(level) => format!("{}:{level}", expected.model),
-            None => expected.model.clone(),
+        check()?;
+        let model = resolved.model();
+        let selected = match resolved.requested.as_deref() {
+            Some(level) => format!("{model}:{level}"),
+            None => model.clone(),
         };
+        let Some(observed) = observed else {
+            return Ok(selected);
+        };
+        let mut expected = observed.clone();
+        expected.model = model;
+        expected.thinking = resolved.requested;
 
         file::edit(&self.ctx.config_file, "", |text| {
             let current = crate::config::parse(text)
@@ -1079,7 +1114,10 @@ impl Jobs {
                 .lead
                 .as_ref()
                 .ok_or("Cataly's settings were removed from the config")?;
-            if on_disk != observed || self.ctx.config().lead.as_ref() != Some(observed) {
+            if !same_model_panel(&config, &current)
+                || on_disk != observed
+                || self.ctx.config().lead.as_ref() != Some(observed)
+            {
                 return Err("Cataly's settings changed during the model switch".into());
             }
             let thinking = expected
@@ -1097,10 +1135,23 @@ impl Jobs {
                 "Cataly's live model changed to {selected}. Its settings were saved, but reload failed ({e})."
             )
         })?;
-        if self.ctx.config().lead.as_ref() != Some(&expected) {
+        let disk = crate::config::load_required(&self.ctx.config_file).map_err(|errors| {
+            format!(
+                "Cataly's live model changed to {selected}. Could not verify its saved settings ({}).",
+                crate::config::describe(&errors)
+            )
+        })?;
+        check()?;
+        if !same_model_panel(&config, &disk)
+            || disk.lead.as_ref() != Some(&expected)
+            || self.ctx.config().lead.as_ref() != Some(&expected)
+        {
             return Err(format!(
                 "Cataly's live model changed to {selected}. Its settings changed before the update applied."
             ));
+        }
+        if let Some(change) = &resolved.change {
+            session.finish_model(change).await?;
         }
         Ok(selected)
     }

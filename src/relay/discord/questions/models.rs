@@ -297,14 +297,27 @@ impl<T: Runtime> Intake<T> {
         lang: Language,
         authorized: impl Fn() -> bool + Send + Sync,
     ) -> Value {
-        let changed = if selector.len() > 256
-            || crate::lanes::record::model_error(selector).is_some()
-        {
-            Err(match lang {
-                Language::Korean => "정확한 provider/id를 입력해 주세요 (최대 256바이트).".into(),
-                Language::English => "Enter an exact provider/id, up to 256 bytes.".into(),
-            })
-        } else if target.key == LEAD {
+        let persist = if crate::host::model::Recovery::parse(selector).is_some() {
+            let Some(persist) = self.recovery_for_target(target, selector) else {
+                return line(match lang {
+                    Language::Korean => {
+                        "복구 선택지가 변경됐어요. 모델 버튼에서 다시 선택해 주세요."
+                    }
+                    Language::English => "This recovery has changed. Choose again from Models.",
+                });
+            };
+            persist
+        } else {
+            if selector.len() > 256 || crate::lanes::record::model_error(selector).is_some() {
+                let why = match lang {
+                    Language::Korean => "정확한 provider/id를 입력해 주세요 (최대 256바이트).",
+                    Language::English => "Enter an exact provider/id, up to 256 bytes.",
+                };
+                return line(&format!("{} · {why}", target.key));
+            }
+            true
+        };
+        let changed = if target.key == LEAD {
             self.jobs
                 .change_panel_lead(
                     &self.lead,
@@ -328,12 +341,20 @@ impl<T: Runtime> Intake<T> {
         let text = match changed {
             Ok(model) => {
                 self.jobs.wake_ops_panel();
-                match lang {
-                    Language::Korean => format!(
+                match (lang, persist) {
+                    (Language::Korean, false) => format!(
+                        "{} 세션의 모델을 {model}로 변경했어요. 현재 세션에만 적용돼요.",
+                        target.key
+                    ),
+                    (Language::English, false) => format!(
+                        "{} now uses {model}. This applies to the live session only.",
+                        target.key
+                    ),
+                    (Language::Korean, true) => format!(
                         "{} 세션의 모델을 {model}로 변경했어요. 다음 시작에도 적용돼요.",
                         target.key
                     ),
-                    Language::English => format!(
+                    (Language::English, true) => format!(
                         "{} now uses {model}. It is saved for the next start.",
                         target.key
                     ),

@@ -8,10 +8,13 @@
 #[path = "lead/local_cleanup.rs"]
 mod local_cleanup;
 
+mod changes;
 #[cfg(test)]
 #[path = "lead/startup_tests.rs"]
 mod startup_tests;
 mod subagents;
+
+use changes::Switch;
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -222,6 +225,7 @@ impl Headless {
             deadline: Some(deadline),
             cancel: Some(cancel),
             ownership,
+            model_store: Some(self.store.clone()),
             workflow_store: workflow_package.as_ref().map(|_| self.store.clone()),
             workflow_package,
             workflow_flags: Workflow::ALL
@@ -712,6 +716,7 @@ pub(crate) struct Settings {
     deadline: Option<tokio::time::Instant>,
     cancel: Option<watch::Receiver<bool>>,
     ownership: Option<super::lead::ownership::Ownership>,
+    model_store: Option<Store>,
     workflow_store: Option<Store>,
     workflow_package: Option<PathBuf>,
     workflow_flags: Vec<Workflow>,
@@ -737,6 +742,7 @@ struct State {
     fault: Option<String>,
     /// What the model check at binding found, until a model change is confirmed (O11).
     model_check: Option<String>,
+    pending: Option<changes::Pending>,
     stopping: bool,
     stop: Option<StopRecord>,
     dialogs: Vec<Dialog>,
@@ -1212,6 +1218,10 @@ impl Session {
                     BindFailure::Invalid(format!("model resolution: {e}"))
                 }
             })?;
+        let pending = inner
+            .pending_at_start(spec, &first, &proof)
+            .await
+            .map_err(BindFailure::Invalid)?;
         let model_check = proof.hold(first.model_state());
         {
             let mut st = inner.lock();
@@ -1225,6 +1235,7 @@ impl Session {
             st.bound = Some((first.session_id.clone(), reported_file.clone()));
             st.transcript_seen = inner.worker.is_none() && Path::new(&first.session_file).is_file();
             st.model_check.clone_from(&model_check);
+            st.pending = pending;
             if let Proof::Resolved(mut r) = proof {
                 r.record_headless_start(&spec.model, first.model_state());
                 inner.settings.links.resolved(&inner.handle, r.clone());
@@ -1286,7 +1297,16 @@ impl Session {
         let text = delivery_text(d.text, workflow, inner.settings.workflow_store.is_some());
         let idle = status == Status::Idle;
         if idle && !d.steer {
-            self.leave_fallback().await;
+            if let Err(reason) = self.leave_fallback().await {
+                return DeliverOutcome::NotReady(self.snapshot().status, reason);
+            }
+            let st = inner.lock();
+            if let Err(reason) = ready_for(&st, &d.expected_session) {
+                return DeliverOutcome::NotReady(Inner::status_of(&st).0, reason);
+            }
+            if !st.fresh || !st.idle() {
+                return DeliverOutcome::wrong_timing(Inner::status_of(&st).0);
+            }
         }
         let command = if d.steer {
             if idle {
@@ -1346,9 +1366,10 @@ impl Session {
         &self,
         selector: &str,
         target: Option<ChangeTarget<'_>>,
+        switch: &Switch,
     ) -> Result<Resolution, String> {
         let inner = &self.inner;
-        let exact = target.is_some();
+        let exact = target.is_some() || matches!(switch, Switch::Recover { .. });
         inner.lock().idle_for_model(target)?;
         let until = tokio::time::Instant::now() + RESPONSE_TIMEOUT;
         let r = match inner
@@ -1368,18 +1389,19 @@ impl Session {
         };
         // A turn can start while the bridge resolves even a CLI selector.
         inner.readback().await?;
-        self.apply_model(r, target).await
+        self.apply_model(r, target, switch).await
     }
 
     async fn apply_model(
         &self,
         mut r: Resolution,
         target: Option<ChangeTarget<'_>>,
+        switch: &Switch,
     ) -> Result<Resolution, String> {
         let inner = &self.inner;
         // Do not settle a fallback or publish an unexpected model between its model and effort
         // writes. A fresh readback after both writes confirms the selection before pinning it.
-        let _gate = inner.readback_gate.lock().await;
+        let gate = inner.readback_gate.lock().await;
         let current = inner.lock().idle_for_model(target)?.clone();
         let live = current.model_state();
         let switch_model = !r.matches_model(live);
@@ -1400,16 +1422,42 @@ impl Session {
         }) {
             calls.push(("set_thinking_level", vec![("level", json!(level))]));
         }
+        if switch.accepting() && !calls.is_empty() {
+            return Err("the current model changed before confirmation".into());
+        }
         if let Some(target) = target {
             target.authorize()?;
         }
-        for (kind, fields) in calls {
+        let change = inner
+            .journal(&current, &r, switch, target.is_some())
+            .await?;
+        for (index, (kind, fields)) in calls.into_iter().enumerate() {
             if let Some(target) = target {
-                inner.lock().check_model_session(target)?;
+                target.authorize()?;
             }
-            match inner.call(kind, &fields).await {
+            inner.before_model_write(index == 0, target)?;
+            let mut wait = changes::InFlight(Some(inner));
+            let result = inner.call(kind, &fields).await;
+            wait.0 = None;
+            match result {
                 Ok(reply) if reply.success => {}
                 Ok(reply) => {
+                    // A refusal is harmless only if no earlier write succeeded and a fresh
+                    // readback proves that even the refused command changed nothing.
+                    let refreshed = inner.readback_locked(None).await.is_ok();
+                    let unchanged = refreshed
+                        && inner
+                            .lock()
+                            .idle_for_model(target)
+                            .is_ok_and(|s| s.model_state() == live);
+                    if unchanged
+                        && index == 0
+                        && matches!(switch, Switch::Explicit)
+                        && let Some(change) = change.as_ref()
+                    {
+                        drop(gate);
+                        inner.complete(change, true).await?;
+                    }
                     return Err(reply.error.unwrap_or_else(|| format!("OMP refused {kind}")));
                 }
                 Err(e) => {
@@ -1419,7 +1467,6 @@ impl Session {
             }
         }
         {
-            // The readback after the change must describe the newly written state.
             let mut st = inner.lock();
             if let Some(target) = target {
                 st.check_model_session(target)?;
@@ -1428,33 +1475,43 @@ impl Session {
             inner.publish(&mut st);
         }
         inner.readback_locked(Some(&mut r)).await?;
+        drop(gate);
+        if let Some(target) = target {
+            target.authorize()?;
+        }
+        if let Some(change) = change {
+            if change.persist {
+                r.change = Some(Box::new(change));
+            } else {
+                inner.complete(&change, false).await?;
+            }
+        }
         Ok(r)
     }
 
-    /// Before a turn the hub starts, back from a fallback that is the hub's to end (see
-    /// [`OnFallback::limit`]) to the requested model, by OMP's public `set_model`. A failed return
-    /// is retried at the next turn.
-    async fn leave_fallback(&self) {
+    /// A failed return must not send a prompt on the temporary model. OMP owns limit cooldowns.
+    async fn leave_fallback(&self) -> Result<(), String> {
         let primary = {
             let st = self.inner.lock();
             if st.fallback.as_ref().is_none_or(|f| f.notice.limit) {
-                return;
+                return Ok(());
             }
             st.resolution.clone()
         };
         let result = if let Some(primary) = primary {
-            self.apply_model(primary, None).await
-        } else if let Err(e) = self.prepare_model(&self.inner.requested_model).await {
-            Err(e)
+            self.apply_model(primary, None, &Switch::Fallback).await
         } else {
-            self.change_model(&self.inner.requested_model, None).await
+            self.prepare_model(&self.inner.requested_model).await?;
+            self.change_model(&self.inner.requested_model, None, &Switch::Fallback)
+                .await
         };
-        if let Err(e) = result {
+        result.map(|_| ()).map_err(|e| {
             log::warn(
                 "the requested model is not back from a fallback",
                 &[("handle", &self.inner.handle), ("error", &e)],
             );
-        }
+            format!("fallback return unconfirmed: {e}")
+        })
     }
 }
 
@@ -1511,7 +1568,7 @@ impl Inner {
             bound: st.bound.is_some(),
             state: st.latest.as_ref().filter(|_| st.fresh),
             fault: st.fault.is_some(),
-            held: false,
+            held: st.pending.is_some(),
             stopping: st.stopping || st.stop.is_some(),
             dialogs: !st.dialogs.is_empty(),
             ended: st.ended_by_interrupt(),
@@ -1546,7 +1603,10 @@ impl Inner {
             turn_ended_ms: st.turn_ended_ms,
             streaming: st.fresh && latest.is_some_and(|s| s.streaming),
             background_pending: st.background_pending(),
-            reason: st.fault.clone(),
+            reason: st
+                .fault
+                .clone()
+                .or_else(|| st.pending.as_ref().map(|p| p.reason(st))),
             quota_blocked: st.quota_blocked.clone(),
             fallback: st.fallback.as_ref().map(|f| f.notice.clone()),
             dialogs: st.dialogs.clone(),
@@ -1692,6 +1752,25 @@ impl Inner {
         }
     }
 
+    fn before_model_write(
+        &self,
+        first: bool,
+        target: Option<ChangeTarget<'_>>,
+    ) -> Result<(), String> {
+        let mut st = self.lock();
+        if first {
+            st.idle_for_model(target)?;
+        } else if let Some(target) = target {
+            st.check_model_session(target)?;
+        } else if st.fault.is_some() || st.stopping || st.stop.is_some() {
+            return Err("the session changed".into());
+        }
+        // Once a write is possible the previous state is no longer an option to accept as current.
+        st.fresh = false;
+        self.publish(&mut st);
+        Ok(())
+    }
+
     fn confirm_model(&self, st: &mut State, r: &mut Resolution) -> Result<(), String> {
         if st.fault.is_some() || st.stopping || st.stop.is_some() {
             return Err("the session changed".into());
@@ -1702,13 +1781,19 @@ impl Inner {
         }
         r.record_readback(live);
         r.launch_mode = st.resolution.as_ref().and_then(|r| r.launch_mode);
-        st.fallback_report = None;
-        st.resolution = Some(r.clone());
-        // A confirmed pin supersedes the binding's finding; the lane's barrier owns its own.
-        st.model_check = None;
-        // Only the confirmed readback moves the pin the lane barrier holds turns to.
-        self.settings.links.resolved(&self.handle, r.clone());
+        if let Some(pending) = &mut st.pending {
+            pending.confirmed = Some(r.clone());
+        } else {
+            self.install_model(st, r.clone());
+        }
         Ok(())
+    }
+
+    fn install_model(&self, st: &mut State, r: Resolution) {
+        st.fallback_report = None;
+        st.model_check = None;
+        self.settings.links.resolved(&self.handle, r.clone());
+        st.resolution = Some(r);
     }
 
     /// Model events from what readbacks show (HOST req. 77): one `ModelChanged` per change, one
@@ -1735,8 +1820,11 @@ impl Inner {
             return;
         }
         let live = st.latest.as_ref().map_or_default(ReadState::model_state);
-        let expected =
-            self.expects(st, live) || st.fallback.as_ref().is_some_and(|f| f.matches(live));
+        // The requested route is not a surprise while its pin is being saved. An
+        // unexpected-model alert would itself wake the lead as soon as the hold lifts.
+        let expected = self.expects(st, live)
+            || st.pending.as_ref().is_some_and(|p| p.targets(live))
+            || st.fallback.as_ref().is_some_and(|f| f.matches(live));
         if expected {
             st.unexpected = None;
         } else if st.unexpected.as_deref() != Some(model.as_str()) {
@@ -2269,6 +2357,9 @@ fn ready_for(st: &State, expected: &str) -> Result<(), String> {
     if let Some(reason) = st.fault.as_ref() {
         return Err(reason.clone());
     }
+    if st.pending.is_some() {
+        return Err("model change pending; delivery paused".into());
+    }
     if st.stopping || st.stop.is_some() {
         return Err("stopping".into());
     }
@@ -2513,6 +2604,14 @@ impl Control for Session {
             .require()
     }
 
+    fn model_recovery(&self) -> Option<super::model::Recovery> {
+        self.inner.lock().recovery()
+    }
+
+    async fn finish_model(&self, change: &super::model::ChangeReceipt) -> Result<(), String> {
+        self.inner.complete(change, false).await
+    }
+
     async fn set_model_for(
         &self,
         selector: &str,
@@ -2524,12 +2623,17 @@ impl Control for Session {
             .try_lock()
             .map_err(|_| super::CHANGE_IN_FLIGHT)?;
         let busy = self.begin()?;
+        let switch = self
+            .inner
+            .lock()
+            .switch(selector, self.inner.role == Role::Lane && target.is_none())?;
+        let selector = switch.selector(selector);
         self.prepare_model(selector).await?;
         // A lane caller already holds its turn lock and must not wait.
         if self.inner.role != Role::Lead
             || !matches!(self.snapshot().status, Status::Working | Status::Unknown)
         {
-            return self.change_model(selector, target).await;
+            return self.change_model(selector, target, &switch).await;
         }
         if let Some(target) = target {
             self.inner.lock().check_model_session(target)?;
@@ -2564,12 +2668,15 @@ impl Control for Session {
         }
         // Even on timeout, trust a live readback rather than the last notification.
         self.inner.readback().await?;
-        self.change_model(selector, target).await
+        self.change_model(selector, target, &switch).await
     }
 
     async fn goal(&self, op: &str, objective: Option<&str>) -> Result<dialogs::Goal, String> {
         let _busy = self.begin()?;
         let inner = &self.inner;
+        if !matches!(op, "get" | "pause" | "drop") && inner.lock().pending.is_some() {
+            return Err("model change pending; goal paused".into());
+        }
         let mut fields = vec![("op", json!(op))];
         if let Some(objective) = objective {
             fields.push(("objective", json!(objective)));
@@ -2612,6 +2719,9 @@ impl Control for Session {
             }
             if st.fault.is_some() {
                 return Err("the session is faulted".into());
+            }
+            if st.pending.is_some() {
+                return Err("model change pending; answers paused".into());
             }
             let Some(dialog) = st.dialogs.iter().find(|d| d.id == dialog_id).cloned() else {
                 return Err("no such pending dialog".into());
@@ -3590,7 +3700,8 @@ mod tests {
         fake.set(|s| s.refuse_model = true);
         assert!(matches!(
             session.deliver(delivery()).await,
-            DeliverOutcome::Delivered { .. }
+            DeliverOutcome::NotReady(Status::Idle, why)
+                if why.contains("fallback return unconfirmed: model not available")
         ));
         let still_fallen = fake
             .wait_for(&session, |s| s.fresh && s.status == Status::Idle)

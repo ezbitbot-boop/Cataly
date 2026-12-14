@@ -505,6 +505,31 @@ impl Store {
         self.call(|r| Request::Host(Box::new(write), r)).await
     }
 
+    /// Reserve a session before changing its live settings. Only recovery may replace a
+    /// reservation, and only the one identified by `replace`.
+    pub(crate) async fn begin_model_change(
+        &self,
+        key: &str,
+        id: &str,
+        payload: &str,
+        replace: Option<&str>,
+    ) -> Result<(), StoreError> {
+        self.call(|reply| Request::BeginModelChange {
+            key: key.into(),
+            id: id.into(),
+            payload: payload.into(),
+            replace: replace.map(str::to_owned),
+            reply,
+        })
+        .await
+    }
+
+    /// Release only the reservation that the caller completed.
+    pub(crate) async fn finish_model_change(&self, key: &str, id: &str) -> Result<(), StoreError> {
+        self.call(|r| Request::FinishModelChange(key.into(), id.into(), r))
+            .await
+    }
+
     /// One relay mutation (positions, arrival queue, hand-offs, replies).
     pub(crate) async fn relay(
         &self,

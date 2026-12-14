@@ -38,6 +38,8 @@ const END_MARGIN: Duration = Duration::from_secs(15);
 const START_WAIT: Duration = Duration::from_secs(30);
 /// `omp --version`: 5 s (IR req. 25).
 const OMP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Migration 0022 raises the reader floor to this only while recovery is pending.
+const MODEL_RECOVERY_READER: i64 = 22;
 /// Released binaries without `store_reader`, verified from their migration registries.
 /// No version-range inference: an unlisted report has unknown compatibility.
 const RELEASED_READERS: [(&str, i64); 7] = [
@@ -545,7 +547,7 @@ async fn restart_switch(
         }
         Err(why) => {
             let _ = stop_hub(paths, say).await;
-            if let Err(outcome) = can_switch_back(paths, &why, was, say) {
+            if let Err(outcome) = can_switch_back(l, paths, &why, was, say).await {
                 return outcome;
             }
             let back = layout_ops::switch(l, was)
@@ -561,17 +563,36 @@ async fn restart_switch(
     }
 }
 
-/// A failed start can already have migrated the store beyond this binary's reader.
-fn can_switch_back(paths: &Paths, why: &str, was: &str, say: Say) -> Result<(), Outcome> {
-    match layout_ops::store_floor(&paths.db_file()) {
-        Ok(Some(floor)) if floor > crate::store::latest_schema() => {
-            Err(Outcome::NeedsAttention(say.store_moved_on(why, floor, was)))
-        }
-        Err(error) => Err(Outcome::NeedsAttention(
-            say.switch_back_refused(why, was, &error),
-        )),
-        Ok(_) => Ok(()),
+/// A failed start can already have migrated the store or left a model change pending.
+async fn can_switch_back(
+    l: &Layout,
+    paths: &Paths,
+    why: &str,
+    was: &str,
+    say: Say,
+) -> Result<(), Outcome> {
+    let refused = |e: String| Outcome::NeedsAttention(say.switch_back_refused(why, was, &e));
+    let Some(floor) = layout_ops::store_floor(&paths.db_file()).map_err(refused)? else {
+        return Ok(());
+    };
+    if floor > crate::store::latest_schema() {
+        return Err(Outcome::NeedsAttention(say.store_moved_on(why, floor, was)));
     }
+    // With --prefix this CLI need not be the version being restored. Check the actual
+    // fallback binary; a package update instead reinstalls this CLI's own release.
+    if floor == MODEL_RECOVERY_READER && l.package.is_none() {
+        let record = l
+            .record(was)
+            .ok_or_else(|| refused(format!("version {was} has no record")))?;
+        layout_ops::verify_files(l, &record).map_err(refused)?;
+        let report = release::candidate_report(&l.binary_of(was))
+            .await
+            .map_err(refused)?;
+        if !reads(&report, floor) {
+            return Err(refused(model_change_refusal(say.0, was)));
+        }
+    }
+    Ok(())
 }
 
 /// Asks the hub to stop until it accepts, then waits for it to end. A busy session (the lead or a
@@ -698,6 +719,19 @@ fn reads(candidate: &release::Report, floor: i64) -> bool {
     reader(candidate).is_some_and(|reader| floor <= reader)
 }
 
+fn model_change_refusal(language: Language, candidate: &str) -> String {
+    match language {
+        Language::Korean => format!(
+            "{candidate} 버전은 미완료 모델 변경을 복구할 수 없습니다. 현재 허브에서 모델 변경을 \
+             완료한 뒤 다시 시도하세요."
+        ),
+        Language::English => format!(
+            "version {candidate} cannot recover a pending model change. Finish the model change \
+             in the current hub before switching versions."
+        ),
+    }
+}
+
 /// Refuses a switch from `current` to `candidate` when the candidate's hub could not open the store
 /// and would refuse to start. Reads the store's reader floor without writing; runs before anything
 /// is stopped or switched. A store that cannot be read refuses too.
@@ -713,6 +747,13 @@ fn store_preflight(
     };
     if reads(candidate, floor) {
         return Ok(());
+    }
+    // Do not recommend restoring a pre-migration backup to get past a recoverable hold.
+    if floor == MODEL_RECOVERY_READER {
+        return Err(model_change_refusal(
+            owner_language(paths),
+            &candidate.version,
+        ));
     }
     let copy = layout_ops::store_copies(&paths.backup_dir)
         .into_iter()
@@ -1130,7 +1171,7 @@ async fn package_update(
                 return Outcome::NeedsAttention(say.switch_back_refused(&why, current, &e));
             }
             #[cfg(windows)]
-            if let Err(outcome) = can_switch_back(paths, &why, current, say) {
+            if let Err(outcome) = can_switch_back(l, paths, &why, current, say).await {
                 return outcome;
             }
             back.go(true, say.did_not_come_up(&version, &why)).await
@@ -1321,7 +1362,12 @@ async fn rollback(p: &Parsed, paths: &Paths, say: Say) -> Outcome {
             return Outcome::Held(why);
         }
     }
-    if let Err(e) = config.verify(&paths.config_file) {
+    // A change can start while the candidate checks the config or while we wait for the
+    // hub to stop. Recheck before switching files, including for --no-restart.
+    if let Err(e) = config
+        .verify(&paths.config_file)
+        .and_then(|()| store_preflight(paths, &report, &current))
+    {
         if running && start_and_wait(&l, paths, &current, say).await.is_err() {
             return Outcome::NeedsAttention(say.not_started_again(&e));
         }

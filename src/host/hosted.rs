@@ -132,6 +132,14 @@ impl Control for Hosting {
         each!(self, s => s.set_model_for(selector, target).await)
     }
 
+    fn model_recovery(&self) -> Option<super::model::Recovery> {
+        each!(self, s => s.model_recovery())
+    }
+
+    async fn finish_model(&self, change: &super::model::ChangeReceipt) -> Result<(), String> {
+        each!(self, s => s.finish_model(change).await)
+    }
+
     async fn goal(&self, op: &str, objective: Option<&str>) -> Result<Goal, String> {
         each!(self, s => s.goal(op, objective).await)
     }

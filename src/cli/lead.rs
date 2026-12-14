@@ -144,9 +144,19 @@ pub(super) fn print_view(v: &Value) {
     print_startup(v);
 }
 
-/// The model check, the startup evidence and, while held, what the owner was told.
+/// The model recovery or check, startup evidence and, while held, what the owner was told.
 fn print_startup(v: &Value) {
-    if let Some(check) = v.get("model_check").and_then(Value::as_str) {
+    if let Some(reason) = v
+        .get("session")
+        .and_then(|s| s.get("reason"))
+        .and_then(Value::as_str)
+        && reason
+            .split_whitespace()
+            .any(|word| crate::host::model::Recovery::parse(word).is_some())
+    {
+        out::line(&format!("model    {reason}"));
+        out::line("         Use: cataly chat model <recovery-selector>");
+    } else if let Some(check) = v.get("model_check").and_then(Value::as_str) {
         out::line(&format!("model    check: {check}; it keeps working"));
     }
     for line in v

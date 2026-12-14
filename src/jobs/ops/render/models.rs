@@ -1,12 +1,13 @@
 //! Private session and model pickers for the ops panel.
 
 use std::collections::HashSet;
+use std::fmt::Write as _;
 
 use serde_json::{Map, Value, json};
 
 use super::{PICKER_MAX, PRIMARY, SECONDARY, button, cut, plain, t};
 use crate::config::Language;
-use crate::host::inbox::LEAD;
+use crate::host::{inbox::LEAD, model::Recovery};
 use crate::lanes::record::model_error;
 use crate::relay::text::utf16_len;
 
@@ -52,7 +53,10 @@ fn name(target: &Target, lang: Language) -> String {
         return "Cataly".into();
     }
     let label = t(lang, "작업 세션", "Work session");
-    let name = format!("{label} {}", target.key);
+    option_text(format!("{label} {}", target.key))
+}
+
+fn option_text(name: String) -> String {
     if utf16_len(&name) <= OPTION_MAX {
         return name;
     }
@@ -130,6 +134,63 @@ pub(crate) fn targets(all: &[Target], page: usize, lang: Language) -> Map<String
     }
     rows.push(json!({"type": 1, "components": navigation}));
     message(&format!("{prompt} ({}/{pages})", page + 1), &rows)
+}
+
+/// Recovery values identify the interrupted operation, never a truncated display selector.
+pub(crate) fn recovery(target: &Target, pending: &Recovery, lang: Language) -> Value {
+    let prompt = t(
+        lang,
+        "모델 변경이 중단됐어요. 사용할 모델과 추론 강도를 선택하세요.",
+        "The model change was interrupted. Choose the model and thinking level to use.",
+    );
+    let scope = if pending.persist {
+        t(
+            lang,
+            "다음 시작에도 적용돼요.",
+            "This will also apply at the next start.",
+        )
+    } else {
+        t(
+            lang,
+            "현재 세션에만 적용돼요.",
+            "This applies to the live session only.",
+        )
+    };
+    let mut content = format!("**{}**\n{prompt} {scope}", plain(&name(target, lang)));
+    let mut options = Vec::new();
+    for (action, label, selector) in [
+        (
+            "previous",
+            t(lang, "이전 모델로 복원", "Restore previous"),
+            pending.previous.as_deref(),
+        ),
+        (
+            "target",
+            t(lang, "요청한 모델 적용", "Apply target model"),
+            Some(pending.target.as_str()),
+        ),
+        (
+            "current",
+            t(lang, "현재 모델 유지", "Keep current"),
+            pending.current.as_deref(),
+        ),
+    ] {
+        let Some(selector) = selector else { continue };
+        // Three choices, including escaping, must fit in the same private message.
+        let display = plain(&cut(selector, MODEL_INPUT_MAX));
+        let _ = write!(content, "\n{label} · {display}");
+        options.push(json!({
+            "label": label,
+            "description": option_text(selector.to_owned()),
+            "value": format!("recover:{}:{action}", pending.id),
+        }));
+    }
+    let row = select_row(
+        &format!("{PICK}{}", target.binding()),
+        t(lang, "모델 변경 복구", "Recover model change"),
+        &options,
+    );
+    Value::Object(message(&content, &[row]))
 }
 
 /// The selected session's current model and the owner's choices as Discord message data.

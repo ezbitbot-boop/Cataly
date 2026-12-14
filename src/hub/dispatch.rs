@@ -9,6 +9,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::Hub;
+use crate::host::{Control, model::Recovery};
 use crate::jobs::JobsError;
 use crate::proto::{
     self, EventBodyParams, Events, EventsParams, Incoming, JobList, JobParams, Mutation, PrList,
@@ -420,7 +421,7 @@ async fn handle(hub: &Hub, name: &str, raw: Value, caller: &Authority) -> Result
         method::PR_LIST => ok(&PrList {
             prs: hub.jobs.pr_list().await?,
         }),
-        chat if chat.starts_with("lead.") => lead_method(hub, chat, raw).await,
+        chat if chat.starts_with("lead.") => lead_method(hub, chat, raw, caller).await,
         relay
             if relay.starts_with("discord.")
                 || relay.starts_with("telegram.")
@@ -464,7 +465,7 @@ async fn status(hub: &Hub, p: StatusParams, caller: &Authority) -> Result<Value,
     }
     match p.area {
         StatusArea::Hub => ok(&hub.status(p.summary).await?),
-        StatusArea::Lead => lead_status(hub).await,
+        StatusArea::Lead => lead_status(hub, caller).await,
         StatusArea::Lanes => {
             if *caller != Authority::Owner {
                 return Err(Failure {
@@ -476,10 +477,19 @@ async fn status(hub: &Hub, p: StatusParams, caller: &Authority) -> Result<Value,
                 let body = hub.lanes.dialog(key, dialog).map_err(refused)?;
                 return ok(&text_page(&body, p.offset, p.revision.as_deref())?);
             }
-            hub.lanes
+            let mut rows = hub
+                .lanes
                 .status(p.key.as_deref(), p.all)
                 .await
-                .map_err(refused)
+                .map_err(refused)?;
+            if let Some(rows) = rows.as_array_mut() {
+                for row in rows {
+                    if let Some(reason) = work_recovery(hub, row) {
+                        row["model_recovery"] = Value::String(reason);
+                    }
+                }
+            }
+            Ok(rows)
         }
         StatusArea::Discord => relay_status(hub, "discord", &hub.discord).await,
         StatusArea::Telegram => relay_status(hub, "telegram", &hub.telegram).await,
@@ -493,6 +503,21 @@ async fn status(hub: &Hub, p: StatusParams, caller: &Authority) -> Result<Value,
         }),
         StatusArea::Stats => ok(&hub.stats().await),
     }
+}
+
+/// The work tool shares `Lanes::status`. Keep recovery actions on the owner socket.
+fn work_recovery(hub: &Hub, row: &Value) -> Option<String> {
+    let session = hub.lanes.live_model_session(row["key"].as_str()?)?;
+    let pending = session.model_recovery()?;
+    let snapshot = session.snapshot();
+    if snapshot.session_id.as_deref()? != row["session_id"].as_str()? {
+        return None;
+    }
+    snapshot
+        .reason
+        .as_ref()
+        .filter(|reason| reason.contains(&format!("recover:{}:", pending.id)))
+        .cloned()
 }
 
 /// Count JSON bytes, including escaping, without allocating a second copy of each event.
@@ -680,8 +705,17 @@ fn refused(message: String) -> Failure {
     Failure { code, message }
 }
 
-async fn lead_status(hub: &Hub) -> Result<Value, Failure> {
-    let view = hub.lead.view().await;
+async fn lead_status(hub: &Hub, caller: &Authority) -> Result<Value, Failure> {
+    let mut view = hub.lead.view().await;
+    if *caller != Authority::Owner
+        && let Some(session) = &mut view.session
+        && session
+            .reason
+            .as_ref()
+            .is_some_and(|r| r.contains("recover:"))
+    {
+        session.reason = Some("interrupted model change; owner recovery required".into());
+    }
     let mut value = ok(&view)?;
     let bridge = view
         .session
@@ -698,8 +732,31 @@ async fn lead_status(hub: &Hub) -> Result<Value, Failure> {
     Ok(value)
 }
 
+/// Only an interrupted saved switch should change the lead's settings from the CLI.
+async fn lead_model(hub: &Hub, selector: &str, caller: &Authority) -> Result<String, String> {
+    if Recovery::parse(selector).is_some() {
+        let session = hub.lead.live()?;
+        if session.persist_model(selector)? {
+            let snapshot = session.snapshot();
+            let session_id = snapshot.session_id.as_deref().ok_or("no bound session")?;
+            return hub
+                .jobs
+                .change_panel_lead(&hub.lead, &snapshot.handle, session_id, selector, || {
+                    *caller == Authority::Owner
+                })
+                .await;
+        }
+    }
+    hub.lead.set_model(selector).await
+}
+
 /// The `lead.*` methods (COORD-01, COORD-13, COORD-18, HOST-14, HOST-17, HOST-18).
-async fn lead_method(hub: &Hub, name: &str, raw: Value) -> Result<Value, Failure> {
+async fn lead_method(
+    hub: &Hub,
+    name: &str,
+    raw: Value,
+    caller: &Authority,
+) -> Result<Value, Failure> {
     let p: proto::LeadParams = params(raw)?;
     let lead = &hub.lead;
     let done = || Ok(Value::Object(serde_json::Map::new()));
@@ -729,10 +786,10 @@ async fn lead_method(hub: &Hub, name: &str, raw: Value) -> Result<Value, Failure
         }
         method::LEAD_INBOX => ok(&lead.inbox().await.map_err(refused)?),
         method::LEAD_INTERRUPT => ok(&lead.interrupt().await.map_err(refused)?),
-        method::LEAD_MODEL => ok(&lead
-            .set_model(p.model.as_deref().unwrap_or_default())
-            .await
-            .map_err(refused)?),
+        method::LEAD_MODEL => {
+            let selector = p.model.as_deref().unwrap_or_default();
+            ok(&lead_model(hub, selector, caller).await.map_err(refused)?)
+        }
         method::LEAD_ACCEPT_MODEL => {
             lead.accept_model().await.map_err(refused)?;
             done()

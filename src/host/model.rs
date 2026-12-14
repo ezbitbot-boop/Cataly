@@ -128,15 +128,46 @@ enum ModelEvidence {
     Catalog { route_collision: bool },
 }
 
+/// Dropping the caller's lease allows owner recovery, not delivery.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ChangeReceipt {
+    pub(crate) key: String,
+    pub(crate) id: String,
+    pub(crate) persist: bool,
+    pub(super) lease: std::sync::Arc<()>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Recovery {
+    pub(crate) id: String,
+    pub(crate) previous: Option<String>,
+    pub(crate) target: String,
+    pub(crate) current: Option<String>,
+    pub(crate) persist: bool,
+}
+
+impl Recovery {
+    pub(crate) fn parse(selector: &str) -> Option<(&str, &str)> {
+        let (id, action) = selector.strip_prefix("recover:")?.split_once(':')?;
+        (id.len() == 32
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && matches!(action, "previous" | "target" | "current"))
+        .then_some((id, action))
+    }
+}
+
 /// The model OMP resolved a selector to, and the thinking levels it requests and runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Resolution {
+    pub(crate) change: Option<Box<ChangeReceipt>>,
     pub(crate) selector: String,
     pub(crate) provider: String,
     pub(crate) id: String,
     pub(crate) upstream: Option<String>,
     /// A routed headless switch needs the catalog row's confirmed upstream.
-    catalog_upstream: Option<String>,
+    catalog_upstream: Option<Box<str>>,
     evidence: ModelEvidence,
     pub(crate) observed_upstream: Option<String>,
     /// Older bridge resolutions only proved the base model.
@@ -443,7 +474,7 @@ impl Resolution {
 
     /// Headless `set_model` selects the unmodified catalog row by provider and ID.
     pub(super) fn check_headless_switch(&self) -> Result<(), String> {
-        if self.catalog_upstream == self.upstream {
+        if self.catalog_upstream.as_deref() == self.upstream.as_deref() {
             return Ok(());
         }
         Err(format!(
@@ -516,11 +547,12 @@ impl Proof {
             let thinking = r.get("thinking").unwrap_or(&Value::Null);
             return match (text(r, "provider"), text(r, "id")) {
                 (Some(provider), Some(id)) => Ok(Self::Resolved(Resolution {
+                    change: None,
                     selector: text(r, "selector").unwrap_or_default(),
                     provider,
                     id,
                     upstream: text(r, "upstream"),
-                    catalog_upstream: text(r, "catalog_upstream"),
+                    catalog_upstream: text(r, "catalog_upstream").map(String::into_boxed_str),
                     evidence: if version == FACTS_VERSION {
                         ModelEvidence::Catalog {
                             route_collision: r["route_collision"] == true,
