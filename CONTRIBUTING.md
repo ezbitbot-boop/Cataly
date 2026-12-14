@@ -74,7 +74,8 @@ Cargo cache per OS, CPU, target and `Cargo.lock`, and Bun with its cache per `ex
   one at a time per macOS runner. On Apple Silicon, `lanes` and `workers` run after the OMP
   contracts on the same runners: the minimum OMP job takes the default tests and the latest
   OMP job takes the voice tests. Nightly runs still check only the OMP contracts.
-- `release build (<target>)`: both release builds, binary size and idle memory, beside `build`.
+- `release build (<target>)`: both release builds, binary size and idle memory. These jobs
+  wait for `cargo deny` to finish so the longer builds and contracts can queue first.
 - `cargo deny`: advisories, bans, licences and sources (cargo-deny 0.22.1, checked against its
   published SHA-256), then `scripts/dependency-count.sh`: the packages the default and the voice
   release build depend on (proc macros included) on each of the five release targets, each equal
@@ -85,9 +86,11 @@ Cargo cache per OS, CPU, target and `Cargo.lock`, and Bun with its cache per `ex
 - `contract against latest OMP (<target>)`: the same tests against the latest stock release,
   resolved once per extended run by the `targets` job. Both contract jobs verify the
   executable against the release's `SHA256SUMS.txt` before running it.
-- `release smoke (<target>)`, on pushes to `main` and dispatches, plus Windows on pull requests: the release binary built
+- `release smoke (<target>)`, on pushes to `main` and dispatches, plus Windows and Apple Silicon
+  on extended pull requests: the release binary built
   with a throwaway key and installed from a signed local folder via the platform installer,
-  then `cataly version` and `cataly health`.
+  then `cataly version` and `cataly health`. On Apple Silicon this is a required step of
+  `release build (darwin-arm64)` rather than a sixth macOS job.
 
 A newer push to a pull request or to `main` cancels the older run's checks, so on `main` only the
 newest commit is tested to the end. A release requires all four release-check targets to pass

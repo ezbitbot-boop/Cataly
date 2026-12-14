@@ -84,7 +84,14 @@ fn full_jobs() -> Vec<Value> {
             "contract against latest OMP",
             "release smoke",
         ] {
-            jobs.push(passed(&format!("{name} ({target})")));
+            if target == "darwin-arm64" && name == "release smoke" {
+                continue;
+            }
+            let mut job = passed(&format!("{name} ({target})"));
+            if target == "darwin-arm64" && name == "release build" {
+                job["steps"] = json!([passed("release smoke (darwin-arm64)")]);
+            }
+            jobs.push(job);
         }
     }
     jobs
@@ -114,10 +121,12 @@ fn only_completed_full_ci_on_the_exact_tagged_commit_passes() {
     dispatch["event"] = json!("workflow_dispatch");
     dispatch["head_branch"] = json!("v1.2.3");
     gate.write(LIST, &json!({"workflow_runs": [dispatch]}));
-    let partial: Vec<_> = full_jobs()
-        .into_iter()
-        .filter(|job| job["name"] != "release smoke (darwin-arm64)")
-        .collect();
+    let mut partial = full_jobs();
+    for job in &mut partial {
+        if job["name"] == "release build (darwin-arm64)" {
+            job["steps"] = json!([]);
+        }
+    }
     gate.write(JOBS, &json!({"jobs": partial}));
     gate.refuses("missing: release smoke (darwin-arm64)");
 

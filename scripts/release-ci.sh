@@ -37,8 +37,13 @@ while IFS=$'\t' read -r id url status conclusion; do
             continue
         fi
     fi
-    missing=$(jq -r --argjson required "$required" \
-        '$required - [.jobs[] | select(.conclusion == "success") | .name] | join(", ")' <<< "$jobs")
+    # Apple Silicon shares a runner. A skipped smoke step must not count as a pass.
+    missing=$(jq -r --argjson required "$required" '
+        $required - [.jobs[] | select(.conclusion == "success") |
+            if .name == "release build (darwin-arm64)" then
+                .name, (.steps[]? | select(.name == "release smoke (darwin-arm64)" and .conclusion == "success") | .name)
+            elif .name != "release smoke (darwin-arm64)" then .name else empty end
+        ] | join(", ")' <<< "$jobs")
     if [[ -z $missing ]]; then
         printf '::notice title=CI reused::%s\n' "$url"
         printf "CI: all required jobs passed in %s on \`%s\` (run: %s).\n" "$url" "$GITHUB_SHA" "$conclusion" >> "$GITHUB_STEP_SUMMARY"
