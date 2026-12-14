@@ -24,10 +24,10 @@
 set -eu
 export LC_ALL=C
 
-# These three binaries account for about half the Apple Silicon test time. Cargo
+# These two binaries account for about 40% of the Apple Silicon test time. Cargo
 # runs the selected binaries serially and fails if a named target disappears.
 # The core shard keeps every other target, including newly added ones.
-long_tests="lanes workers install"
+long_tests="lanes workers"
 case ${CATALY_TEST_SHARD:-} in
 	long)
 		for name in $long_tests; do set -- "$@" --test "$name"; done
