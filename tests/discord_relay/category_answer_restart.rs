@@ -573,20 +573,35 @@ fn a_steer_the_stop_left_queued_is_sent_again_and_answered_in_its_room() {
         "lane-answer.json",
         Some(&json!("OLD_TURN").to_string()),
     );
-    fake.say(FakeDiscord::message(CH, now_id(), OWNER, "A_HOLD"));
+    let first = now_id();
+    fake.say(FakeDiscord::message(CH, first, OWNER, "A_HOLD"));
     in_file(&hub, &file, "A_HOLD");
     desk_working(&hub);
+    // The RPC log precedes queue admission. Crash only after the fake has actually
+    // queued the steer for this work session, not mid-command.
+    let lanes = hub.json(&["status", "work", "--all", "--json"]);
+    let session = lanes[0]["session_id"].as_str().unwrap();
+    let steer = hub
+        .root
+        .join(format!("bin/omp-data/steer-{session}.000001"));
     let queued = now_id();
     fake.say(FakeDiscord::message(CH2, queued, OWNER, "B_QUEUE"));
     hub.until(WAIT, || {
-        (prompts_with(&hub, &["B_QUEUE", HANDED, "\"type\":\"steer\""]) == 1).then_some(())
+        let held = std::fs::read_to_string(&steer).ok()?;
+        (held.contains("B_QUEUE") && held.contains(HANDED)).then_some(())
     });
+    assert_eq!(
+        prompts_with(&hub, &["B_QUEUE", HANDED, "\"type\":\"steer\""]),
+        1
+    );
     hub.crash();
     assert!(
         !std::fs::read_to_string(&file).unwrap().contains("B_QUEUE"),
         "the stopped process never took the steer in"
     );
-    for name in ["busy", "hold", "hold-busy", "no-boundary"] {
+    // Killing the hub does not join the held turn's polling child. Never give that
+    // child a boundary at which it could append the old steer during recovery.
+    for name in ["busy", "hold", "hold-busy"] {
         hub.fixture("omp", name, None);
     }
     hub.fixture(
@@ -630,6 +645,17 @@ fn a_steer_the_stop_left_queued_is_sent_again_and_answered_in_its_room() {
         assert!(posts_with(&fake, room, "OLD_TURN").is_empty(), "{room}");
     }
     assert!(hub.stop().success());
+    assert_eq!(answer_state(&hub, &first.to_string()), "abandoned");
+    assert_eq!(answer_state(&hub, &queued.to_string()), "posted");
+    let taken = requests_in(file.as_ref());
+    for (room, message) in [(CH, first), (CH2, queued)] {
+        let tag = format!("[discord {room}/{message}]");
+        assert_eq!(
+            taken.iter().filter(|r| r.contains(&tag)).count(),
+            1,
+            "{tag}"
+        );
+    }
 }
 
 /// While a post is stuck the work session can take new requests. Its answers must stay with

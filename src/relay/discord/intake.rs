@@ -907,7 +907,9 @@ impl<T: Runtime> Intake<T> {
                 .read(|r| {
                     Ok(r.queue_waiting(NAME)?
                         || !r.answers_open(NAME)?.is_empty()
-                        || !r.answers_posting(NAME)?.is_empty()
+                        // A replay can leave the arrival queue before its final text
+                        // or idle readback is visible. Keep polling those replies too.
+                        || !r.work_answers_open(NAME)?.is_empty()
                         || !r.controls_posting(NAME)?.is_empty()
                         || r.flag(NAME, "catch_up")?)
                 })
