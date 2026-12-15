@@ -881,7 +881,7 @@ checked on crates.io on 2026-11-25.
 | jiff | Unlicense OR MIT | IANA time zones, DST gaps and repeats (WS req. 52), ISO instants |
 | regex | MIT OR Apache-2.0 | A linear-time engine for owner-supplied patterns: shell rules, stream filters, secret patterns, spend phrases |
 | unicode-width | MIT OR Apache-2.0 | Unicode tables for display width |
-| zip (`deflate-flate2-zlib-rs`, no defaults) | MIT | Reads stored and deflated Superkit ZIPs while Cataly caps extracted bytes; no system unzip |
+| zip (`deflate-flate2`), flate2 (`rust_backend`), no defaults | MIT; MIT OR Apache-2.0 | Reads stored and deflated Superkit ZIPs while Cataly caps extracted bytes; no system unzip. The miniz backend adds two packages net but saves about 27 KB in the Linux x64 release. |
 | rustix (fs, process) | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Safe `statvfs`, `getrusage` and `kill(SIGTERM)` to own children without `unsafe` |
 | sysctl (macOS only) | MIT | Safe in-process reads of host memory, memory level and load average; brings byteorder, enum-as-inner and heck |
 
