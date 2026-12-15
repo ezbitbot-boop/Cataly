@@ -26,7 +26,7 @@ use super::{Inbound, PartOutcome, Relay};
 use crate::config::{Config, Language};
 use crate::host::inbox::{self, Message, Receipt, ReceiptState};
 use crate::host::lead::{Events, Lead};
-use crate::host::{Runtime, SessionEvent, Status};
+use crate::host::{Runtime, Status};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::lanes::MadeThread;
 use crate::log;
@@ -419,8 +419,6 @@ pub(crate) struct Core<T: Runtime> {
     swept: AtomicBool,
     /// Live messages not handed off yet.
     live: Mutex<LiveMessages>,
-    /// Frame read time of a wake still waiting for its turn to start.
-    wake: Mutex<Option<Instant>>,
     /// The hub's stop: once raised, no new try of a part starts.
     stop: watch::Receiver<bool>,
     /// Held by a part's try until its outcome is stored; the stop waits for it ([`Shared::tries`]).
@@ -474,7 +472,6 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             marking: Mutex::default(),
             swept: AtomicBool::new(false),
             live: Mutex::default(),
-            wake: Mutex::new(None),
             wake_latency: shared.wake_latency.clone(),
             answer_latency: shared.answer.clone(),
             stored: Mutex::default(),
@@ -2065,26 +2062,19 @@ impl<T: Runtime> Core<T> {
         request_id: String,
         read_at: Option<Instant>,
     ) -> Result<Step, String> {
-        let idle = self
-            .lead
-            .snapshot()
-            .is_some_and(|s| s.status == Status::Idle);
-        if idle && read_at.is_some() {
-            // The next arrival can win the intake select before the previous TurnStarted.
-            // Consume its timestamp before delivering another wake can replace both stamps.
-            let mut wake = self.wake.lock().unwrap_or_else(PoisonError::into_inner);
-            self.settle_wake(&mut wake);
-        }
         let receipt = self
             .lead
-            .deliver_live(Message {
-                sender: "owner".into(),
-                text,
-                urgent: true,
-                owner: true,
-                identity: None,
-                request_id: Some(request_id),
-            })
+            .deliver_live(
+                Message {
+                    sender: "owner".into(),
+                    text,
+                    urgent: true,
+                    owner: true,
+                    identity: None,
+                    request_id: Some(request_id),
+                },
+                read_at.map(|at| (at, self.wake_latency.clone())),
+            )
             .await;
         let receipt = match receipt {
             Ok(r) => r,
@@ -2092,16 +2082,6 @@ impl<T: Runtime> Core<T> {
                 return self.hold(&row.room, &row.message, &refused).await;
             }
         };
-        if idle
-            && let Some(at) = read_at
-            && matches!(receipt.state, ReceiptState::Sent | ReceiptState::Delivered)
-        {
-            let mut wake = self.wake.lock().unwrap_or_else(PoisonError::into_inner);
-            *wake = Some(at);
-            // The turn may have started while the delivery's records committed, its event seen
-            // before this wake was set.
-            self.settle_wake(&mut wake);
-        }
         self.apply(row, &receipt, inbox::LEAD).await
     }
 
@@ -2321,28 +2301,6 @@ impl<T: Runtime> Core<T> {
             log::warn("hold notice not posted", &[("error", &e)]);
         }
         Ok(Step::Held(why))
-    }
-
-    /// Follows the lead's events: a turn start after a wake records the wake latency, up to when
-    /// the lead read OMP's `agent_start` (this round may follow its events later). A turn start
-    /// from before the wake leaves it waiting for the next one.
-    pub(crate) fn on_event(&self, event: &SessionEvent) {
-        if *event != SessionEvent::TurnStarted {
-            return;
-        }
-        let mut wake = self.wake.lock().unwrap_or_else(PoisonError::into_inner);
-        self.settle_wake(&mut wake);
-    }
-
-    /// Records the wake latency once the lead's turn started at or after the wake.
-    fn settle_wake(&self, wake: &mut Option<Instant>) {
-        let Some(at) = *wake else {
-            return;
-        };
-        if let Some(started) = self.lead.turn_started().filter(|s| *s >= at) {
-            *wake = None;
-            self.wake_latency.record(started - at);
-        }
     }
 
     /// The room and message of the newest request whose answer is still being written, for typing.

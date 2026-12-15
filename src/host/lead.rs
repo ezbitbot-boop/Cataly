@@ -596,6 +596,50 @@ impl Drop for Launched<'_> {
     }
 }
 
+struct Wake {
+    called: Instant,
+    relay: Option<(Instant, Latency)>,
+}
+
+/// A queued request keeps its frame time through a later flush. Only a batch that
+/// actually wakes the lead is paired with a turn start, once, for its first live frame.
+#[derive(Default)]
+struct WakeTiming {
+    queued: BTreeMap<i64, Wake>,
+    pending: Option<(Instant, Latency)>,
+    started: Option<Instant>,
+}
+
+impl WakeTiming {
+    fn sent(&mut self, inbox: Vec<i64>, turn_started: bool, sending: Instant) -> Option<Instant> {
+        let mut first = None;
+        let mut relay = None;
+        for wake in inbox.into_iter().filter_map(|id| self.queued.remove(&id)) {
+            first = Some(wake.called.min(first.unwrap_or(wake.called)));
+            if let Some(frame) = wake.relay
+                && relay.as_ref().is_none_or(|(at, _)| frame.0 < *at)
+            {
+                relay = Some(frame);
+            }
+        }
+        if turn_started {
+            self.pending = relay;
+            // OMP can start while the write or its commit is still in progress.
+            // A turn from before this flush cannot belong to a waiting request.
+            if let Some(started) = self.started.filter(|s| *s >= sending) {
+                self.record(started);
+            }
+        }
+        first
+    }
+
+    fn record(&mut self, started: Instant) {
+        if let Some((at, latency)) = self.pending.take() {
+            latency.record(started - at);
+        }
+    }
+}
+
 /// The standing lead.
 pub(crate) struct Lead<R: Runtime> {
     env: Env<R>,
@@ -619,14 +663,11 @@ pub(crate) struct Lead<R: Runtime> {
     shutting_down: AtomicBool,
     /// Internal `deliver` call to the prompt line written (DESIGN 2.3 wake, hub part).
     pub(crate) wake_latency: Latency,
-    /// Admission times keyed by inbox row, including writes made by a later background flush.
-    wake_started: Mutex<BTreeMap<i64, Instant>>,
+    timing: Mutex<WakeTiming>,
     /// Prompt line written to the entry found in the session file.
     pub(crate) confirm_latency: Latency,
     /// Every event of the current session, for the relays (answers, typing, questions).
     followers: broadcast::Sender<SessionEvent>,
-    /// When the lead last read a turn start, before its followers see it (the relays' wake end).
-    turn_started: Mutex<Option<Instant>>,
     /// How the first start of this hub run went (the message after an update).
     came: OnceLock<LeadStart>,
     /// The session put to sleep: set before its close, cleared by any phase change but sleep.
@@ -661,10 +702,9 @@ impl<R: Runtime> Lead<R> {
             closing: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             wake_latency: Latency::default(),
-            wake_started: Mutex::default(),
+            timing: Mutex::default(),
             confirm_latency: Latency::default(),
             followers: broadcast::channel(256).0,
-            turn_started: Mutex::new(None),
             came: OnceLock::new(),
             asleep: Mutex::new(None),
             active: Mutex::new(Instant::now()),
@@ -1989,25 +2029,30 @@ impl<R: Runtime> Lead<R> {
         let blocked = session
             .as_ref()
             .is_some_and(|s| s.snapshot().quota_blocked.is_some());
+        let sending = Instant::now();
         let notes = self
             .mailbox
             .flush(session.as_deref(), blocked)
             .await
             .map_err(|e| e.to_string())?;
-        self.report(notes).await;
+        self.report(notes, sending).await;
         Ok(())
     }
 
     /// Records what a flush or a delivery found.
-    async fn report(&self, notes: Vec<Note>) {
+    async fn report(&self, notes: Vec<Note>, sending: Instant) {
         for note in notes {
             match note {
-                Note::Sent { written, inbox } => {
-                    let mut starts = self
-                        .wake_started
+                Note::Sent {
+                    written,
+                    turn_started,
+                    inbox,
+                } => {
+                    let first = self
+                        .timing
                         .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    let first = inbox.into_iter().filter_map(|id| starts.remove(&id)).min();
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .sent(inbox, turn_started, sending);
                     if let (Some(called), Some(written)) = (first, written) {
                         self.wake_latency
                             .record(written.saturating_duration_since(called));
@@ -2092,17 +2137,26 @@ impl<R: Runtime> Lead<R> {
     /// can read. Accepted even with no lead session; it goes out once a lead exists (COORD req. 24).
     /// The message commits before it is written: a sender's retry after a crash finds its receipt.
     pub(crate) async fn deliver(&self, request: Message) -> Result<Receipt, String> {
-        self.deliver_as(request, false).await
+        self.deliver_as(request, false, None).await
     }
 
     /// [`Lead::deliver`] for an owner request the caller knows was not written to the lead before:
     /// read live in this hub run, or absent from the lead's transcripts. It may be written while
     /// its records commit (decision 15, [`inbox::Mailbox::deliver_as`]).
-    pub(crate) async fn deliver_live(&self, request: Message) -> Result<Receipt, String> {
-        self.deliver_as(request, true).await
+    pub(crate) async fn deliver_live(
+        &self,
+        request: Message,
+        relay: Option<(Instant, Latency)>,
+    ) -> Result<Receipt, String> {
+        self.deliver_as(request, true, relay).await
     }
 
-    async fn deliver_as(&self, request: Message, live: bool) -> Result<Receipt, String> {
+    async fn deliver_as(
+        &self,
+        request: Message,
+        live: bool,
+        relay: Option<(Instant, Latency)>,
+    ) -> Result<Receipt, String> {
         let called = Instant::now();
         // Before the lock: a sleep waiting on it sees the lead busy again.
         self.touch();
@@ -2112,6 +2166,7 @@ impl<R: Runtime> Lead<R> {
             let blocked = session
                 .as_ref()
                 .is_some_and(|s| s.snapshot().quota_blocked.is_some());
+            let sending = Instant::now();
             let (receipt, stored, notes) = if self.rollover_due(session.as_deref()) {
                 let (receipt, stored) = self.mailbox.admit(&request).await?;
                 (receipt, stored, Vec::new())
@@ -2120,8 +2175,8 @@ impl<R: Runtime> Lead<R> {
                     .deliver_as(&request, session.as_deref(), blocked, live)
                     .await?
             };
-            self.track_wake(stored, &request, called);
-            self.report(notes).await;
+            self.track_wake(stored, &request, Wake { called, relay });
+            self.report(notes, sending).await;
             (receipt, stored)
         };
         let Some(id) = stored else {
@@ -2131,15 +2186,12 @@ impl<R: Runtime> Lead<R> {
         Ok(self.mailbox.receipt(request.request_id, id).await)
     }
 
-    fn track_wake(&self, stored: Option<i64>, request: &Message, called: Instant) {
+    fn track_wake(&self, stored: Option<i64>, request: &Message, wake: Wake) {
         if let Some(id) = stored.filter(|_| request.owner || request.urgent) {
-            let mut starts = self
-                .wake_started
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            starts.insert(id, called);
-            if starts.len() > WAKE_TIMESTAMPS {
-                starts.pop_first();
+            let mut timing = self.timing.lock().unwrap_or_else(PoisonError::into_inner);
+            timing.queued.insert(id, wake);
+            if timing.queued.len() > WAKE_TIMESTAMPS {
+                timing.queued.pop_first();
             }
         }
     }
@@ -2152,10 +2204,10 @@ impl<R: Runtime> Lead<R> {
 
     /// When the lead last read a turn start of its session.
     pub(crate) fn turn_started(&self) -> Option<Instant> {
-        *self
-            .turn_started
+        self.timing
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .started
     }
 
     /// Passes an event to the relays; a turn start is stamped first. Nobody following is fine; a
@@ -2163,10 +2215,10 @@ impl<R: Runtime> Lead<R> {
     fn forward(&self, event: &SessionEvent) {
         self.touch();
         if *event == SessionEvent::TurnStarted {
-            *self
-                .turn_started
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+            let mut timing = self.timing.lock().unwrap_or_else(PoisonError::into_inner);
+            let started = Instant::now();
+            timing.started = Some(started);
+            timing.record(started);
         }
         let _ = self.followers.send(event.clone());
     }

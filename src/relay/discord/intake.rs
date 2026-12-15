@@ -915,7 +915,6 @@ impl<T: Runtime> Intake<T> {
     }
 
     async fn on_event(self: &Arc<Self>, event: &SessionEvent) {
-        self.pipeline.core.on_event(event);
         match event {
             SessionEvent::TurnStarted => {
                 self.turn_running.store(true, Ordering::Release);

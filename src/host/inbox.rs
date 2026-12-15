@@ -146,6 +146,7 @@ pub(crate) enum Note {
     /// A batch was written; when, for the wake latency.
     Sent {
         written: Option<Instant>,
+        turn_started: bool,
         inbox: Vec<i64>,
     },
     /// A batch was found in the session file this long after it was written.
@@ -1091,8 +1092,12 @@ impl Mailbox {
             None => session.deliver(delivery).await,
         };
         match outcome {
-            DeliverOutcome::Delivered { written, .. } => Ok(Some(Note::Sent {
+            DeliverOutcome::Delivered {
                 written,
+                turn_started,
+            } => Ok(Some(Note::Sent {
+                written,
+                turn_started,
                 inbox: Vec::new(),
             })),
             refused @ (DeliverOutcome::Refused(_) | DeliverOutcome::TooLarge(_))
@@ -1278,7 +1283,14 @@ impl Mailbox {
                 == 1
         };
         match outcome {
-            DeliverOutcome::Delivered { written, .. } => Ok(Some(Note::Sent { written, inbox })),
+            DeliverOutcome::Delivered {
+                written,
+                turn_started,
+            } => Ok(Some(Note::Sent {
+                written,
+                turn_started,
+                inbox,
+            })),
             DeliverOutcome::NotReady(_, why) => {
                 self.resolve(id, "superseded", Some(format!("not ready: {why}")))
                     .await?;

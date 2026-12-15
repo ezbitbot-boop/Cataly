@@ -720,14 +720,17 @@ impl<R: Runtime> VoiceHost for HubVoice<R> {
         // Spoken live in this hub run and never resent, so it takes the early wake (decision 15).
         let receipt = self
             .lead
-            .deliver_live(Message {
-                sender: "voice".into(),
-                text: text.into(),
-                urgent: true,
-                owner: true,
-                identity: None,
-                request_id: Some(request_id.into()),
-            })
+            .deliver_live(
+                Message {
+                    sender: "voice".into(),
+                    text: text.into(),
+                    urgent: true,
+                    owner: true,
+                    identity: None,
+                    request_id: Some(request_id.into()),
+                },
+                None,
+            )
             .await;
         match receipt {
             // The inbox may have written it before failing: never resent, never claimed.

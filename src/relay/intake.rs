@@ -458,7 +458,6 @@ impl<R: Relay, T: Runtime> Round<R, T> {
     }
 
     fn on_event(&self, event: &SessionEvent) {
-        self.pipeline.core.on_event(event);
         match event {
             SessionEvent::TurnStarted => {
                 self.turn_running.store(true, Ordering::Release);
