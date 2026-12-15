@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Cataly can watch a selected independent OMP terminal for a pending question, including
+- Cataly can watch an independent OMP journal paired in settings with your request, including
   one already waiting when the watch starts or its connection returns. The notice wakes
   Cataly without waiting for the next progress report. The terminal keeps the controls.
 

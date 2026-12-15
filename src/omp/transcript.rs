@@ -441,6 +441,49 @@ fn saved_model(entries: &HashMap<String, BranchEntry>, leaf: Option<&str>) -> Op
         .map(str::to_owned)
 }
 
+/// The current end of one independently configured OMP session. Use the same handle for
+/// the identity check and tail, even if OMP replaces the file during the read.
+pub(crate) fn question_tail(path: &Path, cap: u64) -> Result<Vec<u8>> {
+    let session = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(session_file_id)
+        .ok_or(TranscriptError::Verification(
+            VerificationCheck::FileNameIdentity,
+        ))?;
+    #[cfg(unix)]
+    if real(path)? != path {
+        return Err(TranscriptError::Verification(
+            VerificationCheck::CanonicalLocation,
+        ));
+    }
+    let dir = path
+        .parent()
+        .ok_or(TranscriptError::Verification(VerificationCheck::Path))?;
+    let mask = check_session_dirs(dir, path)?;
+    let mut file = read_only(path)?;
+    let info = file.metadata()?;
+    if !safe_file(&file, &info, mask, true) {
+        return Err(TranscriptError::Verification(VerificationCheck::FileSafety));
+    }
+    if header(&mut file, HEADER_BYTES)?
+        .as_ref()
+        .and_then(|h| h.get("id"))
+        .and_then(Value::as_str)
+        != Some(session)
+    {
+        return Err(TranscriptError::Verification(
+            VerificationCheck::HeaderIdentity,
+        ));
+    }
+    let start = info.len().saturating_sub(cap);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes =
+        vec![0; usize::try_from(info.len() - start).map_err(|_| TranscriptError::TooLarge)?];
+    file.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
 /// Opens read-only without following a final symlink and without blocking on a FIFO.
 #[cfg(unix)]
 fn read_only(path: &Path) -> Result<File> {

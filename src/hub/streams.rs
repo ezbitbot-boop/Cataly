@@ -110,25 +110,26 @@ fn spec_of(input: &Value) -> Result<Spec, String> {
     if !valid {
         return Err("name: 1 to 64 letters, digits, '-', '_' or '.'".into());
     }
-    let argv: Vec<String> = p::ARGV.list(input);
-    if argv.is_empty() || argv.len() > ARGV_MAX {
-        return Err("argv: the command and its arguments, 1 to 64 words (no shell)".into());
-    }
-    let filter = if p::OP.text(input) == Some("job.questions") {
-        if [p::FILTER, p::LOW, p::SILENCE, p::DELAY, p::RESTARTS]
-            .iter()
-            .any(|param| param.raw(input).is_some())
+    let (argv, filter) = if p::OP.text(input) == Some("job.questions") {
+        let allowed = [p::OP.name(), p::NAME.name(), p::MESSAGE.name()];
+        if input
+            .as_object()
+            .is_some_and(|fields| fields.keys().any(|key| !allowed.contains(&key.as_str())))
         {
-            return Err("job.questions takes name, argv and message only".into());
+            return Err("job.questions takes a configured journal name and message only".into());
         }
-        Filter::Questions(questions::Watch::default())
+        (Vec::new(), Filter::Questions(questions::Watch::default()))
     } else {
+        let argv = p::ARGV.list(input);
+        if argv.is_empty() || argv.len() > ARGV_MAX {
+            return Err("argv: the command and its arguments, 1 to 64 words (no shell)".into());
+        }
         let pattern = p::FILTER.text(input).unwrap_or(".");
         regex::RegexBuilder::new(pattern)
             .size_limit(1 << 20)
             .build()
             .map_err(|e| format!("filter: {e}"))?;
-        Filter::Lines(pattern.to_owned())
+        (argv, Filter::Lines(pattern.to_owned()))
     };
     let restarts = p::RESTARTS.uint(input).unwrap_or(5);
     let delay_s = p::DELAY.uint(input).unwrap_or(10);
@@ -225,7 +226,8 @@ impl Streams {
     pub(crate) async fn start(self: &Arc<Self>, input: &Value) -> Result<String, String> {
         let mut spec = spec_of(input)?;
         let watching = if let Filter::Questions(watch) = &mut spec.filter {
-            watch.message = super::owner::word(&self.store, input).await?.tag();
+            let owner = super::owner::original_word(&self.store, input).await?;
+            watch.authorize(&self.jobs.ctx().config(), &spec.name, owner.tag())?;
             true
         } else {
             false

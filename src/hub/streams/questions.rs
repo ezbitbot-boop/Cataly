@@ -8,6 +8,7 @@ use serde_json::Value;
 use tokio::sync::watch;
 
 use super::{Filter, Spec, Streams};
+use crate::config::{Config, journals::Source};
 use crate::host::inbox;
 use crate::jobs::event::{self, EventKind};
 use crate::sys::{backoff::Backoff, command, now_ms};
@@ -17,7 +18,8 @@ const CAP: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct Watch {
-    pub(super) message: String,
+    message: String,
+    binding: String,
     last: Option<String>,
     offline: bool,
 }
@@ -95,6 +97,28 @@ fn question(id: &Value, results: &[String]) -> Result<Option<String>, ()> {
 }
 
 impl Watch {
+    pub(super) fn authorize(
+        &mut self,
+        cfg: &Config,
+        name: &str,
+        message: String,
+    ) -> Result<(), String> {
+        let grant = cfg
+            .omp
+            .journals
+            .get(name)
+            .filter(|grant| grant.message == message)
+            .ok_or("no OMP journal configured for this name and owner message")?;
+        self.message = message;
+        self.binding.clone_from(&grant.binding);
+        Ok(())
+    }
+
+    fn source<'a>(&self, cfg: &'a Config, name: &str) -> Option<&'a Source> {
+        let grant = cfg.omp.journals.get(name)?;
+        (grant.message == self.message && grant.binding == self.binding).then_some(&grant.source)
+    }
+
     /// Remember the last alert even over a failed or empty read. The same call can still be open.
     fn observe(&mut self, state: Result<Option<String>, ()>) -> Option<String> {
         let offline = state.is_err();
@@ -113,31 +137,64 @@ impl Watch {
     }
 }
 
-impl Streams {
-    pub(super) async fn watch_questions(&self, mut spec: Spec, mut stopped: watch::Receiver<bool>) {
-        let mut backoff = Backoff::new(EVERY, Duration::from_secs(60));
-        let mut shutdown = self.shutdown.clone();
-        while !self.stopping(&stopped) {
+async fn snapshot(source: &Source, stopped: &watch::Receiver<bool>) -> Result<Option<String>, ()> {
+    match source {
+        Source::Local(path) => {
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || {
+                let bytes = crate::omp::transcript::question_tail(&path, CAP).map_err(|_| ())?;
+                pending(&bytes)
+            })
+            .await
+            .map_err(|_| ())?
+        }
+        Source::Remote(argv) => {
             let command = command::Spec {
-                argv: &spec.argv,
-                cwd: Some(&self.cwd),
+                argv,
+                cwd: None,
                 env: &[],
                 timeout: EVERY,
                 kill_grace: command::KILL_GRACE,
                 output_cap: CAP,
                 output: command::Output::Capture,
             };
-            let read = match command::spawn(&command) {
-                Ok(child) => {
-                    let output = child.wait(Some(stopped.clone())).await;
-                    if output.success() && !output.truncated && !output.pipes_held {
-                        pending(&output.stdout)
-                    } else {
-                        Err(())
-                    }
-                }
-                Err(_) => Err(()),
-            };
+            let output = command::spawn(&command)
+                .map_err(|_| ())?
+                .wait(Some(stopped.clone()))
+                .await;
+            if !output.success() || output.truncated || output.pipes_held {
+                return Err(());
+            }
+            pending(&output.stdout)
+        }
+    }
+}
+
+impl Streams {
+    /// Resolve the grant again on every read, including the first read after a restart.
+    /// A renamed or replaced source must never redirect an existing watch.
+    async fn read_question(
+        &self,
+        spec: &Spec,
+        stopped: &watch::Receiver<bool>,
+    ) -> Result<Option<String>, ()> {
+        let Filter::Questions(watch) = &spec.filter else {
+            return Err(());
+        };
+        let cfg = self.jobs.ctx().config();
+        let source = watch.source(&cfg, &spec.name).ok_or(())?;
+        let result = snapshot(source, stopped).await;
+        watch
+            .source(&self.jobs.ctx().config(), &spec.name)
+            .ok_or(())?;
+        result
+    }
+
+    pub(super) async fn watch_questions(&self, mut spec: Spec, mut stopped: watch::Receiver<bool>) {
+        let mut backoff = Backoff::new(EVERY, Duration::from_secs(60));
+        let mut shutdown = self.shutdown.clone();
+        while !self.stopping(&stopped) {
+            let read = self.read_question(&spec, &stopped).await;
             let delay = if read.is_err() {
                 backoff.next_delay()
             } else {

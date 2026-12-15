@@ -6,6 +6,7 @@
 pub(crate) mod coord;
 pub(crate) mod decisions;
 pub(crate) mod file;
+pub(crate) mod journals;
 pub(crate) mod lanes;
 pub(crate) mod ops;
 pub(crate) mod owner;
@@ -127,7 +128,10 @@ impl Default for Config {
                 log_level: Level::Info,
                 language: Language::Korean,
             },
-            omp: OmpSettings { path: "omp".into() },
+            omp: OmpSettings {
+                path: "omp".into(),
+                journals: BTreeMap::new(),
+            },
             discord: DiscordSettings::default(),
             telegram: relays::TelegramSettings::default(),
             slack: relays::SlackSettings::default(),
@@ -191,6 +195,7 @@ impl Default for SetupSettings {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OmpSettings {
     pub(crate) path: String,
+    pub(crate) journals: BTreeMap<String, journals::Journal>,
 }
 
 /// `[discord]`: where the bot token is, the guild for channel names, the loopback-only test
@@ -761,6 +766,7 @@ fn sections(errors: &mut Vec<ConfigError>, root: &mut Section<'_>, config: &mut 
                 config.omp.path = path.to_string();
             }
         }
+        config.omp.journals = journals::parse(errors, &mut omp);
         omp.finish(errors);
     }
     if let Some(mut d) = root.table(errors, "discord") {

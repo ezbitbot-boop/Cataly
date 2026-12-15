@@ -290,6 +290,7 @@ backup = false
 | Key | Type | Default | Allowed | What it does | Setup |
 |---|---|---|---|---|---|
 | `path` | string | `"omp"` | an absolute path, or a command name without `/` looked up on `PATH` | The OMP executable the hub starts sessions with. | `--omp` |
+| `journals.<name>` | table | none | one owner message and one journal | [Questions in an independent OMP terminal](#questions-in-an-independent-omp-terminal) | |
 
 ```toml
 [omp]
@@ -1635,25 +1636,54 @@ Command jobs (`cron`, `once`, `probe`) also run with `CATALY_JOB=<name>` set.
 
 ### Questions in an independent OMP terminal
 
-When you ask Cataly to relay questions from a specific terminal session, it can set
-`job.questions` with a unique `name`, your original `message` and a read-only `argv`.
-For example, `["tail", "-c", "65536", "/absolute/path/to/session.jsonl"]` reads the
-latest entries of one session. For a remote terminal, use a noninteractive SSH command
-that returns the same tail. Use only a known, trusted file and host. The command runs
-without a local shell, once immediately and then ten seconds after each successful read.
-Keep the journal and any login material out of the arguments.
+An independent OMP terminal can pause for an answer between progress reports.
+Pair the original owner message with one source in the hub configuration. The
+name identifies both the grant and the watch. Use 1 to 64 ASCII letters, digits,
+periods, underscores or hyphens, starting with a letter or digit.
 
-The reader looks for an unanswered `ask` tool call or execution start in the latest turn.
-It reads up to 64 KiB per stream in memory. Output must include complete newline-terminated
-records for the question and any later result. A failed read, oversized response or
-10-second timeout reports a gap once and backs off up to one minute. On reconnect a still
-pending question is noticed even without another write. Cataly gets an urgent `stream.line`
-with the job and request, never the form or reply. The last call digest survives hub
-restarts. Cataly checks that the question is current before passing it on. A journal alone
-cannot prove the terminal is live. Questions resolved between reads need no notification.
-The watch cannot answer a prompt. List it with `jobs` and remove it with `job.stop`.
-Stop the watch before rolling back to a version without this operation. Older hubs skip
-the unfamiliar filter shape.
+```toml
+[omp.journals.desk]
+message = "discord:123/456"
+path = "/home/me/sessions/2026-01-02T03-04-05-678Z_515fa5b2-1621-44d4-bff4-d593ab699986.jsonl"
+```
+
+Use the absolute, canonical path of one OMP journal owned by the hub user. The
+reader checks the file and matches its session header to its filename. It reads
+at most 64 KiB for that header and 64 KiB from the end of the same open file.
+
+For a remote terminal, configure a **dedicated read-only export** instead of
+`path`. Give the key access to only that journal. The server must restrict the
+key to a forced command that returns just its last 65,536 bytes, with no shell,
+PTY or forwarding. The SSH request is always the literal marker
+`cataly-questions-v1`. An ordinary shell account or a Cataly worker key does
+not provide this export. Use an absolute path for the dedicated identity and
+the pinned host file. Cataly ignores SSH configuration and agent identities.
+
+```toml
+[omp.journals.laptop]
+message = "discord:123/789"
+ssh = "reader@laptop.example.org"
+identity_file = "/home/me/keys/reader"
+known_hosts = "/home/me/keys/reader_hosts"
+```
+
+After the settings take effect, Cataly can call `job.questions` with just the
+configured `name` and matching `message`. The hub checks the original owner
+handoff before saving anything. It checks the binding again on every read,
+including after a restart. Removing or replacing the grant makes an existing
+watch unavailable. Stop it and start a new watch to change the source.
+
+The first read is immediate. Successful reads repeat after ten seconds. The
+latest records must include a complete, newline-terminated `ask` call or start
+and any later result. Failed reads, oversized remote responses and SSH timeouts
+(10 seconds) report a gap once and back off up to one minute. On reconnect an
+open question is noticed even without another write. The urgent `stream.line`
+event names the job and request. It omits the form and reply. The last question
+digest survives hub restarts. A journal alone cannot prove the terminal is live.
+Cataly checks the question before relaying it and cannot answer it through the
+watch. List watches with `jobs` and remove them with `job.stop`. Before rolling
+back, stop these watches and remove the new `omp.journals` settings. Older
+hubs skip the unfamiliar filter shape and reject unknown settings.
 
 ### Command jobs
 

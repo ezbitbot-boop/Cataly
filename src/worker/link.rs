@@ -61,6 +61,24 @@ pub(crate) fn ssh_argv(
     known_hosts: &Path,
     dest: &Destination,
 ) -> Result<Vec<String>, String> {
+    pinned_ssh(key, known_hosts, dest, super::MARKER)
+}
+
+/// Request the one read-only journal export bound to this key on the remote host.
+pub(crate) fn question_ssh_argv(
+    key: &Path,
+    known_hosts: &Path,
+    dest: &Destination,
+) -> Result<Vec<String>, String> {
+    pinned_ssh(key, known_hosts, dest, "cataly-questions-v1")
+}
+
+fn pinned_ssh(
+    key: &Path,
+    known_hosts: &Path,
+    dest: &Destination,
+    marker: &'static str,
+) -> Result<Vec<String>, String> {
     let key = ssh_literal_path(key)?;
     let pins = ssh_literal_path(known_hosts)?;
     let mut argv: Vec<String> = vec!["ssh".into(), "-F".into(), "none".into(), "-T".into()];
@@ -100,7 +118,7 @@ pub(crate) fn ssh_argv(
     }
     argv.push("--".into());
     argv.push(dest.target());
-    argv.push(super::MARKER.into());
+    argv.push(marker.into());
     Ok(argv)
 }
 
