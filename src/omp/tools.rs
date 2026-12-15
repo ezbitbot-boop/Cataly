@@ -173,20 +173,39 @@ pub(crate) fn apply(root: &mut Map<String, Value>, role: Role, eval: Eval) {
         }
         approval.insert(tool.name.into(), json!("deny"));
     }
-    root.insert("tools".into(), json!({ "approval": approval }));
+    if !root.get("tools").is_some_and(Value::is_object) {
+        root.insert("tools".into(), Value::Object(Map::new()));
+    }
+    if let Some(Value::Object(tools)) = root.get_mut("tools") {
+        if !tools.get("approval").is_some_and(Value::is_object) {
+            tools.insert("approval".into(), Value::Object(Map::new()));
+        }
+        if let Some(Value::Object(target)) = tools.get_mut("approval") {
+            target.extend(approval);
+        }
+    }
 }
 
-/// Writes each `section.key` (or top-level `key`) setting into `root`.
+/// Writes each dotted path (or top-level key) setting into `root`.
 fn set(root: &mut Map<String, Value>, settings: &[(&str, SettingValue)]) {
-    for &(key, value) in settings {
-        let (section, key) = key.split_once('.').unwrap_or((key, ""));
-        if key.is_empty() {
-            root.insert(section.into(), value.into());
-        } else {
-            let entry = root.entry(section).or_insert_with(|| json!({}));
-            if let Value::Object(section) = entry {
-                section.insert(key.into(), value.into());
+    for &(path, value) in settings {
+        let mut segments = path.split('.').peekable();
+        let mut cursor = &mut *root;
+        while let Some(segment) = segments.next() {
+            if segment.is_empty() {
+                break;
             }
+            if segments.peek().is_none() {
+                cursor.insert(segment.into(), value.into());
+                break;
+            }
+            if !cursor.get(segment).is_some_and(Value::is_object) {
+                cursor.insert(segment.into(), Value::Object(Map::new()));
+            }
+            let Some(Value::Object(next)) = cursor.get_mut(segment) else {
+                break;
+            };
+            cursor = next;
         }
     }
 }
@@ -227,5 +246,71 @@ pub(crate) fn selection(role: Role) -> Option<String> {
             }
             Some(names)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_preserves_existing_tools_and_replaces_non_object_sections() {
+        let mut root = json!({
+            "eval": null,
+            "tools": {
+                "custom": true,
+                "approval": {
+                    "bash": "prompt"
+                }
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        apply(&mut root, Role::Lead, Eval::Ask);
+
+        assert_eq!(
+            root.get("tools").and_then(|v| v.get("custom")),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            root.get("tools")
+                .and_then(|v| v.get("approval"))
+                .and_then(|v| v.get("bash")),
+            Some(&json!("prompt"))
+        );
+        assert_eq!(
+            root.get("tools")
+                .and_then(|v| v.get("approval"))
+                .and_then(|v| v.get("eval")),
+            Some(&json!("prompt"))
+        );
+        assert_eq!(
+            root.get("tools")
+                .and_then(|v| v.get("approval"))
+                .and_then(|v| v.get("goal")),
+            Some(&json!("deny"))
+        );
+        assert_eq!(
+            root.get("eval").and_then(|v| v.get("py")),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            root.get("eval").and_then(|v| v.get("js")),
+            Some(&json!(true))
+        );
+    }
+
+    #[test]
+    fn set_traverses_nested_dotted_paths_and_replaces_non_object_intermediates() {
+        let mut root = json!({ "a": "scalar" }).as_object().unwrap().clone();
+        set(&mut root, &[("a.b.c", SettingValue::Bool(true))]);
+        assert_eq!(
+            root.get("a")
+                .and_then(|v| v.get("b"))
+                .and_then(|v| v.get("c")),
+            Some(&json!(true))
+        );
     }
 }
