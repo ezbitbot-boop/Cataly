@@ -2,8 +2,20 @@
 
 ## Unreleased
 
+## 0.2.22 (2026-12-15)
+
 - `[discord] allow` lists further Discord accounts of the owner. Their messages and button
   presses count as the owner's; voice commands still follow `owner`.
+- Discord resumes immediately when asked to reconnect. Uncertain sends only retry within
+  the original nonce window. Telegram spreads retries after transient failures.
+- Job output stays on disk until the last retained reference is released and the change
+  commits. Failed removals are retried across restarts. Quota alerts honor exact thresholds.
+- Cron scheduling skips impossible dates. Recall breaks ties consistently, and rendering
+  overlapping tables no longer rescans the same rows repeatedly.
+- Voice pacing carries fractional samples across chunks. Hosted OMP settings retain unrelated
+  tool approvals, and profile migration recognizes Windows line endings.
+- Recover Ops panels with a section accessory and restore a missing macOS worker verifier.
+  Share background task code and keep relay wake measurements under concurrent load.
 
 ## 0.2.21 (2026-12-15)
 
