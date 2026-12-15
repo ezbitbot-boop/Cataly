@@ -118,6 +118,10 @@ impl<R: Runtime> Lanes<R> {
         rec.session_file = Some(started.file.clone());
         rec.pid = started.pid;
         rec.start_note = None;
+        // A category has no kickoff and no goal. Commit the running state with its binding.
+        if rec.desk_draft.is_some() && ownership.identity().is_none() {
+            rec.state = State::Running;
+        }
         if let Some(reason) = &started.held {
             // Never substitute a model; keep the process for inspection (LANE req. 15f).
             rec.state = State::Held;
@@ -170,7 +174,7 @@ impl<R: Runtime> Lanes<R> {
         if let Some(reason) = session.model_check() {
             self.alert(&rec.key, "model check", &reason, false).await;
         }
-        if ownership.identity().is_some() {
+        if ownership.identity().is_some() || rec.desk_draft.is_some() {
             return "started".into();
         }
         self.finish_fresh_start(&mut rec, rev, &session, began, began + budget)

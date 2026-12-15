@@ -52,7 +52,7 @@ const CHILD_OUTPUT: u64 = 8 * 1024;
 
 /// The owner-bound ops besides `update.install` (`hub::updater`).
 /// `pr.follow` and `pr.unfollow` are not among them ([`follow`]).
-pub(crate) const OPS: [&str; 13] = [
+pub(crate) const OPS: [&str; 15] = [
     "hub.restart",
     "chat.restart",
     "config.reload",
@@ -61,6 +61,8 @@ pub(crate) const OPS: [&str; 13] = [
     "voice.restart",
     "voice.reply",
     "model.set",
+    "category.set",
+    "category.clear",
     "persona.set",
     "avatar.set",
     "worker.add",
@@ -252,7 +254,10 @@ pub(crate) async fn act(hub: &Arc<Hub>, op: &str, input: &Value) -> Result<Strin
         "superkit.set" => return superkit(hub, input).await,
         _ => {}
     }
-    let word = word(&hub.store, input).await?;
+    let word = match word(&hub.store, input).await {
+        Err(_) if op.starts_with("category.") => return Err(CITE.into()),
+        other => other?,
+    };
     let done = match op {
         "hub.restart" => {
             let follow_up = p::FOLLOW_UP
@@ -274,6 +279,25 @@ pub(crate) async fn act(hub: &Arc<Hub>, op: &str, input: &Value) -> Result<Strin
         }
         "voice.restart" => call(hub, method::VOICE_RESTART, json!({})).await?,
         "model.set" => model(hub, input).await?,
+        "category.set" | "category.clear" => {
+            let name = p::NAME.need(input, 100, true)?;
+            let (model, fields) = if op == "category.set" {
+                let all = p::ALL.raw(input);
+                if all.is_some_and(|v| !v.is_boolean()) {
+                    return Err("all must be a boolean".into());
+                }
+                let model = p::MODEL.need(input, 256, true)?;
+                (Some(model), 4 + usize::from(all.is_some()))
+            } else {
+                (None, 3)
+            };
+            // Never ignore extra targets or accept model or all on clear.
+            if input.as_object().is_some_and(|args| args.len() != fields) {
+                return Err("give name, message and only for category.set: model, all?".into());
+            }
+            let watch = p::ALL.flag(input);
+            Box::pin(super::category::change(hub, &word, name, model, watch)).await?
+        }
         "persona.set" => Box::pin(super::persona::set(hub, &word, input)).await?,
         "avatar.set" => Box::pin(super::avatar::set(hub, &word)).await?,
         "worker.add" => worker_add(input).await?,

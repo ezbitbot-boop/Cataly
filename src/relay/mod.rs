@@ -188,9 +188,8 @@ pub(crate) trait Relay: Send + Sync + 'static {
     fn facts(&self, room: &str) -> impl Future<Output = Result<Facts, String>> + Send;
 }
 
-/// The calls a relay's pipeline makes of it away from posting an answer's parts, behind one vtable,
-/// so the code that makes them is built once for every relay ([`pipeline::Core`]). Each call is
-/// the [`Relay`] method of the same name.
+/// The calls shared by every relay's [`pipeline::Core`], behind one vtable so the pipeline is
+/// built once. Each call is the [`Relay`] method of the same name.
 pub(crate) trait AnyRelay: Send + Sync {
     fn parts(&self, text: &str) -> Result<Vec<text::SplitPart>, String>;
 
@@ -220,6 +219,14 @@ pub(crate) trait AnyRelay: Send + Sync {
         reply_to: Option<&'a str>,
         text: &'a str,
         nonce: &'a str,
+    ) -> BoxFut<'a, PartOutcome>;
+
+    fn post_files<'a>(
+        &'a self,
+        room: &'a str,
+        text: &'a str,
+        nonce: &'a str,
+        paths: &'a [String],
     ) -> BoxFut<'a, PartOutcome>;
 
     fn seen<'a>(&'a self, room: &'a str, message: &'a str) -> BoxFut<'a, Result<(), String>>;
@@ -274,6 +281,16 @@ impl<R: Relay> AnyRelay for R {
         nonce: &'a str,
     ) -> BoxFut<'a, PartOutcome> {
         Box::pin(Relay::post(self, room, reply_to, text, nonce))
+    }
+
+    fn post_files<'a>(
+        &'a self,
+        room: &'a str,
+        text: &'a str,
+        nonce: &'a str,
+        paths: &'a [String],
+    ) -> BoxFut<'a, PartOutcome> {
+        Box::pin(Relay::post_files(self, room, text, nonce, paths))
     }
 
     fn seen<'a>(&'a self, room: &'a str, message: &'a str) -> BoxFut<'a, Result<(), String>> {

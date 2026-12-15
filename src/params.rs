@@ -315,8 +315,8 @@ macro_rules! params {
 params! {
     /// The operation.
     OP: "op", Type::Text, "the operation", [Lead, Lane], true;
-    /// Include closed, retired and inactive ones.
-    ALL: "all", Type::Flag, "include closed and inactive ones", [Lead], false;
+    /// Include inactive work, or expand watched channels at the owner's request.
+    ALL: "all", Type::Flag, "include closed and inactive ones; category.set: watch the category's channels only at the owner's explicit request", [Lead], false;
     /// A message's idempotency key.
     ID: "id", Type::Text, "work.send: a stable message ID; answer: only the occurrence ID a timer.fired or promise.due event names for that message (each occurrence's follow-up posts once); phone.cancel: the escalation", [Lead], false;
     WORKFLOW: "workflow", Type::Choice(crate::host::Workflow::NAMES), "work.open or work.send: one managed Superkit workflow for authorized work; omit for ordinary messages", [Lead], false;
@@ -337,8 +337,8 @@ params! {
     FOLLOW_UP: "follow_up", Type::Text, "hub.restart: the one check or report the owner asked for after restart", [Lead], false;
     /// Why.
     REASON: "reason", Type::Text, "why; phone.call with urgent: what is lost by waiting; timer.cancel: why a timer that answers an owner message goes while nothing was posted there since it was set", [Lead], false;
-    /// A job, integration or worker name.
-    NAME: "name", Type::Text, "a name: the job's, the timer's, the integration's, the worker's or (persona.set) Cataly's own", [Lead], false;
+    /// A name or Discord category ID.
+    NAME: "name", Type::Text, "a job, timer, integration or worker name; persona.set: Cataly's name; category.set or category.clear: exact category name or decimal ID", [Lead], false;
     /// When a one-shot timer fires.
     AT: "at", Type::Text, "timer.set: an instant with its offset (2026-12-06T09:00:00+09:00) or a delay from now (20m, 1h30m, 2d)", [Lead], false;
     /// A repeating timer's schedule.
@@ -374,7 +374,7 @@ params! {
     /// The working directory.
     CWD: "cwd", Type::Text, "the working directory", [Lead], false;
     /// The model.
-    MODEL: "model", Type::Text, "the model, such as provider/name", [Lead], false;
+    MODEL: "model", Type::Text, "model provider/id; category.set also accepts a unique model ID", [Lead], false;
     /// The owner's message a work session comes from; its words start the session.
     ORIGIN: "origin", Type::Text, "the owner's Discord, Telegram or Slack message the work comes from: his words start the session", [Lead], false;
     /// A read-only work session.

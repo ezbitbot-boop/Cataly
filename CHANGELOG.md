@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.2.21 (2026-12-15)
+
+- Ask Cataly to assign a model to a Discord category, list assignments or clear one.
+  The Ops panel offers the same controls under Assignments. No session key, command
+  or configuration edit is needed. Existing work threads keep their routing.
+- New assignments use local headless work sessions and keep the home conversation
+  with Cataly. Adding watched channels requires a separate choice or explicit request.
+
 ## 0.2.20 (2026-12-14)
 
 - CI checks documentation links, release notes, scripts, workflow permissions and dependency

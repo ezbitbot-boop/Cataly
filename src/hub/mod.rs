@@ -6,6 +6,7 @@
 
 mod avatar;
 pub(crate) mod bridge;
+mod category;
 pub(crate) mod decisions;
 pub(crate) mod dispatch;
 #[cfg(test)]

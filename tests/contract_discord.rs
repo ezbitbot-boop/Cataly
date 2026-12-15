@@ -309,6 +309,106 @@ fn model_picker_requires_an_exact_catalog_id_in_stock_omp() {
     assert!(hub.stop().success());
 }
 
+/// A model selected before the first turn must survive a restart even when stock OMP
+/// has not created a transcript yet. Assigning a category must not send a dummy prompt.
+#[test]
+fn category_assignment_starts_on_the_selected_model_in_stock_omp() {
+    use support::discord::GUILD;
+    use support::panel_models::{callback, original_edit};
+    const CATEGORY: &str = "700000000000000001";
+    const ROOM: &str = "600000000000000003";
+    if !enabled() {
+        return;
+    }
+    let fake = FakeDiscord::start();
+    let model = FakeModel::start();
+    fake.channel(OPS, 0, None);
+    fake.named(CATEGORY, "Development", 4, GUILD);
+    fake.in_category(ROOM, "development", CATEGORY);
+    let extra = format!(
+        "guild = \"{GUILD}\"\nhome = \"{CH}\"\n[work]\nmodel = \"fake/secondary\"\n\
+         [destinations.cataly-ops]\nkind = \"discord\"\nchannel = \"{OPS}\"\n"
+    );
+    let mut hub = hub(&fake, &model, &extra);
+    std::fs::write(
+        hub.root.join("agent/models.yml"),
+        models_yml(model.port, &["primary", "secondary"]),
+    )
+    .unwrap();
+    let path = hub.config_path();
+    hub.write_config(&std::fs::read_to_string(&path).unwrap().replace(
+        &format!("channels = [\"{CH}\"]"),
+        &format!("channels = [\"{CH}\", \"{ROOM}\"]"),
+    ));
+    #[cfg(unix)]
+    std::fs::set_permissions(
+        path.parent().unwrap(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    hub.start();
+    settled(&hub);
+    // Stock OMP only persists the lead's transcript after a turn. Keep the desk unused.
+    let home = 800_000_000_000_000_259;
+    fake.say(FakeDiscord::message(CH, home, OWNER, "hello Cataly"));
+    fake.wait(WAIT, |f| {
+        f.creates()
+            .into_iter()
+            .find(|c| reference(c) == Some(home.to_string()))
+    });
+    settled(&hub);
+    let panel = fake.wait(WAIT, |f| {
+        f.bot_messages(OPS)
+            .into_iter()
+            .find(|m| m["flags"] == 1 << 15)
+            .and_then(|m| m["id"].as_str().map(str::to_owned))
+    });
+    let opened = callback(&fake, || fake.press(OWNER, OPS, &panel, "ops:desk"));
+    let mut menu = original_edit(&fake, &opened);
+    for choice in [CATEGORY, "fake/secondary"] {
+        let select = &menu["components"][0]["components"][0];
+        let picked = callback(&fake, || {
+            fake.interact(
+                OWNER, OPS, menu["id"].as_str().unwrap(), 3,
+                &serde_json::json!({"component_type":3,"custom_id":select["custom_id"],"values":[choice]}),
+            );
+        });
+        menu = original_edit(&fake, &picked);
+    }
+    assert!(
+        std::fs::read_to_string(path)
+            .unwrap()
+            .contains("answer_work"),
+        "{menu}"
+    );
+    assert!(hub.stop().success());
+    hub.start();
+    settled(&hub);
+    // OMP can make multiple provider calls for a turn, including the lead's restart notice.
+    let before = model.seen();
+    assert!(
+        !before.is_empty() && before.iter().all(|m| m == "primary"),
+        "{before:?}"
+    );
+    let id = 800_000_000_000_000_260;
+    fake.say(FakeDiscord::message(ROOM, id, OWNER, "first category turn"));
+    fake.wait(WAIT, |f| {
+        f.creates()
+            .into_iter()
+            .find(|c| reference(c) == Some(id.to_string()))
+    });
+    let requests = model.bodies();
+    let mut turns = requests
+        .iter()
+        .filter(|body| body["messages"].to_string().contains("first category turn"));
+    assert_eq!(
+        turns.next().expect("category request")["model"],
+        "secondary"
+    );
+    assert!(turns.all(|body| body["model"] == "secondary"));
+    assert!(hub.stop().success());
+}
+
 /// Check 7 with stock OMP: the `ask` tool's question (structured questions over rpc-ui) is posted
 /// with buttons; a press by someone else is refused; the owner's press answers OMP, and the turn's
 /// final answer is posted.

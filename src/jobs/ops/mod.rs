@@ -12,6 +12,7 @@
 //! alerts while the panel keeps updating. Owner-only buttons refresh the panel, show the usage
 //! table and mute.
 
+pub(crate) mod category;
 pub(crate) mod media;
 pub(crate) mod recovery;
 pub(crate) mod render;
@@ -1324,15 +1325,7 @@ impl Jobs {
                 })?
                 .discord;
             let pick = picked(&now, &chosen);
-            let mut text = file::set_rendered(
-                text,
-                "discord",
-                "channels",
-                &file::string_list(&pick.channels),
-            );
-            if let Some(home) = pick.home {
-                text = file::set_key(&text, "discord", "home", &home.to_string());
-            }
+            let text = file::watched_channels(text, &pick.channels, pick.home)?;
             applied = pick;
             Ok(text)
         });

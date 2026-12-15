@@ -221,9 +221,22 @@ impl<R: Runtime> Lanes<R> {
         launch: &Launch<'_>,
         cancel: watch::Receiver<bool>,
     ) -> Result<(Arc<R::Session>, Started), StartError> {
-        crate::host::note_process_start(&self.env.store, &launch.spec.target).await;
+        let mut spec = launch.spec.clone();
+        // An untouched desk may have only a prospective file name. Recreate just that draft,
+        // after the previous writer, lease and recovery budget checks on its old identity.
+        if launch.record.desk_draft == Some(true)
+            && let crate::omp::launch::Target::Resume(file) = &spec.target
+            && file
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            spec.target = crate::omp::launch::Target::Fresh(self.session_root(launch.record));
+            spec.expected_id = None;
+        }
+        crate::host::note_process_start(&self.env.store, &spec.target).await;
+        let resuming = spec.expected_id.is_some();
         // One allocation per process attempt keeps its large I/O future out of every lane RPC frame.
-        let started = Box::pin(runtime.start_supervised(launch.spec.clone(), cancel));
+        let started = Box::pin(runtime.start_supervised(spec, cancel));
         // The notice posts while the start goes on: it never ends, so the start's result wins. Boxed
         // for the same reason as the start.
         let notice = Box::pin(async {
@@ -238,10 +251,29 @@ impl<R: Runtime> Lanes<R> {
                 .await;
             std::future::pending().await
         });
-        tokio::select! {
+        let (session, started) = tokio::select! {
             result = started => result,
             never = notice => never,
+        }?;
+        if launch.record.desk_draft.is_some() {
+            let snap = session.snapshot();
+            if !session.alive()
+                || started.held.is_some()
+                || session.model_check().is_some()
+                || !launch.record.desk_matches(&snap)
+                || snap.handle != launch.spec.handle
+                || snap.session_id.as_ref() != Some(&started.session_id)
+                || snap.session_file.as_ref() != Some(&started.file)
+                || resuming && snap.session_id != launch.spec.expected_id
+            {
+                let stopped = stop(&*session).await;
+                return Err(rejected(
+                    "the category session or model could not be verified".into(),
+                    stopped.cleanup,
+                ));
+            }
         }
+        Ok((session, started))
     }
 }
 

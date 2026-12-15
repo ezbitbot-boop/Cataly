@@ -147,7 +147,7 @@ pub fn original_path(token: &str) -> String {
     format!("/webhooks/{APP}/{token}/messages/@original")
 }
 
-fn original_edit(fake: &FakeDiscord, answer: &Seen) -> Value {
+pub fn original_edit(fake: &FakeDiscord, answer: &Seen) -> Value {
     let token = interaction_token(answer);
     let path = original_path(token);
     let (edit, original) = fake.wait(WAIT, |f| {

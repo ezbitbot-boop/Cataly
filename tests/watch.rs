@@ -26,6 +26,7 @@ const CH: &str = "600000000000000001";
 const OPS: &str = "600000000000000002";
 const NEW: &str = "600000000000000003";
 const THIRD: &str = "600000000000000004";
+const CATEGORY: &str = "700000000000000001";
 const WAIT: Duration = Duration::from_secs(30);
 
 /// A hub watching `channels` with the lead on the fake OMP and the ops room in `OPS`.
@@ -124,6 +125,159 @@ fn fresh(n: u64) -> u64 {
         .unwrap()
         .as_millis();
     ((u64::try_from(ms).unwrap() - 1_420_070_400_000) << 22) + n
+}
+
+/// A real owner hand-off authorizes assignment without making an ordinary task or
+/// requiring config edits. The same route resumes after restart, and clear keeps watches.
+#[test]
+fn category_assignment_by_name_survives_restart_and_clears() {
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, &[CH], "");
+    fake.named(CATEGORY, "Development", 4, GUILD);
+    fake.in_category(NEW, "development", CATEGORY);
+    fake.in_category(OPS, "ops", CATEGORY);
+    fake.in_category(CH, "home", CATEGORY);
+    hub.fixture("omp", "lane-answer.json", Some("\"desk reply\""));
+    hub.start();
+    ready(&hub, &fake);
+    let id = fresh(1);
+    fake.say(FakeDiscord::message(
+        CH,
+        id,
+        OWNER,
+        "Watch Development and assign primary",
+    ));
+    answered(&fake, CH, id);
+    let (mut lead, _) = support::LeadBridge::connect(&hub);
+    let mut set = json!({"op":"category.set", "name":"Development", "model":"primary",
+        "message":format!("discord:{CH}/{id}")});
+    let before = config_text(&hub);
+    assert!(
+        lead.tool(&json!({"op":"category.set","name":"Development",
+        "model":"primary","all":true}))
+            .1,
+        "a tool call alone is not an owner request"
+    );
+    assert!(
+        lead.tool(&set).1,
+        "must not silently widen the watched list"
+    );
+    assert_eq!(config_text(&hub), before);
+    set["all"] = json!(true);
+    let (result, error) = lead.tool(&set);
+    assert!(!error, "{result}");
+    assert!(lead.tool(&set).1, "the citation was already used");
+    let route = config_text(&hub);
+    assert!(route.contains("answer_work"), "{route}");
+    assert!(
+        route.contains(&format!("channels = [\"{CH}\", \"{NEW}\"]")),
+        "{route}"
+    );
+    let (assignments, error) = lead.tool(&json!({"op":"category.list"}));
+    assert!(
+        !error && assignments.contains("Development") && assignments.contains("fake/primary"),
+        "{assignments}"
+    );
+    drop(lead);
+    assert!(hub.stop().success());
+    hub.start();
+    ready(&hub, &fake);
+    let next = fresh(2);
+    fake.say(FakeDiscord::message(NEW, next, OWNER, "After restart"));
+    answered(&fake, NEW, next);
+    assert_eq!(
+        replies_to(&fake, NEW, next)[0].body["content"],
+        "desk reply"
+    );
+    let clear = fresh(3);
+    fake.say(FakeDiscord::message(
+        CH,
+        clear,
+        OWNER,
+        "Unassign Development",
+    ));
+    answered(&fake, CH, clear);
+    let (mut lead, _) = support::LeadBridge::connect(&hub);
+    let (result, error) = lead.tool(&json!({"op":"category.clear","name":CATEGORY,
+        "message":format!("discord:{CH}/{clear}")}));
+    assert!(!error, "{result}");
+    assert!(!config_text(&hub).contains("answer_work"));
+    let last = fresh(4);
+    fake.say(FakeDiscord::message(NEW, last, OWNER, "Back to Cataly"));
+    answered(&fake, NEW, last);
+    assert_eq!(replies_to(&fake, NEW, last)[0].body["content"], "ok");
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn category_panel_assigns_only_for_owner_and_rejects_stale_choices() {
+    use support::panel_models::{assert_private, callback, original_edit};
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, &[CH, NEW], &format!("home = \"{CH}\""));
+    fake.named(CATEGORY, "Development", 4, GUILD);
+    fake.in_category(NEW, "development", CATEGORY);
+    hub.write_config(&format!(
+        "{}\n[work]\nmodel = \"fake/second\"\n",
+        config_text(&hub)
+    ));
+    hub.start();
+    let panel = ready(&hub, &fake);
+    let denied = callback(&fake, || fake.press(OTHER, OPS, &panel, "ops:desk"));
+    assert_eq!(denied.body["type"], 4);
+    assert_private(&denied.body["data"]);
+    let press = |message: &str, id: &str, value: Option<&str>| {
+        callback(&fake, || match value {
+            Some(value) => fake.interact(
+                OWNER,
+                OPS,
+                message,
+                3,
+                &json!({
+                "component_type":3,"custom_id":id,"values":[value]}),
+            ),
+            None => fake.press(OWNER, OPS, message, id),
+        })
+    };
+    let choose = |menu: &Value, prefix: &str, value| {
+        let id = menu["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|row| row["components"].as_array().unwrap())
+            .filter_map(|part| part["custom_id"].as_str())
+            .find(|id| id.starts_with(prefix))
+            .unwrap_or_else(|| panic!("{prefix} missing: {menu}"));
+        press(menu["id"].as_str().unwrap(), id, value)
+    };
+    let choices = || {
+        let menu = original_edit(&fake, &press(&panel, "ops:desk", None));
+        original_edit(&fake, &choose(&menu, "ops:desk:category:", Some(CATEGORY)))
+    };
+    let models = choices();
+    let apply = || choose(&models, "ops:desk:pick:", Some("fake/primary"));
+    let applied = original_edit(&fake, &apply());
+    assert!(config_text(&hub).contains("answer_work"), "{applied}");
+    assert_eq!(apply().body["type"], 4, "old menu is not authority");
+    let original = config_text(&hub);
+    let updated = choose(&choices(), "ops:desk:pick:", Some("fake/second"));
+    let switched = original_edit(&fake, &updated);
+    assert!(
+        switched["content"]
+            .as_str()
+            .unwrap()
+            .contains("fake/second"),
+        "{switched}"
+    );
+    assert_ne!(config_text(&hub), original);
+    let clear = choose(&choices(), "ops:desk:clear:", None);
+    let cleared = original_edit(&fake, &clear);
+    assert!(!config_text(&hub).contains("answer_work"), "{cleared}");
+    hub.until(WAIT, || {
+        let work = hub.json(&["status", "work", "--all", "--json"]);
+        (work.as_array()?.len() == 2 && work.as_array()?.iter().all(|w| w["state"] == "closed"))
+            .then_some(())
+    });
+    assert!(hub.stop().success());
 }
 
 /// The owner picks two channels: the file and the running intake follow on the same connection,

@@ -5,13 +5,207 @@
 //! work session and keeps the turn's words out of its own thread when the relay posts them.
 
 use std::path::Path;
+use std::sync::Arc;
 
-use super::Lanes;
-use super::record::{Record, State};
-use crate::host::{Control, Runtime};
+use super::record::{self, OpenInput, Record, State};
+use super::{Lanes, Opening};
+use crate::config::session::RuntimeKind;
+use crate::host::dialogs::GoalStatus;
+use crate::host::{Control, Runtime, Snapshot};
+use crate::relay::discord::Snowflake;
 use crate::relay::discord::intake::NAME;
+use crate::store::lanes::Revision;
+
+fn bound(rec: &Record, snap: &Snapshot) -> bool {
+    rec.handle.as_ref() == Some(&snap.handle)
+        && rec.session_id.is_some()
+        && rec.session_id == snap.session_id
+        && rec.session_file.is_some()
+        && rec.session_file == snap.session_file
+}
+
+impl Record {
+    pub(super) fn desk_matches(&self, snap: &Snapshot) -> bool {
+        snap.stop.is_none()
+            && snap.fallback.is_none()
+            && snap.reason.is_none()
+            && (snap.model.as_ref() == Some(&self.model)
+                || snap.routed_model().as_ref() == Some(&self.model))
+    }
+}
 
 impl<R: Runtime> Lanes<R> {
+    /// Caller holds `desk_change` until the route is published or the new session retired.
+    /// A different selection gets a new conversation, never a model change on the old one.
+    pub(crate) async fn ensure_desk(
+        self: &Arc<Self>,
+        category: Snowflake,
+        model: &str,
+    ) -> Result<String, String> {
+        let config = self.cfg();
+        if let Some(key) = config.answer_work(category)
+            && self.desk_model(key).await.as_deref() == Some(model)
+        {
+            return Ok(key.into());
+        }
+        let key = format!("desk-{category}-{}", crate::host::random_hex(8));
+        let _opening = Opening::enter(&self.opening, &key)?;
+        let _turn = self.turn(&key).await?;
+        let exe = self.admission(&config, None, false).await?;
+        let cwd = if config.lanes.cwd.is_none() {
+            let path = self.env.state_dir.join(&key);
+            crate::sys::fs::ensure_private_dir(&path).map_err(|e| e.to_string())?;
+            Some(path.display().to_string())
+        } else {
+            None
+        };
+        let input = OpenInput {
+            key: key.clone(),
+            title: format!("Discord category {category}"),
+            brief: Some("Answer messages from this category.".into()),
+            checks: serde_json::json!([{"kind":"owner","text":"End this assignment"}]),
+            model: Some(model.into()),
+            cwd,
+            ..OpenInput::default()
+        };
+        let valid = record::validate(&input, &config.lanes)?;
+        let mut rec = Self::build(&valid, &config, crate::host::random_hex(8));
+        rec.runtime = RuntimeKind::Headless;
+        rec.desk_draft = Some(true);
+        rec.startup_cleanup = Some(crate::host::startup::Cleanup::NotSpawned);
+        let (rev, _) = self
+            .allocate_workspace(&mut rec, &valid, None, None)
+            .await?;
+        let result = Box::pin(self.start(
+            rec,
+            rev,
+            exe,
+            &config,
+            super::startup::Ownership::FreshAttempt,
+            &mut super::replies::Reply::default(),
+        ))
+        .await;
+        if result != "started" {
+            return Err(result);
+        }
+        Ok(key)
+    }
+
+    fn desk_live(&self, rec: &Record) -> bool {
+        answers(rec)
+            && rec.state == State::Running
+            && rec.lost.is_none()
+            && self.snapshot(&rec.key).is_some_and(|s| {
+                // An owner's next prompt can clear a past quota warning. On a non-limit
+                // fallback the headless host restores the pin before sending that prompt.
+                bound(rec, &s)
+                    && (rec.desk_matches(&s)
+                        || (s.fallback.as_ref().is_some_and(|f| !f.limit)
+                            && s.idle_for_memory()
+                            && s.requested_model == rec.model))
+            })
+    }
+
+    pub(crate) async fn desk_model(&self, key: &str) -> Option<String> {
+        let (rec, _) = self.load(key).await.ok()?;
+        if !self.desk_live(&rec) {
+            return None;
+        }
+        Some(match rec.thinking {
+            Some(level) => format!("{}:{level}", rec.model),
+            None => rec.model,
+        })
+    }
+
+    /// Called under the lane turn, before either a relay or work.send can write the first input.
+    pub(super) async fn desk_input(&self, rec: &mut Record, rev: Revision) -> Result<(), String> {
+        if rec.desk_draft.is_some() {
+            if !self.desk_live(rec) {
+                return Err("the category session or model cannot be verified".into());
+            }
+            if rec.desk_draft == Some(true) {
+                rec.desk_draft = Some(false);
+                self.save(rec, Some(rev), None).await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn assigned(&self, key: &str) -> bool {
+        self.cfg().lead.as_ref().is_some_and(|lead| {
+            lead.categories
+                .values()
+                .any(|c| c.answer_work.as_deref() == Some(key))
+        })
+    }
+
+    pub(super) fn unassigned_desk(&self, rec: &Record) -> bool {
+        rec.desk_draft.is_some()
+            && matches!(rec.state, State::Starting | State::Running)
+            && rec.intent.is_none()
+            && rec.pending_reopen.is_none()
+            && rec.worktrees.is_empty()
+            && rec.doubt.is_none()
+            && !self.assigned(&rec.key)
+    }
+
+    /// The assignment changed, not the destination of work already handed off. Oversight
+    /// retries after the final turn and its relay reply have both settled.
+    pub(crate) async fn retire_desk(self: &Arc<Self>, key: &str) {
+        let Ok(_turn) = super::turn_lock(&self.turns, key).try_lock_owned() else {
+            return;
+        };
+        if let Ok((rec, rev)) = self.load(key).await
+            && self.unassigned_desk(&rec)
+        {
+            self.retire_unused(rec, rev).await;
+        }
+    }
+
+    pub(super) async fn retire_unused(&self, mut rec: Record, rev: Revision) -> bool {
+        let key = rec.key.clone();
+        let clear = self
+            .env
+            .store
+            .read(move |r| {
+                Ok(r.inbox_open(&key)?.is_empty()
+                    && !r.work_answers_open(NAME)?.iter().any(|h| h.target == key))
+            })
+            .await;
+        if !matches!(clear, Ok(true)) || self.assigned(&rec.key) {
+            return false;
+        }
+        if let Some(session) = self.session(&rec.key) {
+            let snap = session.snapshot();
+            if !bound(&rec, &snap)
+                || !snap.idle_for_memory()
+                || snap
+                    .goal
+                    .as_ref()
+                    .is_some_and(|g| g.status == GoalStatus::Active)
+            {
+                return false;
+            }
+            // A new readback inside close(false) can still veto retirement. Never force a turn.
+            let Ok(stopped) = session.close(false).await else {
+                return false;
+            };
+            if session.alive() || !stopped.cleanup.confirmed() {
+                return false;
+            }
+            rec.startup_cleanup = Some(stopped.cleanup);
+        } else if !matches!(self.previous_exit(&rec).await, Ok(Some(exit)) if exit.confirmed()) {
+            return false;
+        }
+        if let Err(error) = self
+            .commit_close(rec, rev, "category unassigned", Vec::new())
+            .await
+        {
+            crate::log::warn("category session close held", &[("error", &error)]);
+        }
+        true
+    }
+
     /// The work session that takes the owner's message in Discord `room` for its category
     /// (`answer_work`): only while it is open, not closing and on this machine, where its session
     /// file is read; else Cataly takes it (`None`).
@@ -27,8 +221,20 @@ impl<R: Runtime> Lanes<R> {
             return Ok(None);
         };
         let record = self.open_row(&key).await?;
-        if self.cfg().answer_work(category) != Some(key.as_str()) {
+        let config = self.cfg();
+        if config.answer_work(category) != Some(key.as_str()) {
             return Err("the category's work assignment changed during lookup".into());
+        }
+        if let Some((rec, _)) = &record
+            && rec.desk_draft.is_some()
+            && (config
+                .discord
+                .home()
+                .is_some_and(|home| Snowflake::parse(room) == Some(home))
+                || (self.resumed.get().is_some() || self.session(&key).is_some())
+                    && !self.desk_live(rec))
+        {
+            return Ok(None);
         }
         Ok(record.filter(|(rec, _)| answers(rec)).map(|_| key))
     }

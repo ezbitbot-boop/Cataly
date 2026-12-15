@@ -238,6 +238,8 @@ pub(crate) struct Lanes<R: Runtime> {
     turns: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     inboxes: Inboxes,
     opening: Mutex<Vec<String>>,
+    /// Serializes a category change through config publication against orphan cleanup.
+    pub(crate) desk_change: AsyncMutex<()>,
     open_requests: Mutex<Vec<String>>,
     /// The messages running opens make threads from (`thread_from`), each with whether a kickoff
     /// comes: marked for the whole open, before anything is journaled ([`Self::made_thread`]).
@@ -293,6 +295,7 @@ impl<R: Runtime> Lanes<R> {
             turns: Mutex::new(HashMap::new()),
             inboxes: Inboxes::default(),
             opening: Mutex::new(Vec::new()),
+            desk_change: AsyncMutex::new(()),
             open_requests: Mutex::new(Vec::new()),
             threading: Mutex::default(),
             proving: Mutex::default(),
@@ -1069,8 +1072,9 @@ impl<R: Runtime> Lanes<R> {
 
     /// The model barrier's judgement for a lane's main agent (EXT req. 38-39). The bridge reports
     /// the model OMP runs, its thinking level and the fallback OMP announced; the pin or that
-    /// fallback (decision 7) passes. Anything else holds a terminal lane's turn and the lead hears
-    /// it; a headless lane keeps working, and the finding is told once and shown in its status
+    /// fallback (decision 7) passes, except that managed category sessions require their pin.
+    /// Anything else holds a terminal or managed lane's turn; an ordinary headless lane keeps
+    /// working, and the finding is told once and shown in its status
     /// (O11). The pin is what OMP resolved the lane's selector to (`resolved`, HOST req. 27);
     /// before the bridge proved one, the record's model and thinking as written.
     pub(crate) async fn model_check(
@@ -1107,7 +1111,7 @@ impl<R: Runtime> Lanes<R> {
             },
             |r| (r.matches_model(live), r.requested.as_deref()),
         );
-        if (matches || fell_back)
+        if (matches || fell_back && rec.desk_draft.is_none())
             && thinking.is_none_or(|level| live.reported_effort(level) == Some(level))
         {
             self.found_model(&rec.key, None);
@@ -1123,9 +1127,10 @@ impl<R: Runtime> Lanes<R> {
             live.configured.or(live.effective).unwrap_or_default()
         );
         let session = self.session(&rec.key);
-        if session
-            .as_ref()
-            .is_some_and(|s| s.snapshot().runtime == "headless")
+        if rec.desk_draft.is_none()
+            && session
+                .as_ref()
+                .is_some_and(|s| s.snapshot().runtime == "headless")
         {
             let before = self.found_model(&rec.key, Some(&detail));
             // The start told its own finding; a turn tells only a change from it.
@@ -1600,6 +1605,7 @@ impl<R: Runtime> Lanes<R> {
             memory_origin: None,
             empty_owner_admitted: false,
             empty_kickoff_pending: false,
+            desk_draft: None,
         }
     }
 
@@ -2110,7 +2116,7 @@ impl<R: Runtime> Lanes<R> {
         mode: SendMode,
     ) -> Result<String, String> {
         let turn = self.turn(key).await?;
-        let (rec, rev) = self.load(key).await?;
+        let (mut rec, rev) = self.load(key).await?;
         if !rec.open() || rec.intent.is_some() {
             return Err("the work session is closed or closing".into());
         }
@@ -2151,6 +2157,7 @@ impl<R: Runtime> Lanes<R> {
         let session = self
             .session(key)
             .ok_or("the work session is not confirmed live")?;
+        self.desk_input(&mut rec, rev).await?;
         if matches!(mode, SendMode::Steer) {
             return self.steer(&rec, session.as_ref(), text, id).await;
         }
@@ -2533,7 +2540,16 @@ impl<R: Runtime> Lanes<R> {
         key: &str,
         message: Message,
     ) -> Result<crate::host::inbox::Receipt, String> {
-        let (rec, _) = self.load(key).await?;
+        let (mut rec, _) = self.load(key).await?;
+        let turn = if rec.desk_draft.is_some() {
+            let turn = self.turn(key).await?;
+            let rev;
+            (rec, rev) = self.load(key).await?;
+            self.desk_input(&mut rec, rev).await?;
+            Some(turn)
+        } else {
+            None
+        };
         if rec.intent.is_some() || rec.state == State::Closing {
             return Err("the work session is closing".into());
         }
@@ -2552,13 +2568,14 @@ impl<R: Runtime> Lanes<R> {
                 message.identity.as_deref(),
             )
         {
-            self.resume_for_answer(key, s, true, false).await;
+            self.resume_for_answer(key, s, true, turn.is_some()).await;
         }
         let mailbox = self.mailbox(key);
         let (receipt, _, notes) = self
             .inboxes
             .deliver(&mailbox, &message, session.as_deref())
             .await?;
+        drop(turn);
         self.noted(key, notes, false).await;
         // A message the lane's goal keeps out is told at once (LANE req. 47), as for the lead's.
         self.nudge.notify_one();

@@ -452,6 +452,19 @@ has no chat session to answer messages.
 | `stop_words` | list of strings | `[]` (off) | at most 16, each 1–32 characters on one line; matched whole, ignoring case and surrounding blanks | A message of yours that is exactly one of these, with no file, stops the turn under way instead of reaching anyone: in a work session's thread that work session's, elsewhere Cataly's. It is not handed on, it is taken once however often the messenger delivers it, and a reply says what was stopped or that nothing was running. It stops only a turn that was already running when you sent it (one waiting on a question or approval included), and only when it reaches Cataly less than a minute after you sent it, also when it comes late over a lost connection; a turn that started after you sent it (after a restart, for one), or a stop that comes over a minute late, stops nothing, and the reply asks you to send it again. A session in a terminal (`runtime = "tern"`) is not stopped this way; stop it at its terminal. Nothing else is stripped: on Telegram `/stop@your_bot` is not `/stop`. Stopping keeps the conversation; it ends only the turn under way. |
 | `promise_jev` | boolean | `false` | | Use Jev to decide which time, delay, repeat, or work condition in an answer is a promise. See [promise classification](#promise-classification). |
 
+**Assign a category without editing the file.** Tell Cataly “Have Opus handle the
+Development category”, “Who handles each category?” or “Unassign Development”.
+Or open **Assignments** on the Ops panel, choose the category and pick a model or
+clear the assignment. Only the owner can change it. Cataly opens a local headless work
+session and saves its key as `answer_work`. No separate bot or manual reload is needed.
+The session counts against the usual work limits. Use the home channel for management.
+
+Assignments apply to watched channels, not every channel the bot can see. To add channels
+use **Watched channels**, or explicitly ask Cataly to watch the category's channels as
+part of the assignment. The latter adds its current text channels and forums, excluding
+the Ops destination. Clearing an assignment does not remove watched channels. Existing
+work threads keep their own routing. Messages already handed off keep their original target.
+
 **Per Discord category.** Set `work_threads` in `[cataly.categories.<id>]` to choose who
 answers in the work threads of one Discord category. Use the category ID, not a channel ID.
 For a forum post, the forum's category counts. Threads with no override, including those outside

@@ -664,6 +664,14 @@ impl FakeDiscord {
         );
     }
 
+    /// A named text channel exposed both in the guild listing and by channel lookup.
+    pub fn in_category(&self, id: &str, name: &str, parent: &str) {
+        self.state.lock().unwrap().channels.insert(
+            id.into(),
+            json!({"id": id, "name": name, "type": 0, "guild_id": GUILD, "parent_id": parent}),
+        );
+    }
+
     /// Deletes channel `id`, as the owner does in Discord: it leaves the server's list and
     /// reading it answers unknown channel.
     pub fn delete_channel(&self, id: &str) {

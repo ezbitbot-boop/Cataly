@@ -273,6 +273,15 @@ impl<R: Runtime> Lanes<R> {
             Ok(None) => {}
             Err(reason) => return format!("held: recovery state unreadable: {reason}"),
         }
+        if !rec.open() || self.session(key).is_some() {
+            return "already closed or live".into();
+        }
+        if self.unassigned_desk(&rec)
+            && let Ok(_change) = self.desk_change.try_lock()
+            && self.retire_unused(rec.clone(), rev).await
+        {
+            return "category unassigned".into();
+        }
         let (Some(id), Some(file)) = (rec.session_id.clone(), rec.session_file.clone()) else {
             return self.recover_without_session(&mut rec, rev).await;
         };
@@ -294,6 +303,7 @@ impl<R: Runtime> Lanes<R> {
         rec.lost = None;
         let was_active = matches!(rec.state, State::Running | State::Rejected | State::Claimed);
         let reopening = rec.pending_reopen.is_some();
+        let desk = rec.desk_draft.is_some() && !reopening;
         if reopening {
             rec.prev = Some(State::Running);
             rec.state = State::Held;
@@ -318,6 +328,10 @@ impl<R: Runtime> Lanes<R> {
         let Some(session) = self.session(key) else {
             return format!("not restarted: {outcome}");
         };
+        // A managed desk never has a goal to resume. Its verified binding may be a new draft.
+        if desk {
+            return "restarted".into();
+        }
         if session.snapshot().session_id.as_deref() != Some(id.as_str()) {
             return "restarted on another session; held for inspection".into();
         }
@@ -333,8 +347,12 @@ impl<R: Runtime> Lanes<R> {
         if !was_active {
             return "restarted; stays held (goal paused)".into();
         }
+        self.resume_recovered_goal(key, &*session).await
+    }
+
+    async fn resume_recovered_goal(&self, key: &str, session: &R::Session) -> String {
         match goal_to(
-            &*session,
+            session,
             "resume",
             &[GoalStatus::Active, GoalStatus::Complete],
         )

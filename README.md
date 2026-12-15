@@ -39,7 +39,9 @@
   appears in Discord. When Cataly needs a choice from you, a question card appears,
   and a plain-text reply answers it too. Only your presses and replies count.
 - **A live panel in `#cataly-ops`.** One message that keeps itself current: host
-  load, running sessions, provider usage and the state of your jobs.
+  load, running sessions, provider usage and the state of your jobs. Choose **Assignments**
+  or tell Cataly “Have Opus handle the Development category.” Cataly opens a session for
+  its watched channels. Ask who's assigned or say “Unassign Development” to switch back.
 - **Voice calls.** Talk to Cataly in a Discord voice channel, with a daily time and
   cost cap.
 - **Other PCs over SSH.** Run work on another machine you own, pinned by its host

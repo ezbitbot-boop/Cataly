@@ -1326,7 +1326,10 @@ impl<T: Runtime> Intake<T> {
             };
             return self.refuse(press, refusal).await;
         }
-        if press.custom_id == models::OPEN || press.custom_id.starts_with("ops:model:") {
+        if press.custom_id == models::OPEN
+            || press.custom_id.starts_with("ops:model:")
+            || press.custom_id.starts_with(models::DESK)
+        {
             return self.model_press(press, lang).await;
         }
         if press

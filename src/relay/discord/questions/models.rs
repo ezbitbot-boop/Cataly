@@ -1,4 +1,4 @@
-//! Owner controls on the ops panel. Each menu names both a process and its conversation.
+//! Owner model controls on the ops panel, for a live conversation or a category.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,8 +12,9 @@ use crate::jobs::ops::render::{self, models as ui};
 use crate::{log, sys::secrets};
 
 mod choices;
+mod desk;
 
-pub(super) use ui::OPEN;
+pub(super) use ui::{OPEN, desk::OPEN as DESK};
 
 enum Action<'a> {
     Open,
@@ -104,6 +105,16 @@ fn line(content: &str) -> Value {
     json!({"content": text, "components": [], "allowed_mentions": {"parse": []}})
 }
 
+fn check_selector(selector: &str, lang: Language) -> Result<(), &'static str> {
+    if selector.len() > 256 || crate::lanes::record::model_error(selector).is_some() {
+        return Err(match lang {
+            Language::Korean => "정확한 provider/id를 입력해 주세요 (최대 256바이트).",
+            Language::English => "Enter an exact provider/id, up to 256 bytes.",
+        });
+    }
+    Ok(())
+}
+
 impl<T: Runtime> Intake<T> {
     fn model_targets(&self) -> Vec<ui::Target> {
         let mut lanes = self.lanes.live_model_sessions();
@@ -141,22 +152,32 @@ impl<T: Runtime> Intake<T> {
         Ok(press.channel == channel)
     }
 
+    fn authorized_model_press(
+        &self,
+        press: &Press,
+        config: &Config,
+        destination: Option<&Destination>,
+    ) -> bool {
+        let active = self.jobs.ctx().config.borrow();
+        active
+            .discord
+            .owner
+            .is_some_and(|owner| press.by_owner(self.application, owner))
+            && (!press.custom_id.starts_with(DESK)
+                || (press.guild.is_some() && press.guild == active.discord.guild))
+            && active.discord.guild == config.discord.guild
+            && active.ops.destination == config.ops.destination
+            && ops_destination(&active).as_ref() == destination
+    }
+
     /// Called after the application and owner check, including for a modal submission.
     pub(super) async fn model_press(&self, press: &Press, lang: Language) {
         let reply = |body| self.reply(press, body);
         let refuse = |text: &str| reply(render::private(text));
         let config = Arc::clone(&self.jobs.ctx().config.borrow());
         let destination = ops_destination(&config);
-        let authorized = || {
-            let active = self.jobs.ctx().config.borrow();
-            active
-                .discord
-                .owner
-                .is_some_and(|owner| press.by_owner(self.application, owner))
-                && active.discord.guild == config.discord.guild
-                && active.ops.destination == config.ops.destination
-                && ops_destination(&active) == destination
-        };
+        let desk = press.custom_id.starts_with(DESK);
+        let authorized = || self.authorized_model_press(press, &config, destination.as_ref());
         let room = if authorized() {
             self.is_model_channel(press, destination.as_ref(), config.discord.guild)
                 .await
@@ -165,8 +186,11 @@ impl<T: Runtime> Intake<T> {
         };
         let room = room.map(|allowed| allowed && authorized());
         if let Some(text) = channel_refusal(&room, lang) {
-            refuse(text).await;
+            refuse(if desk { desk::retry(lang) } else { text }).await;
             return;
+        }
+        if desk {
+            return self.desk_press(press, &config, lang).await;
         }
         let targets = self.model_targets();
         let Some(action) = Action::parse(press) else {
@@ -308,11 +332,7 @@ impl<T: Runtime> Intake<T> {
             };
             persist
         } else {
-            if selector.len() > 256 || crate::lanes::record::model_error(selector).is_some() {
-                let why = match lang {
-                    Language::Korean => "정확한 provider/id를 입력해 주세요 (최대 256바이트).",
-                    Language::English => "Enter an exact provider/id, up to 256 bytes.",
-                };
+            if let Err(why) = check_selector(selector, lang) {
                 return line(&format!("{} · {why}", target.key));
             }
             true

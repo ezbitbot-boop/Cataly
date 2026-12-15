@@ -79,6 +79,10 @@ impl<R: Runtime> Lanes<R> {
             owner: authorized,
         });
         pending.episode_ms = episode.started_ms;
+        // An explicit reopen of a retired conversation is a manual lane, not an orphan.
+        if rec.desk_draft.is_some() {
+            rec.desk_draft = self.assigned(key).then_some(false);
+        }
         rec.intent = None;
         rec.prev = Some(State::Running);
         rec.state = State::Held;

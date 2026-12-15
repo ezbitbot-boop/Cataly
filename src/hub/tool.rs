@@ -63,6 +63,8 @@ const DESCRIPTION: &str = "Cataly's records and watches. op is one of: answer (m
     is for, thread?: discord:<thread> or none, default that session's own; no message needed: follow a PR you \
     opened or worked on and its feedback, checks and merge reach the owner, and the session's thread too; \
     following again replaces key and thread; unfollow when it is done). \
+    category.list (name?, model?: filter each list by substring): Discord categories, watched channel counts, \
+    assignments and model choices. \
     call.result (call: the tool call ID of one of your own calls this tool gave up \
     waiting for, as its error names it): that call's own result, exactly as it would have come, \
     once it has finished (it waits up to 50 s while the call still runs); never repeat such a \
@@ -74,8 +76,13 @@ const DESCRIPTION: &str = "Cataly's records and watches. op is one of: answer (m
     check. Restarts once your reply is posted, even while work sessions run: tell the owner what it interrupts), \
     chat.restart (message; after your reply), config.reload (message), job.enable|job.disable (name, message), \
     voice.restart (message), voice.reply (voice, text, \
-    title?: the subject; the voice request is the owner's word), model.set (model, \
-    message), persona.set (name?: a name his message says, text?: whole sentences or whole lines of personality copied word for word from his message, not a fragment; at least one; message), \
+    title?: the subject; the voice request is the owner's word), model.set (model, message). \
+    “Have X handle the Research category” or “switch Research to X”: category.set (name, model, message, all?), \
+    not model.set or work.open. Only watched channels; all: true adds current text/forum channels ONLY when \
+    the owner explicitly asks to watch them. If none watched, ask permission first. “Unassign Research”: \
+    category.clear (name, message) keeps watches. Use category.list for the exact unique category name or \
+    decimal ID and model provider/id; honor explicit selectors and ask which if ambiguous. \
+    persona.set (name?: a name his message says, text?: whole sentences or whole lines of personality copied word for word from his message, not a fragment; at least one; message), \
     avatar.set (message: his message with one JPEG, PNG or GIF image attached; you name no address), \
     worker.add (host, name?, host_key?, repo?, work?, tailscale?, message), omp.reset (message, reset?: \
     omit reset to list saved resets; for a spend explicitly requested by the owner use the same message \
@@ -263,6 +270,10 @@ pub(crate) async fn call(hub: &Arc<Hub>, input: &Value) -> Result<String, String
         "answer" => answer(hub, input, false).await,
         "hub.restart.result" => answer(hub, input, true).await,
         "digest" => digest(hub, input).await,
+        "category.list" => {
+            let name = p::NAME.text(input);
+            Box::pin(super::category::list(hub, name, p::MODEL.text(input))).await
+        }
         "update.install" => super::updater::install(hub, input).await,
         "pr.follow" | "pr.unfollow" => super::owner::follow(hub, op, input).await,
         op if super::owner::OPS.contains(&op) => super::owner::act(hub, op, input).await,

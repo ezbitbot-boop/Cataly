@@ -917,13 +917,14 @@ pub(crate) fn panel(p: &Panel, lang: Language, version: &str) -> Value {
     if let Some(v) = &voice {
         parts.extend([separator(), text_display(v)]);
     }
+    // No divider before the controls: five detail sections plus voice use all 40 components.
     parts.extend([
-        separator(),
         json!({ "type": 1, "components": [
             button(t(lang, "새로고침", "Refresh"), "🔄", REFRESH, PRIMARY),
             mute,
-            button(t(lang, "감시 채널", "Watched channels"), "📡", WATCH, SECONDARY),
+            watch_button(lang),
             button(t(lang, "모델", "Models"), "🎛️", models::OPEN, SECONDARY),
+            button(t(lang, "담당자", "Assignments"), "👥", models::desk::OPEN, SECONDARY),
         ]}),
         text_display(&last),
     ]);
@@ -949,6 +950,15 @@ fn separator() -> Value {
 
 fn button(label: &str, emoji: &str, id: &str, style: u8) -> Value {
     json!({ "type": 2, "style": style, "label": cut(label, 80), "emoji": { "name": emoji }, "custom_id": id })
+}
+
+fn watch_button(lang: Language) -> Value {
+    button(
+        t(lang, "감시 채널", "Watched channels"),
+        "📡",
+        WATCH,
+        SECONDARY,
+    )
 }
 
 /// Keeps text displays within Discord's total: the longest shortened until all fit in `max`.
@@ -2052,6 +2062,7 @@ pub(crate) mod tests {
                 ("1시간 조용히", MUTE, 2),
                 ("감시 채널", WATCH, 2),
                 ("모델", models::OPEN, 2),
+                ("담당자", models::desk::OPEN, 2),
             ]
         );
         let en = panel(&sample(), Language::English, "0.1.1");
@@ -2076,7 +2087,8 @@ pub(crate) mod tests {
                 "Refresh",
                 "Mute 1 hour",
                 "Watched channels",
-                "Models"
+                "Models",
+                "Assignments"
             ]
         );
     }

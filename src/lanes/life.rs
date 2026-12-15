@@ -683,16 +683,21 @@ impl<R: Runtime> Lanes<R> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&rec.key);
         self.emit(
-            Emit::new(EventKind::WorkEnded, Severity::Info, true, &rec.key)
-                .with("lane", &rec.key)
-                .with(
-                    "reason",
-                    if intent.outcome == "completed" {
-                        "finished"
-                    } else {
-                        "stopped"
-                    },
-                ),
+            Emit::new(
+                EventKind::WorkEnded,
+                Severity::Info,
+                rec.desk_draft.is_none(),
+                &rec.key,
+            )
+            .with("lane", &rec.key)
+            .with(
+                "reason",
+                if intent.outcome == "completed" {
+                    "finished"
+                } else {
+                    "stopped"
+                },
+            ),
         );
         Ok(super::preservation::close_answer(
             &intent.outcome,

@@ -9,6 +9,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use super::{FILE_MAX, WORK_CAPACITY, describe, parse, sha256_hex};
+use crate::relay::discord::Snowflake;
 use crate::sys::fs::{create_atomic, read_private, write_atomic};
 
 mod lead_model;
@@ -245,6 +246,86 @@ pub(crate) fn set_omp_path(text: &str, path: &str) -> Result<String, String> {
     source::set_table_setting(text, settings, omp.span(), "path", &rendered, "path")
 }
 
+/// Update Discord's watch list and, when needed, pin a previously implicit home.
+pub(crate) fn watched_channels(
+    text: &str,
+    channels: &[Snowflake],
+    home: Option<Snowflake>,
+) -> Result<String, String> {
+    let set = |text: &str, key: &str, value: &str| {
+        let doc = source::document(text)?;
+        let discord = doc.get_ref().get("discord").ok_or("missing [discord]")?;
+        let settings = discord.get_ref().as_table().ok_or("invalid [discord]")?;
+        source::set_table_setting(text, settings, discord.span(), key, value, "channels")
+    };
+    let mut text = set(text, "channels", &string_list(channels))?;
+    if let Some(home) = home {
+        text = set(&text, "home", &toml_string(&home.to_string()))?;
+    }
+    Ok(text)
+}
+
+/// Only edit the answer route. The owner may separately route work threads in this category.
+pub(crate) fn category_answer(
+    text: &str,
+    id: Snowflake,
+    key: Option<&str>,
+) -> Result<String, String> {
+    let section = cataly_section(text)?;
+    let document = source::document(text)?;
+    let name = id.to_string();
+    let field = "answer_work";
+    let lead = document
+        .get_ref()
+        .get(section)
+        .ok_or("configure Cataly first")?;
+    let mut layout = lead.span();
+    let mut table = lead.get_ref().as_table().ok_or("invalid chat settings")?;
+    for (segment, suffix) in [
+        ("categories", format!("categories.{id}")),
+        (&name, name.clone()),
+    ] {
+        let Some(entry) = table.get(segment) else {
+            let value = toml_string(key.ok_or("no category assignment")?);
+            if text.get(layout.clone()).is_some_and(|s| s.starts_with('{')) {
+                return source::set_table_setting(
+                    text,
+                    table,
+                    layout,
+                    &format!("{suffix}.{field}"),
+                    &value,
+                    "model",
+                );
+            }
+            return Ok(append_setting(
+                text,
+                &format!("{section}.categories.{id}"),
+                field,
+                &value,
+            ));
+        };
+        if text
+            .get(entry.span())
+            .is_some_and(|s| s.starts_with(['[', '{']))
+        {
+            layout = entry.span();
+        }
+        table = entry.get_ref().as_table().ok_or("invalid category table")?;
+    }
+    if let Some(key) = key {
+        return source::set_table_setting(
+            text,
+            table,
+            layout,
+            field,
+            &toml_string(key),
+            "work_threads",
+        );
+    }
+    let (name, value) = table.get_key_value(field).ok_or("no category assignment")?;
+    source::remove_assignment(text, layout, name.span().start, value.span().end)
+}
+
 /// Writes a setting to the existing `[workers.NAME]`, including a legacy capacity key.
 pub(crate) fn set_worker_setting(
     text: &str,
@@ -469,6 +550,25 @@ pub(crate) fn set_voice_setting(text: &str, key: &str, rendered: &str) -> Result
 mod tests {
     use super::*;
     use crate::config;
+
+    #[test]
+    fn assignment_edits_keep_work_threads_and_other_settings() {
+        let id = Snowflake::parse("123").unwrap();
+        for text in [
+            "[cataly]\nmodel='fake/chat'\n[cataly.categories.123]\nwork_threads='work' # keep\n",
+            "[lead]\nmodel='fake/chat'\ncategories.123.work_threads='work' # keep\n",
+            "cataly = {model='fake/chat', categories={'123'={work_threads='work'}}} # keep\n",
+        ] {
+            let mut edited = text.to_owned();
+            for target in [Some("desk-1"), Some("desk-2"), None] {
+                edited = category_answer(&edited, id, target).unwrap();
+                let config = config::parse(&edited).unwrap();
+                assert_eq!(config.answer_work(id), target, "{edited}");
+                assert!(config.lane_threads_by_category());
+                assert!(edited.contains("# keep"));
+            }
+        }
+    }
 
     /// A 0.2.3 config with the retired `hold` still loads; the key is named for one notice.
     #[test]

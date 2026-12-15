@@ -221,6 +221,10 @@ pub(crate) struct Record {
     /// A requested first message still owns the opening of the new thread.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) empty_kickoff_pending: bool,
+    /// Only managed category sessions have this marker. Clear the draft bit durably before
+    /// admitting any input: OMP may not create the transcript until its first turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) desk_draft: Option<bool>,
 }
 
 pub(crate) const fn default_priority() -> u8 {

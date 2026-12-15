@@ -290,7 +290,8 @@ fn the_panel_speaks_english_when_asked() {
             ("Refresh", "ops:refresh"),
             ("Mute 1 hour", "ops:mute"),
             ("Watched channels", "ops:watch"),
-            ("Models", "ops:model")
+            ("Models", "ops:model"),
+            ("Assignments", "ops:desk")
         ]
     );
     assert!(hub.stop().success());

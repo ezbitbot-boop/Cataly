@@ -1,5 +1,7 @@
 //! Private session and model pickers for the ops panel.
 
+pub(crate) mod desk;
+
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
@@ -106,13 +108,24 @@ pub(crate) fn targets(all: &[Target], page: usize, lang: Language) -> Map<String
         .take(PICKER_MAX)
         .map(|target| json!({"label": name(target, lang), "value": target.binding()}))
         .collect();
-    let mut rows = vec![select_row(TARGET, t(lang, "세션", "Session"), &options)];
+    let rows = vec![select_row(TARGET, t(lang, "세션", "Session"), &options)];
     let prompt = t(
         lang,
         "모델을 바꿀 세션을 고르세요.",
         "Choose a session to change its model.",
     );
-    if pages == 1 {
+    paged(prompt, rows, page, pages, PAGE, lang)
+}
+
+fn paged(
+    prompt: &str,
+    mut rows: Vec<Value>,
+    page: usize,
+    pages: usize,
+    prefix: &str,
+    lang: Language,
+) -> Map<String, Value> {
+    if pages <= 1 {
         return message(prompt, &rows);
     }
     let mut navigation = Vec::with_capacity(2);
@@ -120,7 +133,7 @@ pub(crate) fn targets(all: &[Target], page: usize, lang: Language) -> Map<String
         navigation.push(button(
             t(lang, "이전", "Previous"),
             "⬅️",
-            &format!("{PAGE}{}", page - 1),
+            &format!("{prefix}{}", page - 1),
             SECONDARY,
         ));
     }
@@ -128,7 +141,7 @@ pub(crate) fn targets(all: &[Target], page: usize, lang: Language) -> Map<String
         navigation.push(button(
             t(lang, "다음", "Next"),
             "➡️",
-            &format!("{PAGE}{}", page + 1),
+            &format!("{prefix}{}", page + 1),
             SECONDARY,
         ));
     }
@@ -236,12 +249,7 @@ pub(crate) fn choices(
             &options,
         ));
     }
-    rows.push(json!({"type": 1, "components": [button(
-        t(lang, "직접 입력", "Enter model"),
-        "⌨️",
-        &format!("{TYPE}{binding}"),
-        PRIMARY,
-    )]}));
+    rows.push(json!({"type": 1, "components": [entry_button(&format!("{TYPE}{binding}"), lang)]}));
     let name = plain(&name(target, lang));
     let current = t(lang, "현재 모델", "Current model");
     let model = if target.model.is_empty() {
@@ -260,15 +268,18 @@ pub(crate) fn choices(
     Value::Object(message(&content, &rows))
 }
 
-/// The modal response for entering a model directly for this session.
-pub(crate) fn modal(target: &Target, lang: Language) -> Value {
+fn entry_button(id: &str, lang: Language) -> Value {
+    button(t(lang, "직접 입력", "Enter model"), "⌨️", id, PRIMARY)
+}
+
+fn input_modal(id: &str, description: &str, lang: Language) -> Value {
     json!({"type": 9, "data": {
-        "custom_id": format!("{SUBMIT}{}", target.binding()),
+        "custom_id": id,
         "title": t(lang, "모델 변경", "Change model"),
         "components": [{
             "type": 18,
             "label": t(lang, "모델 선택자", "Model selector"),
-            "description": name(target, lang),
+            "description": description,
             "component": {
                 "type": 4,
                 "custom_id": INPUT,
@@ -279,6 +290,15 @@ pub(crate) fn modal(target: &Target, lang: Language) -> Value {
             },
         }],
     }})
+}
+
+/// The modal response for entering a model directly for this session.
+pub(crate) fn modal(target: &Target, lang: Language) -> Value {
+    input_modal(
+        &format!("{SUBMIT}{}", target.binding()),
+        &name(target, lang),
+        lang,
+    )
 }
 
 #[cfg(test)]

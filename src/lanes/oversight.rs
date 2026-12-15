@@ -418,6 +418,11 @@ impl<R: Runtime> Lanes<R> {
 
     /// Resume a submitted close as soon as its session is idle and its inbox is clear.
     async fn oversee(self: &Arc<Self>, rec: &Record) {
+        if self.unassigned_desk(rec)
+            && let Ok(_change) = self.desk_change.try_lock()
+        {
+            self.retire_desk(&rec.key).await;
+        }
         if rec.state == State::Claimed {
             self.start_proof(rec);
             return;
