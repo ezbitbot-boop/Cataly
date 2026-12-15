@@ -57,6 +57,9 @@ pub(crate) async fn find_panel(
             if let Some(children) = component.get("components").and_then(Value::as_array) {
                 components.extend(children);
             }
+            if let Some(accessory) = component.get("accessory").filter(|v| v.is_object()) {
+                components.push(accessory);
+            }
         }
     }
     if page.is_empty() {
@@ -201,5 +204,36 @@ mod tests {
         ];
         assert_eq!(requests(&seen), expected.repeat(2));
         assert_eq!(requests(&other_seen), expected);
+    }
+
+    #[tokio::test]
+    async fn panel_recovery_finds_refresh_inside_section_accessory() {
+        let message = json!({
+            "id": "100",
+            "author": { "id": "1" },
+            "components": [{
+                "type": 17,
+                "components": [{
+                    "type": 9,
+                    "components": [{ "type": 10, "content": "status" }],
+                    "accessory": { "type": 2, "custom_id": render::REFRESH }
+                }]
+            }]
+        });
+        let (base, _seen) = canned(vec![
+            answer("200 OK", &json!({ "id": "1" })),
+            answer("200 OK", &json!([message])),
+        ])
+        .await;
+        let media = Media::default();
+        let messages = Messages {
+            rest: Arc::new(Rest::new(base, "token", None).unwrap()),
+            now: 0,
+            media: &media,
+        };
+        assert!(matches!(
+            messages.find_panel("10", None).await,
+            Ok(Found::Message(id)) if id == "100"
+        ));
     }
 }
