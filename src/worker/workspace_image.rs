@@ -1,7 +1,7 @@
 //! The macOS worker's private, on-demand copy of its serving executable.
 
 use std::fs::{File, Permissions};
-use std::io::{self, Read as _, Seek as _};
+use std::io::{self, Read as _, Seek as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::sync::Arc;
@@ -45,11 +45,18 @@ impl Image {
         let source = self.0.as_ref().map_err(Clone::clone)?;
         let mut captured = Arc::clone(source).lock_owned().await;
         if let Some(pinned) = &captured.pinned {
-            return Ok(pinned.path.clone());
+            if std::fs::symlink_metadata(&pinned.path).is_ok_and(|m| m.is_file()) {
+                return Ok(pinned.path.clone());
+            }
+            captured.pinned = None;
         }
         // The hub can write under its worker root. Keep the verifier in the private parent,
         // alongside the hub roots, with a distinct name for each serving process.
-        let parent = root.parent().ok_or("worker root has no parent")?.to_owned();
+        let parent = root
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or("worker root has no parent")?
+            .to_owned();
         tokio::task::spawn_blocking(move || {
             let pinned = Pinned::create(&parent, &mut captured.source)
                 .map_err(|e| format!("pinning the serving worker executable: {e}"))?;
@@ -88,6 +95,7 @@ impl Pinned {
                 "worker executable shrank",
             ));
         }
+        destination.flush()?;
         destination.set_permissions(Permissions::from_mode(0o500))?;
         Ok(pinned)
     }
@@ -131,5 +139,28 @@ mod tests {
 
         assert!(ran.status.success());
         assert_eq!(ran.stdout, b"original image\n");
+    }
+
+    #[tokio::test]
+    async fn workspace_launch_repins_missing_executable_and_guards_empty_parent() {
+        let parent = private::tests::scratch("workspace-verifier-repin");
+        let root = parent.join("123456");
+        private::ensure_private_dir(&root).unwrap();
+        let original = parent.join("original");
+        std::fs::write(&original, "#!/bin/sh\nprintf 'pinned image\\n'\n").unwrap();
+        private::tests::make_executable(&original);
+        let image = Image(Ok(Image::open(&original).unwrap()));
+        std::fs::remove_file(&original).unwrap();
+
+        let err = image.program(Path::new("bare-relative")).await.unwrap_err();
+        assert_eq!(err, "worker root has no parent");
+
+        let first = image.program(&root).await.unwrap();
+        std::fs::remove_file(&first).unwrap();
+
+        let second = image.program(&root).await.unwrap();
+        let ran = std::process::Command::new(&second).output().unwrap();
+        assert!(ran.status.success());
+        assert_eq!(ran.stdout, b"pinned image\n");
     }
 }
