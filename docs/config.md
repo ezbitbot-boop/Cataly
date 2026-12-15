@@ -1633,6 +1633,28 @@ Every job has `kind` and these common keys:
 
 Command jobs (`cron`, `once`, `probe`) also run with `CATALY_JOB=<name>` set.
 
+### Questions in an independent OMP terminal
+
+When you ask Cataly to relay questions from a specific terminal session, it can set
+`job.questions` with a unique `name`, your original `message` and a read-only `argv`.
+For example, `["tail", "-c", "65536", "/absolute/path/to/session.jsonl"]` reads the
+latest entries of one session. For a remote terminal, use a noninteractive SSH command
+that returns the same tail. Use only a known, trusted file and host. The command runs
+without a local shell, once immediately and then ten seconds after each successful read.
+Keep the journal and any login material out of the arguments.
+
+The reader looks for an unanswered `ask` tool call or execution start in the latest turn.
+It reads up to 64 KiB per stream in memory. Output must include complete newline-terminated
+records for the question and any later result. A failed read, oversized response or
+10-second timeout reports a gap once and backs off up to one minute. On reconnect a still
+pending question is noticed even without another write. Cataly gets an urgent `stream.line`
+with the job and request, never the form or reply. The last call digest survives hub
+restarts. Cataly checks that the question is current before passing it on. A journal alone
+cannot prove the terminal is live. Questions resolved between reads need no notification.
+The watch cannot answer a prompt. List it with `jobs` and remove it with `job.stop`.
+Stop the watch before rolling back to a version without this operation. Older hubs skip
+the unfamiliar filter shape.
+
 ### Command jobs
 
 | Kind | Keys | Allowed |

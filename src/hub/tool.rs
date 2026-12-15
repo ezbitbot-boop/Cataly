@@ -40,7 +40,9 @@ const DESCRIPTION: &str = "Cataly's records and watches. op is one of: answer (m
     the only way an answer reaches the owner: your final message is not posted. hub.restart.result (message, text, \
     attach?): posts the recorded restart follow-up's result once to the original request, with no room override. \
     jobs, job.start (name, argv, \
-    filter, restarts?, delay?, silence?, low?), job.stop (name), job.run (name: one dry run of an owner job); \
+    filter, restarts?, delay?, silence?, low?), job.questions (name, argv, message: the owner's request; \
+    for one independent OMP terminal, run argv every 10s to read its latest JSONL entries, for example \
+    tail -c 65536 /absolute/session.jsonl; an open ask wakes you once, never answers it), job.stop (name), job.run (name: one dry run of an owner job); \
     timers, timer.set (name, text: your note to yourself, at: an instant with its offset or a delay such as 20m, \
     or cron with zone for a repeating one; message?: the owner message it answers, kept answerable while the timer \
     lasts): at that time text comes back to you as [event timer.fired] and wakes you; act on it, and answer the \
@@ -225,7 +227,7 @@ pub(crate) async fn call(hub: &Arc<Hub>, input: &Value) -> Result<String, String
     };
     match op {
         "jobs" => Ok(hub.streams.list()),
-        "job.start" => hub.streams.start(input).await,
+        "job.start" | "job.questions" => hub.streams.start(input).await,
         "job.stop" => hub.streams.stop(p::NAME.need(input, 64, true)?).await,
         "timers" => hub.timers.list().await,
         "promise.end" => {

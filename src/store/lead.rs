@@ -163,6 +163,8 @@ pub(crate) enum LeadWrite {
         name: String,
         run: String,
         spec: String,
+        /// Committed with the observation that suppresses its replay.
+        notice: Option<Box<super::NewEvent>>,
     },
     StreamRemove {
         name: String,
@@ -301,6 +303,27 @@ fn boundaries_of<T: serde::de::DeserializeOwned + Default>(value: Option<&str>) 
         .unwrap_or_default()
 }
 
+/// Recording a wake and remembering its call is one write, conditional on the same start.
+fn save_progress(
+    tx: &Transaction<'_>,
+    job: (&str, &str),
+    spec: &str,
+    notice: Option<&super::NewEvent>,
+) -> rusqlite::Result<LeadDone> {
+    let (name, run) = job;
+    let count = tx.execute(
+        "UPDATE stream_jobs SET spec = ?2 \
+         WHERE name = ?1 AND IFNULL(json_extract(spec, '$.run'), '') = ?3",
+        params![name, spec, run],
+    )?;
+    if count == 1
+        && let Some(event) = notice
+    {
+        super::writer::append_events(tx, vec![event.clone()])?;
+    }
+    Ok(LeadDone::Count(count))
+}
+
 pub(crate) fn write(tx: &Transaction<'_>, w: &LeadWrite, now: i64) -> rusqlite::Result<LeadDone> {
     Ok(match w {
         LeadWrite::StreamSave { name, spec } => LeadDone::Count(tx.execute(
@@ -308,11 +331,12 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &LeadWrite, now: i64) -> rusqlite::
              ON CONFLICT (name) DO UPDATE SET spec = excluded.spec",
             params![name, spec, now],
         )?),
-        LeadWrite::StreamProgress { name, run, spec } => LeadDone::Count(tx.execute(
-            "UPDATE stream_jobs SET spec = ?2 \
-             WHERE name = ?1 AND IFNULL(json_extract(spec, '$.run'), '') = ?3",
-            params![name, spec, run],
-        )?),
+        LeadWrite::StreamProgress {
+            name,
+            run,
+            spec,
+            notice,
+        } => save_progress(tx, (name, run), spec, notice.as_deref())?,
         LeadWrite::StreamRemove { name } => {
             LeadDone::Count(tx.execute("DELETE FROM stream_jobs WHERE name = ?1", [name])?)
         }

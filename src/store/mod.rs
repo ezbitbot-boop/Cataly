@@ -117,7 +117,7 @@ pub(crate) struct EventRecord {
 }
 
 /// An event to append, with the destinations it is routed to.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NewEvent {
     pub(crate) at_ms: i64,
     pub(crate) job: String,
