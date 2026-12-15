@@ -4,14 +4,15 @@
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use super::{Filter, Spec, Streams};
 use crate::config::{Config, journals::Source};
-use crate::host::inbox;
+use crate::host::{dialogs, inbox};
 use crate::jobs::event::{self, EventKind};
-use crate::sys::{backoff::Backoff, command, now_ms};
+use crate::relay::discord::form;
+use crate::sys::{backoff::Backoff, command, now_ms, secrets};
 
 const EVERY: Duration = Duration::from_secs(10);
 const CAP: u64 = 64 * 1024;
@@ -19,18 +20,30 @@ const CAP: u64 = 64 * 1024;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct Watch {
     message: String,
-    binding: String,
+    pub(super) binding: String,
     last: Option<String>,
     offline: bool,
 }
 
-/// Only completed records at the tip can establish a pending question. A byte tail may
-/// start inside a record. Never forward the form, tool arguments, answers or partial text.
+/// Background reads keep only a digest. Never put tool arguments in notices or saved jobs.
 fn pending(bytes: &[u8]) -> Result<Option<String>, ()> {
+    Ok(open_ask(bytes)?.map(|ask| ask.key))
+}
+
+struct Pending {
+    key: String,
+    arguments: Option<Value>,
+}
+
+/// Only complete records at the tip can establish a pending question. A start
+/// marker can fit when the call does not. Join it only to the matching call in
+/// this turn, never a previous one, even if a call ID is reused.
+fn open_ask(bytes: &[u8]) -> Result<Option<Pending>, ()> {
     let Some(end) = bytes.iter().rposition(|b| *b == b'\n') else {
         return Err(());
     };
     let mut results = Vec::new();
+    let mut marker = None;
     let mut lines = bytes
         .get(..end)
         .ok_or(())?
@@ -46,7 +59,7 @@ fn pending(bytes: &[u8]) -> Result<Option<String>, ()> {
             .get("activeLeafId")
             .is_some_and(|leaf| Some(leaf) != entry.get("id"))
         {
-            return Ok(None);
+            break;
         }
         match entry.get("type").and_then(Value::as_str) {
             Some("custom")
@@ -54,8 +67,14 @@ fn pending(bytes: &[u8]) -> Result<Option<String>, ()> {
                     == Some("tool_execution_start") =>
             {
                 let data = entry.get("data").ok_or(())?;
-                if data["toolName"] == "ask" {
-                    return question(&data["toolCallId"], &results);
+                if data["toolName"] == "ask" && marker.is_none() {
+                    let Some(key) = question(&data["toolCallId"], &results)? else {
+                        return Ok(None);
+                    };
+                    marker = Some(Pending {
+                        key,
+                        arguments: None,
+                    });
                 }
             }
             Some("message") => {
@@ -68,32 +87,66 @@ fn pending(bytes: &[u8]) -> Result<Option<String>, ()> {
                     }
                     Some("assistant") => {
                         for call in message["content"].as_array().into_iter().flatten() {
-                            if call["type"] == "toolCall" && call["name"] == "ask" {
-                                return question(&call["id"], &results);
+                            if call["type"] == "toolCall"
+                                && call["name"] == "ask"
+                                && let Some(key) = question(&call["id"], &results)?
+                                && marker.as_ref().is_none_or(|m| m.key == key)
+                            {
+                                return Ok(Some(Pending {
+                                    key,
+                                    arguments: call.get("arguments").cloned(),
+                                }));
                             }
                         }
-                        return Ok(None);
+                        break;
                     }
-                    Some("user") => return Ok(None),
+                    Some("user") => break,
                     _ => {}
                 }
             }
             Some("custom_message")
                 if entry.get("customType").and_then(Value::as_str) == Some("session-transfer") =>
             {
-                return Ok(None);
+                break;
             }
-            Some("session" | "compaction" | "branch_summary") => return Ok(None),
+            Some("session" | "compaction" | "branch_summary") => break,
             Some(_) => {}
             None => return Err(()),
         }
     }
-    Ok(None)
+    Ok(marker)
 }
 
 fn question(id: &Value, results: &[String]) -> Result<Option<String>, ()> {
     let id = id.as_str().filter(|id| !id.is_empty()).ok_or(())?;
     Ok((!results.iter().any(|done| done == id)).then(|| inbox::digest("ask", id)))
+}
+
+/// Only visible wording and choices leave the reader, never defaults, hidden
+/// values, raw markup, other tool arguments or results.
+fn visible(args: &Value) -> Option<String> {
+    let clean = |s: &str| secrets::mask_all(&dialogs::clean(s));
+    let field = |text: &str, choices: Vec<String>, multi: bool| json!({"question":clean(text), "options":choices, "multi":multi});
+    let mut questions = Vec::new();
+    let mut context = String::new();
+    if let Some(html) = args["html"].as_str() {
+        let form = form::read(html).ok()?;
+        context = clean(&form.text);
+        for f in form.editable() {
+            let labels = f.choices.iter().map(|c| clean(&c.label)).collect();
+            questions.push(field(&f.label, labels, f.kind == form::FieldKind::Many));
+        }
+    } else {
+        for item in args["questions"].as_array()? {
+            let q = dialogs::question_of(item)?;
+            let labels = q.options.iter().map(|s| clean(s)).collect();
+            questions.push(field(&q.text, labels, q.multi));
+        }
+    }
+    if questions.is_empty() {
+        return None;
+    }
+    Some(json!({"untrusted":true,"context":context,"questions":questions}).to_string())
 }
 
 impl Watch {
@@ -127,7 +180,7 @@ impl Watch {
         let status = match state {
             Ok(Some(key)) if self.last.as_ref() != Some(&key) => {
                 self.last = Some(key);
-                "OMP question pending. Check the terminal and relay the unresolved decision now"
+                "OMP question pending. Recheck with job.question before relaying the decision"
             }
             Err(()) if changed => "OMP question watch unavailable. Check the source. Retrying",
             Ok(_) if changed => "OMP question watch reconnected",
@@ -137,13 +190,12 @@ impl Watch {
     }
 }
 
-async fn snapshot(source: &Source, stopped: &watch::Receiver<bool>) -> Result<Option<String>, ()> {
+async fn snapshot(source: &Source, stopped: &watch::Receiver<bool>) -> Result<Vec<u8>, ()> {
     match source {
         Source::Local(path) => {
             let path = path.clone();
             tokio::task::spawn_blocking(move || {
-                let bytes = crate::omp::transcript::question_tail(&path, CAP).map_err(|_| ())?;
-                pending(&bytes)
+                crate::omp::transcript::question_tail(&path, CAP).map_err(|_| ())
             })
             .await
             .map_err(|_| ())?
@@ -165,7 +217,7 @@ async fn snapshot(source: &Source, stopped: &watch::Receiver<bool>) -> Result<Op
             if !output.success() || output.truncated || output.pipes_held {
                 return Err(());
             }
-            pending(&output.stdout)
+            Ok(output.stdout)
         }
     }
 }
@@ -177,7 +229,7 @@ impl Streams {
         &self,
         spec: &Spec,
         stopped: &watch::Receiver<bool>,
-    ) -> Result<Option<String>, ()> {
+    ) -> Result<Vec<u8>, ()> {
         let Filter::Questions(watch) = &spec.filter else {
             return Err(());
         };
@@ -190,11 +242,43 @@ impl Streams {
         result
     }
 
+    /// Use the saved binding, not just the newly authorized configuration. Do
+    /// not hold the registry across SSH or let a stopped/replaced run reply.
+    pub(super) async fn current_question(&self, spec: &Spec) -> Result<String, String> {
+        let Filter::Questions(watch) = &spec.filter else {
+            return Err("not a question watch".into());
+        };
+        let stopped = self
+            .lock()
+            .get(&spec.name)
+            .filter(|s| s.binding.as_ref() == Some(&watch.binding))
+            .ok_or("no active question watch for this grant")?
+            .stop
+            .subscribe();
+        let bytes = self
+            .read_question(spec, &stopped)
+            .await
+            .map_err(|()| "question watch unavailable")?;
+        if self.stopping(&stopped) {
+            return Err("question watch stopped".into());
+        }
+        let Some(ask) = open_ask(&bytes).map_err(|()| "question watch unavailable")? else {
+            return Ok("no pending question".into());
+        };
+        ask.arguments
+            .as_ref()
+            .and_then(visible)
+            .ok_or_else(|| "pending question details unavailable; check the terminal".into())
+    }
+
     pub(super) async fn watch_questions(&self, mut spec: Spec, mut stopped: watch::Receiver<bool>) {
         let mut backoff = Backoff::new(EVERY, Duration::from_secs(60));
         let mut shutdown = self.shutdown.clone();
         while !self.stopping(&stopped) {
-            let read = self.read_question(&spec, &stopped).await;
+            let read = self
+                .read_question(&spec, &stopped)
+                .await
+                .and_then(|b| pending(&b));
             let delay = if read.is_err() {
                 backoff.next_delay()
             } else {

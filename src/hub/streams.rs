@@ -80,6 +80,8 @@ struct State {
     stop: watch::Sender<bool>,
     /// The start this state belongs to; a stopped start's task never touches a later one.
     run: String,
+    /// The grant that started this watch, including when restored from disk.
+    binding: Option<String>,
 }
 
 /// Running stream jobs.
@@ -110,13 +112,13 @@ fn spec_of(input: &Value) -> Result<Spec, String> {
     if !valid {
         return Err("name: 1 to 64 letters, digits, '-', '_' or '.'".into());
     }
-    let (argv, filter) = if p::OP.text(input) == Some("job.questions") {
+    let (argv, filter) = if matches!(p::OP.text(input), Some("job.questions" | "job.question")) {
         let allowed = [p::OP.name(), p::NAME.name(), p::MESSAGE.name()];
         if input
             .as_object()
             .is_some_and(|fields| fields.keys().any(|key| !allowed.contains(&key.as_str())))
         {
-            return Err("job.questions takes a configured journal name and message only".into());
+            return Err("question watches take a configured journal name and message only".into());
         }
         (Vec::new(), Filter::Questions(questions::Watch::default()))
     } else {
@@ -214,6 +216,7 @@ impl Streams {
                             next_restart: None,
                             stop: watch::channel(true).0,
                             run: spec.run,
+                            binding: None,
                         },
                     );
                 }
@@ -228,6 +231,9 @@ impl Streams {
         let watching = if let Filter::Questions(watch) = &mut spec.filter {
             let owner = super::owner::original_word(&self.store, input).await?;
             watch.authorize(&self.jobs.ctx().config(), &spec.name, owner.tag())?;
+            if p::OP.text(input) == Some("job.question") {
+                return self.current_question(&spec).await;
+            }
             true
         } else {
             false
@@ -335,6 +341,10 @@ impl Streams {
                 next_restart: None,
                 stop,
                 run: spec.run.clone(),
+                binding: match &spec.filter {
+                    Filter::Questions(watch) => Some(watch.binding.clone()),
+                    Filter::Lines(_) => None,
+                },
             },
         );
         stopped

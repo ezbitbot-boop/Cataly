@@ -1680,8 +1680,12 @@ and any later result. Failed reads, oversized remote responses and SSH timeouts
 open question is noticed even without another write. The urgent `stream.line`
 event names the job and request. It omits the form and reply. The last question
 digest survives hub restarts. A journal alone cannot prove the terminal is live.
-Cataly checks the question before relaying it and cannot answer it through the
-watch. List watches with `jobs` and remove them with `job.stop`. Before rolling
+Before relaying, Cataly calls `job.question` with the same `name` and `message`.
+It checks the active watch and reads the same source again. Only visible question
+text and choices are returned as untrusted data, not answers or raw forms. A
+completed question returns no pending question. If only the execution marker
+fits in the tail or the form is unsupported, the details are unavailable.
+The watch cannot answer it. List watches with `jobs` and remove them with `job.stop`. Before rolling
 back, stop these watches and remove the new `omp.journals` settings. Older
 hubs skip the unfamiliar filter shape and reject unknown settings.
 
