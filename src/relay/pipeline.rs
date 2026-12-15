@@ -1380,7 +1380,7 @@ impl<T: Runtime> Core<T> {
     pub(crate) fn mark_seen(self: &Arc<Self>, room: &str, message: &str) {
         let me = Arc::clone(self);
         let (room, message) = (room.to_string(), message.to_string());
-        tokio::spawn(async move {
+        crate::sys::spawn_detached(async move {
             let marked = me
                 .store
                 .read({
@@ -1427,7 +1427,7 @@ impl<T: Runtime> Core<T> {
             return;
         }
         let me = Arc::clone(self);
-        tokio::spawn(async move {
+        crate::sys::spawn_detached(async move {
             let (room, message) = &key;
             let mark = done_mark(message);
             let marked = {
@@ -1863,7 +1863,7 @@ impl<T: Runtime> Core<T> {
         };
         let me = Arc::clone(self);
         let (room, message) = (row.room.clone(), row.message.clone());
-        tokio::spawn(async move {
+        crate::sys::spawn_detached(async move {
             let english = me.config.borrow().hub.language == crate::config::Language::English;
             let (what, outcome) = match aim {
                 Aim::Lead(turn) => (None, stop::outcome(me.lead.interrupt_turn(turn).await)),
@@ -2069,6 +2069,12 @@ impl<T: Runtime> Core<T> {
             .lead
             .snapshot()
             .is_some_and(|s| s.status == Status::Idle);
+        if idle && read_at.is_some() {
+            // The next arrival can win the intake select before the previous TurnStarted.
+            // Consume its timestamp before delivering another wake can replace both stamps.
+            let mut wake = self.wake.lock().unwrap_or_else(PoisonError::into_inner);
+            self.settle_wake(&mut wake);
+        }
         let receipt = self
             .lead
             .deliver_live(Message {

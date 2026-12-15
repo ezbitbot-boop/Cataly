@@ -1273,7 +1273,7 @@ impl Jobs {
             return false;
         };
         let ctx = Arc::clone(&self.ctx);
-        tokio::spawn(async move {
+        crate::sys::spawn_detached(async move {
             let _ = check.await;
             ctx.ops.wake.notify_one();
         });

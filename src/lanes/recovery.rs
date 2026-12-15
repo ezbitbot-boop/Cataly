@@ -141,7 +141,7 @@ impl<R: Runtime> Lanes<R> {
             had_work |= row.state == State::Running.name() || row.state == State::Starting.name();
             self.recover_one(&row.key).await;
             let (this, key) = (Arc::clone(self), row.key.clone());
-            tokio::spawn(async move { this.unposted_progress(&key).await });
+            crate::sys::spawn_detached(async move { this.unposted_progress(&key).await });
         }
         let mut resumed: Vec<String> = self
             .live_map()

@@ -757,7 +757,7 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
         let weak = Arc::downgrade(&hub);
         hub.workers.set_hook(Arc::new(move |worker, accepted| {
             if let Some(hub) = weak.upgrade() {
-                tokio::spawn(bridge::from_worker(hub, worker, accepted.stream));
+                crate::sys::spawn_detached(bridge::from_worker(hub, worker, accepted.stream));
             }
         }));
     }
@@ -1171,7 +1171,7 @@ fn spawn_lead_tasks(hub: &Arc<Hub>, supervisor: &Supervisor, shutdown: &watch::R
 fn hub_events(jobs: &Jobs) -> Events {
     let (tx, mut rx) = mpsc::unbounded_channel::<Emit>();
     let jobs = jobs.clone();
-    tokio::spawn(async move {
+    crate::sys::spawn_detached(async move {
         while let Some(emit) = rx.recv().await {
             if let Err(e) = jobs.hub_event(emit).await {
                 log::warn("hub event not recorded", &[("error", &e)]);

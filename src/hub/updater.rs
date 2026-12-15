@@ -57,7 +57,7 @@ pub(crate) async fn install(hub: &Arc<Hub>, input: &Value) -> Result<String, Str
         log.display()
     );
     let hub = Arc::clone(hub);
-    tokio::spawn(async move {
+    crate::sys::spawn_detached(async move {
         let ended = if owner::after_reply(&hub, &word).await {
             run(&word, &log, service).await
         } else {

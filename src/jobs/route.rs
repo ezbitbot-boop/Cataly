@@ -108,7 +108,7 @@ async fn deliver_waiting(ctx: &Arc<Ctx>) -> Result<(), JobsError> {
             .delivery(event_id, destination.clone(), Delivery::Attempting, None)
             .await?;
         let task_ctx = Arc::clone(ctx);
-        tokio::spawn(async move {
+        crate::sys::spawn_detached(async move {
             let _slot = slot;
             let event = match &event {
                 Either::Left(event) => event,

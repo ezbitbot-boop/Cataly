@@ -501,7 +501,7 @@ async fn restart(hub: &Arc<Hub>, word: Word, follow_up: Option<&str>) -> Result<
          does not offer that operation, leave the result for a hub that supports it."
     );
     let hub = Arc::clone(hub);
-    tokio::spawn(async move {
+    crate::sys::spawn_detached(async move {
         if let Err(why) = restart_after_reply(&hub, &word, prompt).await {
             hub.ending.clear();
             let done = format!("{}{why}", not_done(hub.config().hub.language));
@@ -586,7 +586,7 @@ async fn lead_restart(hub: &Arc<Hub>, word: Word) -> Result<String, String> {
         word.tag()
     );
     let hub = Arc::clone(hub);
-    tokio::spawn(async move {
+    crate::sys::spawn_detached(async move {
         let ended = if after_reply(&hub, &word).await {
             match call(&hub, method::LEAD_STOP, json!({})).await {
                 Ok(_) => call(&hub, method::LEAD_START, json!({}))

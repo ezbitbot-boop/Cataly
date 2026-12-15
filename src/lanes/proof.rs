@@ -298,7 +298,7 @@ impl<R: Runtime> Lanes<R> {
             return;
         }
         let lanes = std::sync::Arc::clone(self);
-        tokio::spawn(async move {
+        crate::sys::spawn_detached(async move {
             if let Err(error) = lanes.advance_submission(&key).await {
                 crate::log::warn(
                     "submission not settled",

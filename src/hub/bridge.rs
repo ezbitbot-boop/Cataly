@@ -841,7 +841,7 @@ fn answer_later(
         names.1
     };
     let handle = handle.to_string();
-    tokio::spawn(async move {
+    crate::sys::spawn_detached(async move {
         let verdict = |(allow, reason): (bool, String)| json!({ "allow": allow, "reason": reason });
         let param = |key: &str| request.params.get(key).and_then(Value::as_str);
         let (canonical, legacy) = names;

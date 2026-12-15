@@ -415,7 +415,7 @@ fn start_run(ctx: &Arc<Ctx>, job: &Arc<Job>, scheduled_ms: i64, consume: bool) -
     }
     let ctx = Arc::clone(ctx);
     let job = Arc::clone(job);
-    tokio::spawn(async move {
+    crate::sys::spawn_detached(async move {
         let dry = job.dry_run;
         let probe = job.trigger.every().is_some();
         let result = super::perform(&ctx, &job, Some(scheduled_ms), dry, consume).await;

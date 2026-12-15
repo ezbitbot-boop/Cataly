@@ -775,7 +775,7 @@ impl<R: Runtime> Lanes<R> {
             rechecks.follow(&event);
             if let Some(turn) = spoken.follow(&event) {
                 let (lanes, key) = (Arc::clone(&self), key.clone());
-                tokio::spawn(async move { lanes.turn_words(&key, turn).await });
+                crate::sys::spawn_detached(async move { lanes.turn_words(&key, turn).await });
             }
             match event {
                 SessionEvent::TurnStarted => {

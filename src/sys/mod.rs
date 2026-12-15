@@ -44,6 +44,13 @@ pub(crate) mod fault {
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Share Tokio's task machinery across detached jobs. Box once per task, not per poll.
+/// Tasks whose caller joins or aborts them keep their own handle instead.
+pub(crate) fn spawn_detached(task: impl Future<Output = ()> + Send + 'static) {
+    let task: futures_util::future::BoxFuture<'static, ()> = Box::pin(task);
+    tokio::spawn(task);
+}
+
 /// The one decision class every error carries (DESIGN 9.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ErrorClass {

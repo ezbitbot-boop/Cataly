@@ -217,7 +217,7 @@ impl<T: crate::host::Runtime> super::intake::Intake<T> {
     pub(super) fn digest(self: &Arc<Self>, since_ms: i64) {
         use crate::jobs::event::{Emit, EventKind, Severity};
         let me = Arc::clone(self);
-        tokio::spawn(async move {
+        crate::sys::spawn_detached(async move {
             let config = Config {
                 discord: me.settings().clone(),
                 ..Config::default()

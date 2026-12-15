@@ -141,7 +141,7 @@ impl<R: Runtime> Lanes<R> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(rec.key.clone(), posted);
             let (lanes, rec, needs) = (Arc::clone(self), rec.clone(), r.needs);
-            tokio::spawn(async move {
+            crate::sys::spawn_detached(async move {
                 if let Some(mut before) = before {
                     // A sender dropped without finishing (a panicked post) also lets the next go.
                     let _ = before.wait_for(|finished| *finished).await;

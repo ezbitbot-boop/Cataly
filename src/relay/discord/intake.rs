@@ -604,7 +604,7 @@ impl<T: Runtime> Intake<T> {
         }
         intake.recover().await?;
         if buttons {
-            tokio::spawn(register_commands(Arc::clone(&intake.rest), application));
+            crate::sys::spawn_detached(register_commands(Arc::clone(&intake.rest), application));
         }
         Ok(intake)
     }
@@ -1013,7 +1013,7 @@ impl<T: Runtime> Intake<T> {
             return Some(known);
         }
         let intake = Arc::clone(self);
-        tokio::spawn(async move {
+        crate::sys::spawn_detached(async move {
             // A failure is logged and counted by the pipeline; only success wakes immediately.
             if intake
                 .pipeline
@@ -1892,10 +1892,10 @@ impl<T: Runtime> Handler for Arc<Intake<T>> {
             "INTERACTION_CREATE" => {
                 if let Some(press) = types::Press::parse(&data, read_at) {
                     let me = Arc::clone(self);
-                    tokio::spawn(async move { me.press(press).await });
+                    crate::sys::spawn_detached(async move { me.press(press).await });
                 } else if let Some(interaction) = CommandInteraction::parse(&data) {
                     let me = Arc::clone(self);
-                    tokio::spawn(async move {
+                    crate::sys::spawn_detached(async move {
                         me.command_interaction(interaction, read_at).await;
                     });
                 }

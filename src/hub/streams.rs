@@ -289,7 +289,7 @@ impl Streams {
     fn spawn(self: &Arc<Self>, spec: Spec) {
         let stopped = self.register(&spec);
         let me = Arc::clone(self);
-        tokio::spawn(async move { me.run(spec, stopped).await });
+        crate::sys::spawn_detached(async move { me.run(spec, stopped).await });
     }
 
     fn register(&self, spec: &Spec) -> watch::Receiver<bool> {

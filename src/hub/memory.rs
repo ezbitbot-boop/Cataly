@@ -56,7 +56,7 @@ pub(super) fn announce(
     };
     // No waiting for capacity on the bridge or in the lane supervisor. A source with an
     // outstanding watermark repeats it in the ordinary heartbeat while still resident.
-    tokio::spawn(async move {
+    crate::sys::spawn_detached(async move {
         let _permit = permit;
         transfer(&hub, &offer).await;
     });

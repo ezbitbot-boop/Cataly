@@ -105,7 +105,7 @@ impl<R: Runtime> Lanes<R> {
             )),
             None => note.map(str::to_string),
         };
-        tokio::spawn(async move {
+        crate::sys::spawn_detached(async move {
             let result = lanes
                 .reopen_task(&key, note.as_deref(), owner, &mut reply)
                 .await;

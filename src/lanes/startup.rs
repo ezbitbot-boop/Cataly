@@ -163,7 +163,7 @@ impl<R: Runtime> Lanes<R> {
                 )
                 .await;
         }
-        tokio::spawn(Arc::clone(self).watch(rec.key.clone(), Arc::clone(&session)));
+        crate::sys::spawn_detached(Arc::clone(self).watch(rec.key.clone(), Arc::clone(&session)));
         if let Some(reason) = started.held {
             self.alert(&rec.key, "start held: model", &reason, true)
                 .await;
