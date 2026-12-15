@@ -71,7 +71,10 @@ fn migrate(state: &Path, config_file: &Path, config: &mut Config) -> Result<(), 
     }
     if !configure {
         let archive = canonical(&state.join("files/profile"))?;
-        if target.starts_with(archive) || target == canonical(config_file)? || target == receipt {
+        if target.starts_with(archive)
+            || target == canonical(config_file)?
+            || target == canonical(&receipt)?
+        {
             return Err(format!(
                 "{} cannot be used for the profile import without changing an original file",
                 target.display()
@@ -119,7 +122,7 @@ fn migrate(state: &Path, config_file: &Path, config: &mut Config) -> Result<(), 
 fn imported(bytes: &[u8]) -> bool {
     bytes
         .split(|&b| b == b'\n')
-        .any(|line| line == IMPORT_MARKER)
+        .any(|line| line.strip_suffix(b"\r").unwrap_or(line) == IMPORT_MARKER)
 }
 
 fn canonical(path: &Path) -> Result<PathBuf, String> {
@@ -197,5 +200,54 @@ mod tests {
             assert!(std::fs::read_to_string(target).unwrap().contains(note));
             assert_eq!(std::fs::read_to_string(profile).unwrap(), note);
         }
+    }
+
+    #[test]
+    fn crlf_imported_instructions_are_not_imported_twice() {
+        let state = fs::tests::scratch("crlf-profile");
+        std::fs::create_dir_all(state.join("files/profile")).unwrap();
+        let config_file = state.join("config.toml");
+        fs::create_atomic(&config_file, b"[cataly]\nmodel = 'fake/chat'\n").unwrap();
+        fs::create_atomic(&state.join("profile.md"), b"Legacy note.").unwrap();
+
+        let target = load(&state, &config_file)
+            .unwrap()
+            .lead
+            .unwrap()
+            .instructions
+            .unwrap();
+        let crlf = std::fs::read_to_string(&target)
+            .unwrap()
+            .replace('\n', "\r\n");
+        fs::write_atomic(&target, crlf.as_bytes()).unwrap();
+        std::fs::remove_file(state.join("profile-migration.json")).unwrap();
+
+        let _ = load(&state, &config_file).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), crlf);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_receipt_path_is_refused_as_instructions_target() {
+        let root = fs::tests::scratch("symlink-receipt-profile");
+        let state = root.join("state");
+        std::fs::create_dir_all(state.join("files/profile")).unwrap();
+        let alias = root.join("state-link");
+        std::os::unix::fs::symlink(&state, &alias).unwrap();
+
+        let config_file = state.join("config.toml");
+        let target = alias.join("profile-migration.json");
+        let cfg = format!(
+            "[cataly]\nmodel = 'fake/chat'\ninstructions = '{}'\n",
+            target.display()
+        );
+        fs::create_atomic(&config_file, cfg.as_bytes()).unwrap();
+        fs::create_atomic(&state.join("profile.md"), b"Legacy note.").unwrap();
+
+        let err = load(&alias, &config_file).unwrap_err();
+        assert!(
+            err.contains("cannot be used for the profile import"),
+            "{err}"
+        );
     }
 }
