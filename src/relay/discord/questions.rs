@@ -191,6 +191,13 @@ struct Inner {
 }
 
 impl Inner {
+    fn remove(&mut self, dialog: &str) -> Option<Card> {
+        if let Some(timer) = self.timers.remove(dialog) {
+            timer.task.abort();
+        }
+        self.open.remove(dialog)
+    }
+
     fn reopen(&mut self, dialog: &str) {
         if let Some(card) = self.open.get_mut(dialog) {
             card.state = State::Open;
@@ -278,11 +285,7 @@ impl Cards {
     }
 
     fn remove(&self, dialog: &str) -> Option<Card> {
-        let mut inner = self.lock();
-        if let Some(timer) = inner.timers.remove(dialog) {
-            timer.task.abort();
-        }
-        inner.open.remove(dialog)
+        self.lock().remove(dialog)
     }
 
     /// Forgets local-only dialogs that are no longer open, so the set holds only open dialogs.
@@ -920,13 +923,7 @@ impl<T: Runtime> Intake<T> {
                 continue;
             }
             self.cards.remove(&card.dialog);
-            let status = if card.kind == Kind::Approval {
-                approval::words(self.language).run_ended
-            } else {
-                "Closed: answered elsewhere."
-            };
-            self.close(&card, &format!("{}\n\n{status}", card.body))
-                .await;
+            self.close_superseded(&card).await;
         }
         let known = |key: &str| {
             let inner = self.cards.lock();
@@ -1544,14 +1541,23 @@ impl<T: Runtime> Intake<T> {
                 }
                 return true;
             }
-            inner.reopen(&card.dialog);
+            if current_card {
+                inner.reopen(&card.dialog);
+            } else {
+                // Sync skips a reserved card. Its opening may have ended during the
+                // callback, and there need not be another event to wake sync.
+                inner.remove(&card.dialog);
+            }
+        }
+        if !current_card {
+            self.close_superseded(card).await;
+            return false;
         }
         if let Err(error) = result {
             log::info("press not acknowledged", &[("error", &error)]);
             // A replay of an already acknowledged interaction says nothing about the first
             // press's outcome. Do not contradict its result.
-            // A local answer can also have closed the OMP dialog during the wait.
-            if authorized && error.code != Some(40060) && current_card {
+            if authorized && error.code != Some(40060) {
                 let seed = format!("unconfirmed:{}:{}", self.bot, press.id);
                 self.question_notice(
                     card.channel,
@@ -1589,6 +1595,16 @@ impl<T: Runtime> Intake<T> {
             Err(e) => format!("{}\n\nClosed: {}", card.body, neutral(&e)),
         };
         self.close(&card, &content).await;
+    }
+
+    async fn close_superseded(&self, card: &Card) {
+        let status = if card.kind == Kind::Approval {
+            approval::words(self.language).run_ended
+        } else {
+            "Closed: answered elsewhere."
+        };
+        self.close(card, &format!("{}\n\n{status}", card.body))
+            .await;
     }
 
     /// Edits a card's question into its final text and clears the components of its other parts.
