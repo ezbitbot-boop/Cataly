@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.26 (2026-12-18)
+
 - Windows Setup guides you through choosing an AI account and connecting Discord.
   It checks for OMP before installation, shows download and installation progress,
   and tells you when progress has stopped updating. Reopen Setup to diagnose
@@ -21,6 +23,8 @@
   run again after a long session, and progress text is not mistaken for a final answer.
 - A one-time job that falls due during a manual run records a skip. Cleaning up idle
   worker connections no longer disconnects a worker that just took new work.
+- On macOS this release is not Developer ID signed or notarized by Apple. You may need to
+  approve the app or grant permissions again. Cataly's signed checksums still apply.
 
 ## 0.2.25 (2026-12-17)
 

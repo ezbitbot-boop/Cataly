@@ -193,8 +193,13 @@ Before tagging, configure the `CATALY_MACOS_TEAM_ID` Actions repository variable
 PKCS#12 containing the private key) and `CATALY_MACOS_CERTIFICATE_PASSWORD` as Actions secrets.
 For Apple notarization, set the `CATALY_MACOS_NOTARY_KEY` (base64 App Store Connect team API
 key `.p8`), `CATALY_MACOS_NOTARY_KEY_ID`, and `CATALY_MACOS_NOTARY_ISSUER_ID` secrets. Keep the
-same team when renewing the certificate. Missing credentials or a rejected submission fail the
-release job; it cannot publish an ad-hoc build.
+same team when renewing the certificate. If none of these six settings exists, the release job
+warns that both macOS builds lack a Developer ID signature and Apple notarization and continues
+with the unsigned builds; `CHANGELOG.md` and the release notes must then say so, and that macOS
+may require approval or renewed privacy permissions. Setting any of them requires all of them: an
+incomplete configuration, a signing failure or a rejected submission fails the release job. There
+is never an ad-hoc signature, and Cataly's signed checksums, the exact-commit CI gate and the
+reproducibility comparison apply either way.
 
 1. Merge the release pull request (version in `Cargo.toml`, `CHANGELOG.md`, and the GitHub
    release notes as `release-notes/v<version>.md`) and wait until the required `ci` checks on
@@ -205,8 +210,9 @@ release job; it cannot publish an ad-hoc build.
 2. Tag that commit `v<version>` and push the tag. `.github/workflows/release.yml` checks the tag
    and that the commit is on `main`, and links to the CI run that passed the required checks.
    Without that run it fails before starting the builds. It builds each target twice
-   and compares the builds, signs and notarizes the macOS builds, and uploads `binary-<target>`
-   with each binary's SHA-256. Its summary lists the digests and the next command.
+   and compares the builds, signs and notarizes the macOS builds when Apple signing is configured,
+   and uploads `binary-<target>` with each binary's SHA-256. Its summary lists the digests and the
+   next command.
 3. In a clean checkout of the tag, on Linux x64, with `gh` and `npm` logged in and the release key
    in `~/.config/cataly-release`: `sh scripts/publish.sh <version>` (add `--prerelease` for a
    version such as `1.2.0-rc.1`, `--notes <file>` for notes kept elsewhere). It checks the run and

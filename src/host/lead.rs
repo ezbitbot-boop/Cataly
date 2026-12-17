@@ -2556,15 +2556,16 @@ impl<R: Runtime> Lead<R> {
         let session = match self.live() {
             Ok(session) => session,
             Err(e) => {
-                self.recovery()
-                    .end("cancelled", Some("owner stopped recovery".into()))
-                    .await?;
                 if self.stop_asleep().await {
                     return Ok(self.view().await);
                 }
-                if self.restarts().due.take().is_none() && !starting && !self.rotation_pending() {
+                if self.restarts().due.is_none() && !starting && !self.rotation_pending() {
                     return Err(e);
                 }
+                self.recovery()
+                    .end("cancelled", Some("owner stopped recovery".into()))
+                    .await?;
+                self.restarts().due = None;
                 self.set_phase(
                     Phase::Stopped,
                     Some("the automatic restart was cancelled".into()),

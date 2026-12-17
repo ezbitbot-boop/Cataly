@@ -2466,6 +2466,19 @@ fn refused_stop_preserves_recovery_for_the_next_wake() {
         user_entries(&awake["session"]["session_file"], "AFTER-REFUSED-STOP"),
         1
     );
+    // An intentional stop while asleep is not the cancellation of an automatic recovery.
+    let slept = asleep(&hub);
+    assert_eq!(slept["recovery"]["state"], "bound");
+    assert!(hub.cli(&["chat", "stop"]).status.success());
+    assert_eq!(lead_view(&hub)["phase"], "stopped");
+    assert!(!hub.cli(&["chat", "stop"]).status.success());
+    assert_eq!(lead_view(&hub)["recovery"]["state"], "bound");
+    assert!(hub.cli(&["chat", "start"]).status.success());
+    let restarted = live(&hub, &awake["session"]["pid"]);
+    assert_eq!(
+        restarted["session"]["session_id"],
+        awake["session"]["session_id"]
+    );
     assert!(hub.stop().success());
 }
 

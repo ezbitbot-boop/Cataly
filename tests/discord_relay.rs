@@ -4583,6 +4583,15 @@ fn a_reused_lead_approval_id_does_not_inherit_the_previous_press() {
     assert_eq!(callback(&fake, 1).body["type"], 4);
     fake.press(OWNER, CH, current, &button(&second, 1));
     assert_eq!(callback(&fake, 2).body["type"], 6);
+    // The fake OMP records the answer before it ends the turn whose reply follows. An idle
+    // status alone can be read after the dialog closes but before the answer is written.
+    let second_request = (request + 1).to_string();
+    fake.wait(WAIT, |f| {
+        f.creates().into_iter().find(|c| {
+            reference(c).as_deref() == Some(second_request.as_str())
+                && c.body["content"] == "picked cancelled"
+        })
+    });
     lead_idle(&hub);
     let replies = std::fs::read_to_string(hub.root.join("bin/omp-data/responses")).unwrap();
     let responses: Vec<Value> = replies
@@ -6785,9 +6794,9 @@ fn a_new_submission_retires_an_unreconciled_review_card() {
     let blocker = open("blocker");
     submit("review", "first attempt");
     let first = fake.wait(WAIT, |f| {
-        f.bot_messages(&thread)
-            .into_iter()
-            .find(|m| shows(m, "first attempt"))
+        f.bot_messages(&thread).into_iter().find(|m| {
+            shows(m, "first attempt") && m["components"].as_array().is_some_and(|c| !c.is_empty())
+        })
     });
     let id = first["id"].as_str().unwrap();
     let again = button(&first, 1);
@@ -6831,9 +6840,11 @@ fn a_new_submission_retires_an_unreconciled_review_card() {
     assert!(shows(&previous, "대체됨"), "{previous}");
     assert!(shows(&previous, "first attempt"), "{previous}");
     let current = fake.wait(WAIT, |f| {
-        f.bot_messages(&thread)
-            .into_iter()
-            .find(|m| shows(m, "second attempt") && shows(m, "확인 필요"))
+        f.bot_messages(&thread).into_iter().find(|m| {
+            shows(m, "second attempt")
+                && shows(m, "확인 필요")
+                && m["components"].as_array().is_some_and(|c| !c.is_empty())
+        })
     });
     assert_ne!(current["id"], id);
     assert_eq!(current["components"][0]["components"][1]["label"], "계속");
@@ -6903,7 +6914,7 @@ fn a_reopened_run_retires_a_threadless_review_whose_receipt_was_lost() {
     let retired = fake.wait(WAIT, |f| {
         f.bot_messages(CH)
             .into_iter()
-            .find(|m| m["id"] == id && m["components"] == json!([]))
+            .find(|m| m["id"] == id && m["components"] == json!([]) && shows(m, "대체됨"))
     });
     assert!(shows(&retired, "대체됨"), "{retired}");
     assert!(shows(&retired, "first run"), "{retired}");

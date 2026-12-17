@@ -176,7 +176,7 @@ impl<T: Runtime> Intake<T> {
                 && let Some(at) = address(receipt)
             {
                 let view = View::new(&proof, self.bot, self.language, self.buttons);
-                self.open_proof(&proof, view, at);
+                self.open_proof(&proof, &view, at);
             }
         }
     }
@@ -198,7 +198,7 @@ impl<T: Runtime> Intake<T> {
                     cards.open.remove(&view.dialog);
                 }
             }
-            if let Err(e) = self.sync_proof(&proof, view).await {
+            if let Err(e) = self.sync_proof(&proof, &view).await {
                 log::warn(
                     "submission proof not reconciled",
                     &[("lane", &proof.key), ("error", &e)],
@@ -207,28 +207,31 @@ impl<T: Runtime> Intake<T> {
         }
     }
 
-    async fn sync_proof(&self, proof: &ProofCard, view: View) -> Result<(), String> {
+    async fn sync_proof(&self, proof: &ProofCard, view: &View) -> Result<(), String> {
         let at = if let Some(receipt) = &proof.receipt {
             let at = address(receipt).ok_or("invalid proof receipt")?;
             if receipt.render == view.render && receipt.quiet == proof.quiet {
                 self.open_proof(proof, view, at);
                 return Ok(());
             }
-            view.edit(&self.rest, at.0, at.1).await?;
             at
         } else {
-            let Some(at) = self.publish_proof(proof, &view).await? else {
+            let Some(at) = self.publish_proof(proof, view).await? else {
                 return Ok(());
             };
             at
         };
+        // Discord delivers a press as soon as a button is visible: register the card first
+        // (DISC-OUT req. 66, 69). A failed edit leaves no button to press, and the next pass
+        // finds the message again by its marker.
+        self.open_proof(proof, view, at);
+        view.edit(&self.rest, at.0, at.1).await?;
         let receipt = ProofReceipt {
             channel: at.0.to_string(),
             message: at.1.to_string(),
             render: view.render,
             quiet: proof.quiet,
         };
-        self.open_proof(proof, view, at);
         self.lanes
             .proof_posted(&proof.key, &proof.id, receipt)
             .await
@@ -250,7 +253,6 @@ impl<T: Runtime> Intake<T> {
             {
                 Search::Found(message) => {
                     self.cards.lock().proof_search.remove(&view.dialog);
-                    view.edit(&self.rest, channel, message).await?;
                     return Ok(Some((channel, message)));
                 }
                 Search::Absent => {
@@ -282,6 +284,8 @@ impl<T: Runtime> Intake<T> {
             channel
         };
         let mut payload = view.payload();
+        // Its buttons come with the edit after the card is registered (see `sync_proof`).
+        super::super::put(&mut payload, "components", json!([]));
         super::super::put(&mut payload, "nonce", json!(view.stamp));
         let posted = self
             .rest
@@ -289,10 +293,6 @@ impl<T: Runtime> Intake<T> {
             .await
             .map_err(|e| e.to_string())?;
         let message = message_id(&posted).ok_or("invalid proof message ID")?;
-        // Enforced nonces may return a message from a previous create with an earlier render state.
-        if posted.get("content").and_then(Value::as_str) != Some(view.body.as_str()) {
-            view.edit(&self.rest, channel, message).await?;
-        }
         Ok(Some((channel, message)))
     }
 
@@ -345,7 +345,7 @@ impl<T: Runtime> Intake<T> {
         }
     }
 
-    fn open_proof(&self, proof: &ProofCard, view: View, at: (Snowflake, Snowflake)) {
+    fn open_proof(&self, proof: &ProofCard, view: &View, at: (Snowflake, Snowflake)) {
         if view.render != ProofRender::Review {
             return;
         }
@@ -354,16 +354,16 @@ impl<T: Runtime> Intake<T> {
             .open
             .entry(view.dialog.clone())
             .or_insert_with(|| Card {
-                dialog: view.dialog,
+                dialog: view.dialog.clone(),
                 channel: at.0,
                 message: at.1,
                 kind: Kind::Proof {
                     key: proof.key.clone(),
                     id: proof.id.clone(),
                 },
-                choices: view.choices,
-                body: view.body,
-                stamp: view.stamp,
+                choices: view.choices.clone(),
+                body: view.body.clone(),
+                stamp: view.stamp.clone(),
                 state: State::Open,
                 items: None,
                 draft: Vec::new(),

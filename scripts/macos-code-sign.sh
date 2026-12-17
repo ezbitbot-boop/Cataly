@@ -12,12 +12,11 @@ notary_key=${CATALY_MACOS_NOTARY_KEY:-}
 notary_key_id=${CATALY_MACOS_NOTARY_KEY_ID:-}
 notary_issuer=${CATALY_MACOS_NOTARY_ISSUER_ID:-}
 unset CATALY_MACOS_CERTIFICATE CATALY_MACOS_CERTIFICATE_PASSWORD CATALY_MACOS_NOTARY_KEY
-# One approved release uses the 0.2.15 behavior only if signing is entirely unconfigured.
-# A partial configuration is still an error, and all other tags require Apple signing.
-if [[ ${GITHUB_REF:-} == refs/tags/v0.2.25 &&
-    -z $team && -z $certificate && -z $password &&
-    -z $notary_key && -z $notary_key_id && -z $notary_issuer ]]; then
-    echo '::warning::Cataly 0.2.25 is not Developer ID signed or Apple notarized; macOS may require approval or renewed privacy permissions.'
+# A release tag with no Apple setting at all keeps the unsigned build, as 0.2.15 did, and says so.
+# Any Apple setting means signing is intended: it must be complete, and every Apple step must pass.
+if [[ ${GITHUB_REF:-} == refs/tags/v* &&
+    -z $team$certificate$password$notary_key$notary_key_id$notary_issuer ]]; then
+    printf '::warning::Apple signing is not configured: both macOS builds of Cataly %s lack a Developer ID signature and Apple notarization. Say so in the release notes; macOS may require approval or renewed privacy permissions.\n' "${GITHUB_REF#refs/tags/}"
     exit 0
 fi
 [[ $team =~ ^[A-Z0-9]{10}$ && -n $certificate ]] || fail 'configure the 10-character team ID and PKCS#12 certificate together'

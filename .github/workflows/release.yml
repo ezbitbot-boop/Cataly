@@ -7,8 +7,9 @@ name: release
 # binaries must be identical, and the job uploads the binary and its notices as the artifact
 # binary-<target> and reports its SHA-256 as the annotation "sha256 cataly-<version>-<target>".
 # The Windows artifact also contains the native graphical Setup and reports its digest separately.
-# macOS builds must be Developer ID signed and notarized after the reproducibility check.
-# The signing script permits a one-time exception for v0.2.25 without Apple credentials.
+# macOS builds are Developer ID signed and notarized after the reproducibility check. With no
+# Apple setting at all, the signing script warns that both macOS builds are unsigned and continues;
+# any Apple setting requires all of them, and a signing or notarization failure fails the job.
 # The owner keeps the separate checksum signing key on his machine and runs
 # `sh scripts/publish.sh <version>`, which checks
 # this run and those digests, signs with scripts/release.sh, and publishes the release and npm packages.

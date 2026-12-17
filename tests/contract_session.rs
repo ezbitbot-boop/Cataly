@@ -739,6 +739,38 @@ fn selector_models(port: u16) -> String {
     )
 }
 
+/// Omit model capabilities from the actual hello. A distinct version proves which bridge ran.
+#[cfg(unix)]
+fn bridge_without_model_proof(sandbox: &Sandbox) -> PathBuf {
+    let current = TestHub::new("").command(&["extension"]).output().unwrap();
+    assert!(
+        current.status.success(),
+        "could not export the bridge: {}",
+        String::from_utf8_lossy(&current.stderr)
+    );
+    let mut older = String::from_utf8(current.stdout).unwrap();
+    older.push_str(
+        r#"
+const requestWithModelProof = Bridge.prototype.request;
+Bridge.prototype.request = function (this: Bridge, ...args: Parameters<typeof requestWithModelProof>) {
+    const [method, params] = args;
+    if (method === "bridge.hello") {
+        if (!Object.hasOwn(params, "model_resolution_version")) {
+            throw new Error("the current bridge must announce model resolution");
+        }
+        delete params.model_resolution_version;
+        delete params.model_change_proof;
+        params.version = "contract-no-model-proof";
+    }
+    return requestWithModelProof.apply(this, args);
+};
+"#,
+    );
+    let path = sandbox.root.join("old-cataly.ts");
+    std::fs::write(&path, older).unwrap();
+    path
+}
+
 /// HOST req. 27 against stock OMP: the lead's selector is judged by what OMP resolves it to.
 /// `x:high` verifies; a literal ID with a colon and `ollama/qwen:14b` verify as whole IDs. A level
 /// OMP clamps and a bridge whose hello predates the capability (unverified) are reported by the
@@ -817,13 +849,7 @@ fn model_selectors_are_verified_against_stock_omp() {
     );
     #[cfg(unix)]
     {
-        // The Unix wrapper injects the extension as it was before the capability.
-        let current = TestHub::new("").command(&["extension"]).output().unwrap();
-        let current = String::from_utf8(current.stdout).unwrap();
-        let older = current.replacen("...ids, ...caps, ", "...ids, ", 1);
-        assert_ne!(older, current, "the hello changed shape");
-        let old = sandbox.root.join("old-cataly.ts");
-        std::fs::write(&old, older).unwrap();
+        let old = bridge_without_model_proof(&sandbox);
         let unverified = run("fake/primary:high", Some(&old));
         assert_eq!(
             unverified["session"]["input_blocked"], false,
@@ -831,7 +857,9 @@ fn model_selectors_are_verified_against_stock_omp() {
         );
         let check = unverified["model_check"].as_str().unwrap_or_default();
         assert!(
-            check.starts_with("model unverified") && check.contains("older than the hub"),
+            check.starts_with("model unverified")
+                && check.contains("extension (contract-no-model-proof)")
+                && check.contains("older than the hub"),
             "{unverified}"
         );
     }

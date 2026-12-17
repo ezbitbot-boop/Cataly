@@ -5,6 +5,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use serde::Deserialize as _;
 use serde_json::{Value, json};
 
 use super::{
@@ -13,6 +14,7 @@ use super::{
 use crate::cli::client::{ClientError, launch_token};
 use crate::cli::lead::LIFECYCLE_TIMEOUT;
 use crate::config::{self, Config, Language};
+use crate::host::startup::Cleanup;
 use crate::omp::extension;
 use crate::proto::{Status, code, method};
 use crate::relay::intake::read_secret;
@@ -412,7 +414,10 @@ fn chat_state(chat: &Value) -> Check<Chat> {
         {
             Ok(Chat::Ready)
         }
-        Some("stopped" | "not_started") if session.is_null() => Ok(Chat::Off),
+        Some("not_started") if session.is_null() => Ok(Chat::Off),
+        // `chat stop` retains the last snapshot, including the stop record, for status and
+        // resume. A snapshot with no confirmed exit is not proof a new start would be safe.
+        Some("stopped") if session.is_null() || reaped(session) => Ok(Chat::Off),
         Some("live") => {
             let status = session.get("status").and_then(Value::as_str);
             let working = status == Some("working")
@@ -437,6 +442,44 @@ fn chat_state(chat: &Value) -> Check<Chat> {
         }
         _ => Err("blocked"),
     }
+}
+
+fn reaped(session: &Value) -> bool {
+    session.get("pid").is_some_and(Value::is_null)
+        && session.pointer("/stop/cleanup").is_some_and(|cleanup| {
+            matches!(
+                Cleanup::deserialize(cleanup),
+                Ok(Cleanup::LocalReaped | Cleanup::WorkerReaped)
+            )
+        })
+}
+
+#[test]
+fn recovery_recognizes_explicit_stop_with_a_retained_reaped_snapshot() {
+    let mut view = json!({
+        "phase":"stopped", "recovering":false, "quota_blocked":false,
+        "recovery":{"state":"bound"}, "bridge":{"connected":false},
+        "session":{
+            "session_id":"saved", "pid":null, "status":"unknown",
+            "input_blocked":true, "stop":{"how":"clean","cleanup":"local_reaped"}
+        }
+    });
+    assert!(matches!(chat_state(&view), Ok(Chat::Off)));
+    for (pointer, replacement) in [
+        ("/session/stop/cleanup", json!("unknown")),
+        ("/session/stop", Value::Null),
+        ("/session/pid", json!(17)),
+        ("/phase", json!("not_started")),
+        ("/recovery/state", json!("cancelled")),
+        ("/quota_blocked", json!(true)),
+    ] {
+        let mut held = view.clone();
+        *held.pointer_mut(pointer).unwrap() = replacement;
+        assert!(matches!(chat_state(&held), Err("blocked")), "{held}");
+    }
+    view["phase"] = json!("not_started");
+    view["session"] = Value::Null;
+    assert!(matches!(chat_state(&view), Ok(Chat::Off)));
 }
 
 #[test]

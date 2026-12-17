@@ -227,7 +227,10 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
     fails the release. The runner also checks the executable format (requirement 23) and runs the version report.
     On macOS the runner signs after the comparison with Developer ID Application, Hardened Runtime
     and a secure timestamp, verifies the fixed identifier and team, and requires Apple to accept
-    notarization before measuring the executable digest for distribution.
+    notarization before measuring the executable digest for distribution. Only when no Apple signing
+    setting is configured does it instead warn that both macOS builds lack a Developer ID signature and
+    Apple notarization and keep the compared build, which the release notes must disclose; any Apple
+    setting requires all of them, and an incomplete setting or failed signing or notarization fails the release.
 45. Each build job passes its binary to the publish job together with its SHA-256 as a job output; the publish job
     recomputes the hash and stops on mismatch.
 46. The publish job generates the extension file and the checksum list, then: if no release exists for the tag,

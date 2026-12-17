@@ -37,7 +37,7 @@ fn under_tools(path: &Path, tools: &Path) -> bool {
     })
 }
 
-/// Admit ordinary OMP executables, but only the pinned release beneath CatalyTools.
+/// Admit ordinary OMP executables, but only the pinned release beneath `CatalyTools`.
 pub(crate) fn trusted_omp(path: &Path) -> bool {
     let Ok(root) = local_program("CatalyTools") else {
         return false;

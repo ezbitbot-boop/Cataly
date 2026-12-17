@@ -1,4 +1,5 @@
-//! Exercise the actual tag CI gate with the repository's local GitHub CLI fixture.
+//! Exercise the actual tag CI gate with the repository's local GitHub CLI fixture, and the macOS
+//! signing step's choice between an unsigned and a signed release without any Apple tool.
 #![cfg(unix)]
 #![allow(clippy::unwrap_used)]
 
@@ -57,6 +58,94 @@ impl Gate {
         let calls = fs::read_to_string(self.0.join("gh-data/calls.log")).unwrap();
         assert!(calls.lines().all(|l| l.starts_with("api ")), "{calls}");
     }
+}
+
+const EXE: &[u8] = b"compared build";
+/// Placeholder values in the shape of the six Apple settings; none is a usable credential.
+const APPLE: [(&str, &str); 6] = [
+    ("CATALY_MACOS_TEAM_ID", "ABCDE12345"),
+    ("CATALY_MACOS_CERTIFICATE", "bm90LWEtY2VydGlmaWNhdGU="),
+    ("CATALY_MACOS_CERTIFICATE_PASSWORD", "not-a-password"),
+    ("CATALY_MACOS_NOTARY_KEY", "bm90LWEta2V5"),
+    ("CATALY_MACOS_NOTARY_KEY_ID", "NOTAKEY123"),
+    (
+        "CATALY_MACOS_NOTARY_ISSUER_ID",
+        "00000000-0000-0000-0000-000000000000",
+    ),
+];
+
+/// Runs the signing step with only the given environment and a `PATH` without any tool, so no
+/// `uname`, `security`, `codesign` or `notarytool` lookup can succeed whatever the host is.
+fn sign(git_ref: &str, apple: &[(&str, &str)]) -> (Output, Vec<u8>) {
+    let root = TempRoot::new("macos-sign");
+    let tools = root.join("no-tools");
+    fs::create_dir(&tools).unwrap();
+    let exe = root.join("cataly-1");
+    fs::write(&exe, EXE).unwrap();
+    let bash = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("bash"))
+        .find(|bash| bash.is_file())
+        .unwrap();
+    let out = Command::new(bash)
+        .arg(format!("{ROOT}/scripts/macos-code-sign.sh"))
+        .arg(&exe)
+        .env_clear()
+        .env("PATH", &tools)
+        .env("GITHUB_REF", git_ref)
+        .envs(apple.iter().copied())
+        .output()
+        .unwrap();
+    (out, fs::read(&exe).unwrap())
+}
+
+fn refuses_to_sign(git_ref: &str, apple: &[(&str, &str)], text: &str) {
+    let (out, exe) = sign(git_ref, apple);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{apple:?}: {stdout}");
+    assert!(!stdout.contains("::warning::"), "{apple:?}: {stdout}");
+    assert!(
+        stderr.contains(&format!("macOS release: {text}")),
+        "{apple:?}: {stderr}"
+    );
+    assert_eq!(exe, EXE);
+}
+
+#[test]
+fn a_release_without_any_apple_setting_ships_unsigned_macos_builds_and_says_so() {
+    for tag in ["v0.2.26", "v0.2.27", "v1.0.0"] {
+        let (out, exe) = sign(&format!("refs/tags/{tag}"), &[]);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{tag}: {out:?}");
+        assert!(
+            stdout.starts_with(&format!(
+                "::warning::Apple signing is not configured: both macOS builds of Cataly {tag} lack a Developer ID signature and Apple notarization."
+            )),
+            "{stdout}"
+        );
+        assert!(out.stderr.is_empty(), "{out:?}");
+        assert_eq!(exe, EXE, "the compared build is kept byte for byte");
+    }
+    refuses_to_sign("refs/heads/main", &[], "configure the 10-character team ID");
+}
+
+#[test]
+fn any_apple_setting_requires_complete_signing_and_notarization() {
+    let tag = "refs/tags/v0.2.26";
+    for one in APPLE {
+        refuses_to_sign(tag, &[one], "configure");
+    }
+    refuses_to_sign(
+        tag,
+        &APPLE[..3],
+        "configure the App Store Connect team API key",
+    );
+    refuses_to_sign(tag, &APPLE[3..], "configure the 10-character team ID");
+    let mut short_team = APPLE;
+    short_team[0].1 = "ABC";
+    refuses_to_sign(tag, &short_team, "configure the 10-character team ID");
+    // A complete configuration goes on to sign, which here stops before any Apple tool.
+    refuses_to_sign(tag, &APPLE, "requires macOS");
 }
 
 fn main_run(status: &str, conclusion: Option<&str>) -> Value {

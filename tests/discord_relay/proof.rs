@@ -41,6 +41,16 @@ fn card(fake: &FakeDiscord, thread: &str, needle: &str) -> Value {
     })
 }
 
+/// A review card once its buttons are shown: they are added only after the hub registered the
+/// card, so a press on them is never refused as unknown.
+fn review_card(fake: &FakeDiscord, thread: &str, needle: &str) -> Value {
+    fake.wait(WAIT, |f| {
+        f.bot_messages(thread).into_iter().find(|m| {
+            contains(m, needle) && m["components"].as_array().is_some_and(|c| !c.is_empty())
+        })
+    })
+}
+
 fn creates(fake: &FakeDiscord, thread: &str, needle: &str) -> usize {
     let path = format!("/channels/{thread}/messages");
     fake.creates()
@@ -144,7 +154,7 @@ fn a_cold_category_failure_keeps_proof_private_until_and_after_recovery() {
         ]),
     );
     submit(&hub, "review", &"private note ".repeat(200));
-    let first = card(&fake, &review, "check the image");
+    let first = review_card(&fake, &review, "check the image");
     assert!(contains(&first, "통과 command printf"), "{first}");
     assert!(!contains(&first, "private"), "{first}");
     let id = first["id"].as_str().unwrap();
@@ -225,7 +235,7 @@ fn catalys_threads_show_only_owner_checks_even_after_a_mode_change() {
         ]),
     );
     submit(&hub, "review", &"private note ".repeat(200));
-    let first = card(&fake, &thread, "inspect the image");
+    let first = review_card(&fake, &thread, "inspect the image");
     assert!(contains(&first, "통과 command printf"), "{first}");
     assert!(!contains(&first, "private"), "{first}");
     let id = first["id"].as_str().unwrap();
@@ -273,7 +283,7 @@ fn catalys_threads_show_only_owner_checks_even_after_a_mode_change() {
         &json!([{ "kind": "owner", "text": "review the summary" }]),
     );
     submit(&hub, "ordinary", "ordinary note");
-    let full = card(&fake, &ordinary, "ordinary note");
+    let full = review_card(&fake, &ordinary, "ordinary note");
     assert!(hub.stop().success());
 
     // A card that started in work mode also follows the current policy when edited.
@@ -307,7 +317,7 @@ fn a_cold_lookup_temporarily_hides_a_previously_public_review() {
         &json!([{ "kind": "owner", "text": "review changes" }]),
     );
     submit(&hub, "pending", "public evidence");
-    let first = card(&fake, &thread, "public evidence");
+    let first = review_card(&fake, &thread, "public evidence");
     let id = first["id"].as_str().unwrap();
     assert!(hub.stop().success());
 
@@ -350,7 +360,7 @@ fn taking_a_pending_proof_redacts_it_even_if_work_takes_the_thread_back() {
         ]),
     );
     submit(&hub, "handover", "hidden-note");
-    let public = card(&fake, &thread, "hidden-note");
+    let public = review_card(&fake, &thread, "hidden-note");
     let id = public["id"].as_str().unwrap();
     assert!(contains(&public, "hidden-output"));
     assert!(hub.stop().success());
@@ -390,7 +400,7 @@ fn the_same_review_buttons_work_only_for_the_owner_after_restart() {
     );
     let note = format!("{}end of submitted evidence", "owner note ".repeat(230));
     submit(&hub, "review", &note);
-    let first = card(&fake, &thread, review);
+    let first = review_card(&fake, &thread, review);
     let id = first["id"].as_str().unwrap();
     let finish = button(&first, 0);
     assert_eq!(first["components"][0]["components"][0]["label"], "정리");
@@ -480,7 +490,7 @@ fn a_close_keeps_the_recorded_proof_and_waits_for_the_owner() {
         "{early}"
     );
     submit(&hub, "stale", "");
-    let first = card(&fake, &thread, review);
+    let first = review_card(&fake, &thread, review);
     assert!(
         contains(&first, &format!("주인님 확인: {review}")),
         "{first}"
@@ -523,7 +533,7 @@ fn continue_without_a_change_request_tells_the_session_to_wait() {
         ]),
     );
     submit(&hub, "wait-for-owner", "");
-    let pending = card(&fake, &thread, review);
+    let pending = review_card(&fake, &thread, review);
     fake.press(
         OWNER,
         &thread,
@@ -572,9 +582,10 @@ fn a_review_posted_before_its_ack_is_recovered_without_a_second_create() {
     );
     let hold = fake.hold_create(&thread);
     submit(&hub, "review", review);
+    // Created, but its buttons wait for the edit after the card is registered.
     let first = card(&fake, &thread, review);
+    assert_eq!(first["components"], json!([]), "{first}");
     let id = first["id"].as_str().unwrap();
-    let again = button(&first, 1);
     hub.crash();
     drop(hold);
 
@@ -599,7 +610,9 @@ fn a_review_posted_before_its_ack_is_recovered_without_a_second_create() {
         (receipt.as_deref() == Some(id)).then_some(())
     });
     assert_eq!(creates(&fake, &thread, review), 1);
-    fake.press(OWNER, &thread, id, &again);
+    let recovered = review_card(&fake, &thread, review);
+    assert_eq!(recovered["id"], id);
+    fake.press(OWNER, &thread, id, &button(&recovered, 1));
     assert_eq!(callback(&fake, 0).body["type"], 6);
     let continued = fake.wait(WAIT, |f| {
         f.bot_messages(&thread)

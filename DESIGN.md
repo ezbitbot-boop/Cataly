@@ -1150,8 +1150,11 @@ rest on the registry's own integrity check, not on the release signature (11.4).
   signed executable inside a ZIP to Apple and require an `Accepted` result before hashing or uploading.
   The release still ships the original executable asset name and exact signed bytes so older
   updaters can read it. Apple does not support stapling tickets to standalone executables; Gatekeeper
-  can look up the ticket online. See [CONTRIBUTING.md](CONTRIBUTING.md#releasing) for the required
-  credentials. There is no ad-hoc fallback.
+  can look up the ticket online. See [CONTRIBUTING.md](CONTRIBUTING.md#releasing) for the
+  credentials. When none of the Apple settings exists, the jobs warn that both macOS builds lack a
+  Developer ID signature and Apple notarization and ship them unsigned, which the release notes
+  disclose; any Apple setting requires all of them and a successful signature and notarization.
+  There is no ad-hoc fallback, and the checksum signature, CI gate and reproducibility check are unchanged.
 - The release key stays on the owner's machine (`~/.config/cataly-release`); the public key is compiled into
   the binary and pinned in the bootstrap installers. `scripts/publish.sh <version> [--prerelease] [--dry-run]
   [--notes <file>]`, run in a clean checkout of the tag, requires the tag's release run to have succeeded on
