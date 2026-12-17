@@ -90,7 +90,7 @@ fn examine(recover: bool) -> Check<Finding> {
         }
     }
     if let Finding::Chat { client, .. } = next {
-        return resume(paths, client);
+        return resume(&paths, client);
     }
     Ok(next)
 }

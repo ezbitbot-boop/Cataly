@@ -25,7 +25,8 @@ $StageState = @{ Active = $false }
 function Get-RemainingMs {
     $Remaining = $InstallLimitMs - $InstallClock.ElapsedMilliseconds
     if ($Remaining -le 0) {
-        throw [TimeoutException]::new('Setup timed out. Work may still be running. Wait for it to finish, then reopen Setup to check the result. Do not delete CatalyData. 시간이 초과됐어요. 작업이 끝난 뒤 설치 프로그램을 다시 열어 결과를 확인하세요. CatalyData는 지우지 마세요.')
+        # Windows PowerShell 5.1 reads this file in the system code page. Setup localizes exit 124.
+        throw [TimeoutException]::new('Setup timed out. Work may still be running. Wait for it to finish, then reopen Setup to check the result. Do not delete CatalyData.')
     }
     return [int]$Remaining
 }

@@ -6,8 +6,6 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use serde_json::json;
-
 use super::args::{Invocation, parse};
 use super::client::Client;
 use super::install::{block_on, register_onboarding_startup, start_onboarding_hub};
@@ -15,7 +13,6 @@ use super::{Failure, exit, out, owner_only, setup};
 use crate::config::{self, Config, Destination};
 use crate::jobs::{ops::recovery::find_panel, owner::health::token_path};
 use crate::lanes::board::Found;
-use crate::proto::method;
 use crate::relay::discord::{API, Rest, Snowflake};
 use crate::relay::http::Base;
 use crate::sys::{fs::read_private, paths::Paths};
@@ -385,6 +382,8 @@ async fn finish(paths: &Paths, sign_in: bool, input: &setup::Terminal) -> Result
 #[cfg(feature = "voice")]
 async fn check_voice(paths: &Paths, cfg: &Config) -> Result<(), Failure> {
     use crate::config::voice::VoiceConfig;
+    use crate::proto::method;
+    use serde_json::json;
 
     let on = match &cfg.voice {
         VoiceConfig::Off => return Ok(()),

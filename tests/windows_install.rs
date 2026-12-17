@@ -944,7 +944,7 @@ fn closing_the_native_wizard_during_the_discord_invite_does_not_start_a_hub() {
             .join("secrets/discord-token")
             .exists()
     );
-    assert!(fake.calls("PATCH", "/applications/@me").is_empty());
+    assert_eq!(fake.calls("PATCH", "/applications/@me").len(), 0);
     assert!(
         hub.try_request(r#"{"v":1,"id":1,"method":"status"}"#)
             .is_none()
