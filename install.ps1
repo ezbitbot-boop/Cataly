@@ -19,6 +19,16 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$InstallClock = [Diagnostics.Stopwatch]::StartNew()
+$InstallLimitMs = 30 * 60 * 1000
+$StageState = @{ Active = $false }
+function Get-RemainingMs {
+    $Remaining = $InstallLimitMs - $InstallClock.ElapsedMilliseconds
+    if ($Remaining -le 0) {
+        throw [TimeoutException]::new('Setup timed out. Work may still be running. Wait for it to finish, then reopen Setup to check the result. Do not delete CatalyData. 시간이 초과됐어요. 작업이 끝난 뒤 설치 프로그램을 다시 열어 결과를 확인하세요. CatalyData는 지우지 마세요.')
+    }
+    return [int]$Remaining
+}
 $ReleaseKey = 'b35b95383bf865e896c2bdcc0b5b4580c4c55a23b5cd401fdafc63ead72a3b9d'
 $Repo = 'vntrevx/Cataly'
 $CoreVersion = '[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}'
@@ -54,7 +64,50 @@ function Test-ManifestSignature([byte[]] $Manifest, [string] $Signature) {
         Add-Type @Reference -TypeDefinition @'
 using System;
 using System.Numerics;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 using System.Security.Cryptography;
+
+// A descendant may retain a copy of stderr after the signed CLI exits. Never wait for
+// EOF, queue an uncancellable reader, or let a full pipe stop the CLI from exiting.
+public static class CatalySetupOutput {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool PeekNamedPipe(SafeFileHandle pipe, IntPtr buffer, uint size,
+        IntPtr read, out uint available, IntPtr left);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool ReadFile(SafeFileHandle file, byte[] buffer, uint size,
+        out uint read, IntPtr overlapped);
+
+    public static byte[] Wait(Process process, Stopwatch clock, int limit) {
+        // Read the raw handle; FileStream's own buffer could hide bytes from PeekNamedPipe.
+        var pipe = ((FileStream)process.StandardError.BaseStream).SafeFileHandle;
+        var buffer = new byte[8192];
+        using (var detail = new MemoryStream()) {
+            while (clock.ElapsedMilliseconds < limit) {
+                bool exited = process.HasExited;
+                uint available;
+                if (!PeekNamedPipe(pipe, IntPtr.Zero, 0, IntPtr.Zero, out available, IntPtr.Zero)) {
+                    int error = Marshal.GetLastWin32Error();
+                    if (error != 109) throw new IOException("Cannot read installer stderr: " + error);
+                    available = 0; // ERROR_BROKEN_PIPE
+                }
+                if (available == 0) {
+                    if (exited) return detail.ToArray();
+                    process.WaitForExit(50);
+                    continue;
+                }
+                uint n;
+                if (!ReadFile(pipe, buffer, Math.Min(available, (uint)buffer.Length), out n, IntPtr.Zero)) {
+                    throw new IOException("Cannot read installer stderr: " + Marshal.GetLastWin32Error());
+                }
+                detail.Write(buffer, 0, Math.Min((int)n, 65536 - (int)detail.Length));
+            }
+            return null;
+        }
+    }
+}
 
 public static class CatalyReleaseEd25519 {
     static readonly BigInteger P = (BigInteger.One << 255) - 19;
@@ -144,6 +197,7 @@ function Copy-Bounded([string] $File, [string] $Destination, [long] $Cap) {
             $Buffer = New-Object byte[] 65536
             $Total = 0L
             while (($Read = $Source.Read($Buffer, 0, $Buffer.Length)) -ne 0) {
+                [void](Get-RemainingMs)
                 $Total += $Read
                 if ($Total -gt $Cap) { throw "$File exceeds $Cap bytes" }
                 $Out.Write($Buffer, 0, $Read)
@@ -155,9 +209,11 @@ function Copy-Bounded([string] $File, [string] $Destination, [long] $Cap) {
 function Get-ReleaseFile([string] $Url, [string] $Destination, [long] $Cap, [int] $Seconds) {
     # Use the inbox executable, not a PATH shim or PowerShell's curl alias.
     $Curl = Join-Path ([Environment]::SystemDirectory) 'curl.exe'
+    $Seconds = [Math]::Min($Seconds, [int][Math]::Ceiling((Get-RemainingMs) / 1000))
     & $Curl --disable --proto '=https' --proto-redir '=https' --fail --silent --show-error `
         --location --connect-timeout 10 --max-time $Seconds --max-filesize $Cap `
         --user-agent 'Cataly Windows installer' --output $Destination -- $Url
+    [void](Get-RemainingMs)
     if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $Destination).Length -gt $Cap) {
         throw "Download failed for $Url (maximum $Cap bytes)"
     }
@@ -186,12 +242,15 @@ function Write-SetupProgress([string] $Phase) {
 }
 
 function Invoke-StagedCataly([Diagnostics.ProcessStartInfo] $Start, [string] $Operation) {
-    # Inherit stdout so the signed CLI's progress goes straight to Setup. Drain UTF-8
-    # stderr before waiting; PowerShell 5.1 must not turn it into a NativeCommandError.
+    # Inherit stdout for progress. Never interrupt activation or tear down its assets.
+    [void](Get-RemainingMs)
     $Installer = [Diagnostics.Process]::Start($Start)
+    $StageState.Active = $true
     try {
-        $Detail = $Installer.StandardError.ReadToEnd()
-        $Installer.WaitForExit()
+        $Bytes = [CatalySetupOutput]::Wait($Installer, $InstallClock, $InstallLimitMs)
+        [void](Get-RemainingMs)
+        $StageState.Active = $false
+        $Detail = [Text.Encoding]::UTF8.GetString($Bytes)
         if ($Installer.ExitCode -ne 0) {
             $Failure = "$Operation failed with status $($Installer.ExitCode)"
             if ($Detail.Trim()) { $Failure += ": $($Detail.Trim())" }
@@ -287,12 +346,17 @@ try {
     $Start.StandardErrorEncoding = [Text.Encoding]::UTF8
     # Framework has no ArgumentList. Paths cannot contain quotes; double trailing
     # backslashes so a folder ending in '\' cannot escape its closing quote.
-    $InstallCommand = ($InstallArgs | ForEach-Object {
-        if ($_.Contains('"')) { throw 'An installation path cannot contain a double quote.' }
-        '"' + ($_ -replace '(\\+)$', '$1$1') + '"'
-    }) -join ' '
+    function Join-Arguments([string[]] $Values) {
+        return ($Values | ForEach-Object {
+            if ($_.Contains('"')) { throw 'An installation path cannot contain a double quote.' }
+            '"' + ($_ -replace '(\\+)$', '$1$1') + '"'
+        }) -join ' '
+    }
+    $InstallCommand = Join-Arguments $InstallArgs
     if ($PrepareOmp) {
-        $Start.Arguments = '--internal-windows-onboarding --prepare-omp'
+        $PrepareArgs = @('--internal-windows-onboarding', '--prepare-omp')
+        if ($Prefix) { $PrepareArgs += @('--prefix', $Prefix) }
+        $Start.Arguments = Join-Arguments $PrepareArgs
         if ($SetupProgress) {
             $Start.EnvironmentVariables['CATALY_SETUP_PROGRESS'] = '1'
         } else {
@@ -324,5 +388,5 @@ try {
         Write-Host "Cataly command: $Command. Other windows may need a new Windows sign-in to pick up the user PATH."
     }
 } finally {
-    Remove-Item -LiteralPath $Tmp -Recurse -Force
+    if (-not $StageState.Active) { Remove-Item -LiteralPath $Tmp -Recurse -Force }
 }

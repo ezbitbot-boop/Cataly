@@ -16,7 +16,9 @@ fn delivery_page_work_is_bounded_by_the_page() -> Result<(), crate::store::Store
          INSERT INTO event_deliveries (event_id, destination, state, updated_ms, retry_done, attempted_ms)
          VALUES (1001, 'a', 'uncertain', 1, 1, 10), (1001, 'b', 'attempting', 1, 0, 11),
                 (1002, 'z', 'waiting', 1, 0, NULL), (1002, 'a', 'uncertain', 1, 0, 12),
-                (1003, 'b', 'waiting', 1, 0, NULL), (1003, 'a', 'uncertain', 1, 0, 13);",
+                (1003, 'b', 'waiting', 1, 0, NULL), (1003, 'a', 'uncertain', 1, 0, 13);
+         UPDATE event_deliveries SET detail = 'receiver proof'
+         WHERE event_id = 1002 AND destination = 'a';",
     )?;
     let reads = Reads(db);
     let page = || -> rusqlite::Result<i32> {
@@ -29,15 +31,16 @@ fn delivery_page_work_is_bounded_by_the_page() -> Result<(), crate::store::Store
                     r.destination.as_str(),
                     r.uncertain,
                     r.attempted_ms,
+                    r.proof.as_deref(),
                 )
             })
             .collect();
         assert_eq!(
             actual,
             [
-                (1002, "a", true, Some(12)),
-                (1002, "z", false, None),
-                (1003, "a", true, Some(13))
+                (1002, "a", true, Some(12), Some("receiver proof")),
+                (1002, "z", false, None, None),
+                (1003, "a", true, Some(13), None)
             ]
         );
         // The page returned its statement to the connection cache. Read and clear its counter.

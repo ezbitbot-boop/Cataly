@@ -194,15 +194,7 @@ pub(crate) async fn answer_id(
 
 /// The timer `timer.set` asks for, checked against `now`.
 fn timer_of(input: &Value, now: i64) -> Result<(Timer, Option<(Cron, TimeZone)>), String> {
-    let name = p::NAME.text(input).unwrap_or_default();
-    let valid = !name.is_empty()
-        && name.len() <= 64
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
-    if !valid {
-        return Err("name: 1 to 64 letters, digits, '-', '_' or '.'".into());
-    }
+    let name = super::tool::watch_name(input)?;
     let text = p::TEXT.need(input, TEXT_MAX, false)?;
     let (due_ms, schedule, cron, zone) = match (p::AT.text(input), p::CRON.text(input)) {
         (Some(_), Some(_)) => return Err("give at or cron, not both".into()),

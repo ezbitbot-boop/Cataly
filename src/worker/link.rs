@@ -291,6 +291,22 @@ pub(crate) struct Client {
     next: AtomicU64,
 }
 
+/// A cancelled call must not leave a sender behind for an answer that may never come.
+struct WaitingReply<'a> {
+    client: &'a Client,
+    id: u64,
+}
+
+impl Drop for WaitingReply<'_> {
+    fn drop(&mut self) {
+        self.client
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.id);
+    }
+}
+
 impl Client {
     fn start(stream: DuplexStream) -> Self {
         let (read, mut write) = tokio::io::split(stream);
@@ -338,6 +354,7 @@ impl Client {
         params: Value,
         limit: Duration,
     ) -> Result<Value, CallError> {
+        let deadline = tokio::time::Instant::now() + limit;
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let mut line = serde_json::to_string(&Request {
             v: crate::proto::VERSION,
@@ -351,39 +368,33 @@ impl Client {
         if line.len() > LINE_MAX {
             return Err(CallError::Refused("request too large".into()));
         }
+        let ended = || "the worker connection ended".to_string();
+        let expired = || format!("{name} took longer than {} s", limit.as_secs());
+        // Until we have a slot nothing could have reached the worker. Register the waiter
+        // before sending, with no cancellation point between the two.
+        let slot = tokio::time::timeout_at(deadline, self.lines.reserve())
+            .await
+            .map_err(|_| CallError::Refused(expired()))?
+            .map_err(|_| CallError::Refused(ended()))?;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(CallError::Refused(expired()));
+        }
         let (tx, rx) = oneshot::channel();
         self.pending
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(id, tx);
-        let ended = || "the worker connection ended".to_string();
-        if self.lines.send(line).await.is_err() {
-            self.forget(id);
-            return Err(CallError::Refused(ended()));
-        }
-        let reply = match tokio::time::timeout(limit, rx).await {
-            Ok(Ok(reply)) => reply,
-            Ok(Err(_)) => return Err(CallError::Unanswered(ended())),
-            Err(_) => {
-                self.forget(id);
-                return Err(CallError::Unanswered(format!(
-                    "{name} took longer than {} s",
-                    limit.as_secs()
-                )));
-            }
-        };
+        let _waiting = WaitingReply { client: self, id };
+        slot.send(line);
+        let reply = tokio::time::timeout_at(deadline, rx)
+            .await
+            .map_err(|_| CallError::Unanswered(expired()))?
+            .map_err(|_| CallError::Unanswered(ended()))?;
         match (reply.ok, reply.err) {
             (Some(v), _) => Ok(v),
             (None, Some(e)) => Err(CallError::Refused(e.message)),
             (None, None) => Err(CallError::Unanswered("an empty answer".into())),
         }
-    }
-
-    fn forget(&self, id: u64) {
-        self.pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&id);
     }
 }
 
@@ -439,10 +450,8 @@ pub(crate) struct Link {
     pub(crate) hello: Hello,
     pub(crate) mux: Mux,
     client: Client,
-    child: tokio::sync::Mutex<Option<Attached>>,
-    used: Mutex<Instant>,
-    /// Operations in flight.
-    pending: AtomicUsize,
+    child: Mutex<Option<Attached>>,
+    activity: Mutex<Activity>,
     /// Remote lanes running on it; a [`LaneHold`] counts one.
     pub(crate) lanes: AtomicUsize,
     /// A concurrent launch waits for the first preparation of that worker.
@@ -455,11 +464,36 @@ pub(crate) struct Link {
     quiet: tokio::sync::Notify,
 }
 
-impl Link {
-    /// Wakes the waiters once the last lane or operation on the connection ended.
-    fn quiet_check(&self) {
-        if self.pending.load(Ordering::Acquire) == 0 && self.lanes.load(Ordering::Acquire) == 0 {
-            self.quiet.notify_waiters();
+/// Request admission and retirement share this lock, even for an `Arc` handed out earlier.
+/// The generation distinguishes uses within the same tick of the idle clock.
+struct Activity {
+    used: Instant,
+    generation: u64,
+    pending: usize,
+    admission: Admission,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    Open,
+    Retired,
+    Disconnected,
+}
+
+impl Activity {
+    fn touch(&mut self) {
+        self.used = Instant::now();
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn idle(&self, link: &Link) -> bool {
+        self.pending == 0 && link.lanes.load(Ordering::Acquire) == 0
+    }
+
+    fn finished(&mut self, link: &Link) {
+        self.touch();
+        if self.idle(link) {
+            link.quiet.notify_waiters();
         }
     }
 }
@@ -555,9 +589,9 @@ impl LaneHold {
 
 impl Drop for LaneHold {
     fn drop(&mut self) {
+        let mut activity = self.0.activity();
         self.0.lanes.fetch_sub(1, Ordering::AcqRel);
-        self.0.touch();
-        self.0.quiet_check();
+        activity.finished(&self.0);
     }
 }
 
@@ -566,9 +600,9 @@ struct PendingRequest<'a>(&'a Link);
 
 impl Drop for PendingRequest<'_> {
     fn drop(&mut self) {
-        self.0.pending.fetch_sub(1, Ordering::AcqRel);
-        self.0.touch();
-        self.0.quiet_check();
+        let mut activity = self.0.activity();
+        activity.pending -= 1;
+        activity.finished(self.0);
     }
 }
 
@@ -674,9 +708,13 @@ impl Link {
             hello,
             mux,
             client,
-            child: tokio::sync::Mutex::new(child),
-            used: Mutex::new(Instant::now()),
-            pending: AtomicUsize::new(0),
+            child: Mutex::new(child),
+            activity: Mutex::new(Activity {
+                used: Instant::now(),
+                generation: 0,
+                pending: 0,
+                admission: Admission::Open,
+            }),
             lanes: AtomicUsize::new(0),
             superkit: tokio::sync::Mutex::new(()),
             spawned: Mutex::new(HashMap::new()),
@@ -712,44 +750,30 @@ impl Link {
         params: Value,
         limit: Duration,
     ) -> Result<Value, String> {
-        self.request(name, params, limit)
+        let _pending = self.begin()?;
+        self.client
+            .call(name, params, limit)
             .await
             .map_err(|e| e.to_string())
     }
 
-    /// [`Link::call`], telling a refusal from a call the worker may have carried out.
-    async fn request(
-        &self,
-        name: &str,
-        params: Value,
-        limit: Duration,
-    ) -> Result<Value, CallError> {
-        self.pending.fetch_add(1, Ordering::AcqRel);
-        let _pending = PendingRequest(self);
-        self.client.call(name, params, limit).await
+    fn activity(&self) -> std::sync::MutexGuard<'_, Activity> {
+        self.activity.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn touch(&self) {
-        *self.used.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+    fn begin(&self) -> Result<PendingRequest<'_>, String> {
+        let mut activity = self.activity();
+        if activity.admission != Admission::Open || self.mux.is_closed() {
+            return Err("the worker connection ended".into());
+        }
+        activity.pending += 1;
+        Ok(PendingRequest(self))
     }
 
-    /// When the connection was last used: made, handed out, or a lane or an operation ended.
-    fn used(&self) -> Instant {
-        *self.used.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Whether the connection has had no lane and no operation for `idle`.
-    fn idle_for(&self, idle: Duration) -> bool {
-        self.pending.load(Ordering::Acquire) == 0
-            && self.lanes.load(Ordering::Acquire) == 0
-            && self.used().elapsed() >= idle
-    }
-
-    /// Whether nothing used the connection since `mark`, nor uses it now.
-    fn unused_since(&self, mark: Instant) -> bool {
-        self.pending.load(Ordering::Acquire) == 0
-            && self.lanes.load(Ordering::Acquire) == 0
-            && self.used() == mark
+    /// A candidate for release, not permission to close it after an await.
+    fn idle_mark(&self, idle: Duration) -> Option<u64> {
+        let activity = self.activity();
+        (activity.idle(self) && activity.used.elapsed() >= idle).then_some(activity.generation)
     }
 
     /// The worker's load, free memory and disk from its `status`. A check's question, not use: it
@@ -928,6 +952,7 @@ impl Link {
         if !self.hello.managed_superkit {
             return Err("this worker does not support managed Superkit preparation".into());
         }
+        let _pending = self.begin()?;
         let _preparation = self.superkit.lock().await;
         let name = package
             .path
@@ -935,12 +960,14 @@ impl Link {
             .ok_or("missing Superkit directory name")?;
         let expected = self.root_path(&[OsStr::new("superkit"), OsStr::new(&package.id), name]);
         let installed = self
+            .client
             .call(
                 method::SUPERKIT_PREPARE,
                 json!({ "id": package.id, "tag": package.tag }),
                 Duration::from_secs(20),
             )
-            .await?;
+            .await
+            .map_err(|e| e.to_string())?;
         let matches = expected.to_str().is_some_and(|expected| {
             installed.get("path").and_then(Value::as_str) == Some(expected)
         });
@@ -965,10 +992,13 @@ impl Link {
         session: Option<&str>,
         workspace: Option<&super::WorkspaceIdentity>,
     ) -> Result<Spawned, SpawnError> {
+        // Stay busy through channel hand-over, until the lane has taken its own hold.
+        let _pending = self.begin().map_err(SpawnError::Refused)?;
         let _waiting = WaitingSpawn::new(self, attempt)?;
         let env: HashMap<&str, &str> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let reply = self
-            .request(
+            .client
+            .call(
                 method::SPAWN,
                 json!({
                     "argv": argv,
@@ -1135,7 +1165,12 @@ impl Link {
     /// Ends the connection: the stream, then `ssh`.
     pub(crate) async fn close(&self) {
         self.mux.close();
-        if let Some(child) = self.child.lock().await.take() {
+        let child = self
+            .child
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(child) = child {
             child
                 .close(Duration::from_secs(5), Duration::from_secs(2))
                 .await;
@@ -1398,6 +1433,14 @@ fn first_wait(last: Option<i64>, every: Duration, now_ms: i64, fraction: f64) ->
     every.saturating_sub(since).max(soon)
 }
 
+#[derive(Clone, Copy)]
+enum Release {
+    /// A sweep, light check or update observed this generation idle.
+    Unused(u64),
+    /// The transport itself ended, whether idle or busy.
+    Ended,
+}
+
 /// Every configured worker: its connection, if any, and its state.
 pub(crate) struct Workers {
     config: watch::Receiver<Arc<Config>>,
@@ -1420,8 +1463,6 @@ pub(crate) struct Workers {
     state_dir: PathBuf,
     /// The update running per worker; a second request waits for its result.
     updating: Mutex<HashMap<String, watch::Receiver<Option<Update>>>>,
-    /// Workers whose installed update waits for them to be idle.
-    awaiting: Mutex<std::collections::HashSet<String>>,
     /// When each configured worker's next light check is due, once the sweep has seen it.
     due: Mutex<HashMap<String, Instant>>,
     /// Workers whose check is queued or running; checks run one at a time, in [`Workers::turn`].
@@ -1437,7 +1478,19 @@ impl Workers {
         logs: PathBuf,
         store: Store,
     ) -> Arc<Self> {
-        let workers = Arc::new(Self {
+        let workers = Self::table(config, config_file, state_dir, logs, store);
+        let _ = REGISTRY.set(Arc::clone(&workers));
+        workers
+    }
+
+    fn table(
+        config: watch::Receiver<Arc<Config>>,
+        config_file: &Path,
+        state_dir: PathBuf,
+        logs: PathBuf,
+        store: Store,
+    ) -> Arc<Self> {
+        Arc::new(Self {
             config,
             config_dir: config_file
                 .parent()
@@ -1454,13 +1507,10 @@ impl Workers {
             events: OnceLock::new(),
             state_dir,
             updating: Mutex::new(HashMap::new()),
-            awaiting: Mutex::new(std::collections::HashSet::new()),
             due: Mutex::new(HashMap::new()),
             checking: Mutex::new(std::collections::HashSet::new()),
             turn: tokio::sync::Mutex::new(()),
-        });
-        let _ = REGISTRY.set(Arc::clone(&workers));
-        workers
+        })
     }
 
     /// Whether `name` answers now: a live connection, or a new one. A failure is not tried again
@@ -1554,24 +1604,24 @@ impl Workers {
                 () = tokio::time::sleep(SWEEP) => {}
                 _ = stop.changed() => break,
             }
-            let idle: Vec<Arc<Link>> = self
-                .links()
-                .values()
-                .filter(|l| l.idle_for(IDLE))
-                .cloned()
-                .collect();
-            for link in idle {
-                log::info(
-                    "worker idle, closing its connection",
-                    &[("worker", &link.name)],
-                );
-                self.links().remove(&link.name);
-                link.close().await;
-                self.set(&link.name, State::Idle, None, None).await;
+            for (link, mark) in self.idle_links(IDLE) {
+                if self.release(&link, Release::Unused(mark)).await {
+                    log::info(
+                        "worker idle, closed its connection",
+                        &[("worker", &link.name)],
+                    );
+                }
             }
             self.check_due();
         }
         Ok(())
+    }
+
+    fn idle_links(&self, idle: Duration) -> Vec<(Arc<Link>, u64)> {
+        self.links()
+            .values()
+            .filter_map(|link| link.idle_mark(idle).map(|mark| (Arc::clone(link), mark)))
+            .collect()
     }
 
     fn due(&self) -> std::sync::MutexGuard<'_, HashMap<String, Instant>> {
@@ -1680,7 +1730,7 @@ impl Workers {
                 if let Ok((link, made)) = self.open(name).await {
                     let resources = link.resources().await;
                     if let Some(mark) = made {
-                        self.release(name, &link, mark).await;
+                        self.release(&link, Release::Unused(mark)).await;
                     }
                     resources
                 } else {
@@ -1690,7 +1740,7 @@ impl Workers {
             }
         };
         // A worker removed meanwhile keeps no record.
-        let record = {
+        {
             let mut records = self.records();
             let Some(record) = records.get_mut(name) else {
                 return;
@@ -1699,82 +1749,127 @@ impl Workers {
             if resources.is_some() {
                 record.resources = resources;
             }
-            record.clone()
-        };
-        self.store_record(name, &record).await;
+        }
+        self.store_record(name).await;
         self.due().insert(
             name.to_string(),
             Instant::now() + every.mul_f64(0.9 + 0.2 * crate::sys::random_fraction()),
         );
     }
 
-    /// Closes the connection a check made, unless anything used it since `mark`: a check never
-    /// takes a connection from a lane or an operation.
-    async fn release(&self, name: &str, link: &Arc<Link>, mark: Instant) {
-        let ours = {
+    /// Claim exactly this connection and record its transition before another can take its
+    /// place. Lock order: registry, activity, records. Neither I/O nor callbacks hold them.
+    async fn release(&self, link: &Arc<Link>, cause: Release) -> bool {
+        let name = &link.name;
+        let (state, event) = {
             let mut links = self.links();
-            let unused = links
-                .get(name)
-                .is_some_and(|l| Arc::ptr_eq(l, link) && link.unused_since(mark));
-            if unused { links.remove(name) } else { None }
+            if !links.get(name).is_some_and(|l| Arc::ptr_eq(l, link)) {
+                return false;
+            }
+            let mut activity = link.activity();
+            let idle = match cause {
+                Release::Unused(mark)
+                    if activity.generation == mark
+                        && activity.idle(link)
+                        && !link.mux.is_closed() =>
+                {
+                    true
+                }
+                Release::Unused(_) => return false,
+                Release::Ended => activity.idle(link) && activity.used.elapsed() >= QUIET,
+            };
+            activity.admission = Admission::Retired;
+            links.remove(name);
+            let (state, reason) = if idle {
+                (State::Idle, None)
+            } else {
+                let at = crate::jobs::instant_text(now_ms());
+                (State::Offline, Some(format!("connection lost at {at}")))
+            };
+            (state, self.transition(name, state, reason, None))
         };
-        if let Some(link) = ours {
-            link.close().await;
-            self.set(name, State::Idle, None, None).await;
+        if matches!(cause, Release::Ended) {
+            if state == State::Idle {
+                self.due().insert(name.clone(), Instant::now());
+                log::info("worker connection ended while idle", &[("worker", name)]);
+            } else {
+                log::warn("worker connection lost", &[("worker", name)]);
+            }
+            self.changed.send_modify(|n| *n += 1);
         }
+        self.emit(event);
+        link.close().await;
+        self.store_record(name).await;
+        true
     }
 
     /// Hub stop, after the lanes ended their input: no new connection, and every one closed.
     pub(crate) async fn shutdown(&self) {
         self.stopped.store(true, Ordering::Release);
-        let all: Vec<Arc<Link>> = self.links().drain().map(|(_, l)| l).collect();
+        let all: Vec<Arc<Link>> = self
+            .links()
+            .drain()
+            .map(|(_, link)| {
+                link.activity().admission = Admission::Disconnected;
+                link
+            })
+            .collect();
         for link in all {
             link.close().await;
         }
     }
 
-    async fn set(&self, name: &str, state: State, reason: Option<String>, hello: Option<Hello>) {
+    fn transition(
+        &self,
+        name: &str,
+        state: State,
+        reason: Option<String>,
+        hello: Option<Hello>,
+    ) -> Option<Emit> {
         let now = now_ms();
-        let (record, before) = {
-            let mut records = self.records();
-            let record = records.entry(name.to_string()).or_default();
-            let before = record.state;
-            if record.state != state || record.reason != reason {
-                record.changed_ms = now;
-            }
-            record.state = state;
-            record.reason.clone_from(&reason);
-            if let Some(h) = hello {
-                record.hello = Some(h);
-            }
-            if state == State::Online {
-                record.seen_ms = Some(now);
-            }
-            (record.clone(), before)
-        };
+        let mut records = self.records();
+        let record = records.entry(name.to_string()).or_default();
+        let before = record.state;
+        if before != state || record.reason != reason {
+            record.changed_ms = now;
+        }
+        record.state = state;
+        record.reason = reason;
+        if let Some(h) = hello {
+            record.hello = Some(h);
+        }
+        if state == State::Online {
+            record.seen_ms = Some(now);
+        }
         // One event per change, never repeated while the state holds (design 2.9).
-        let event = match (before, state) {
+        match (before, state) {
             (State::Offline, State::Offline) | (State::Online, State::Online) => None,
             (_, State::Offline) => Some(
                 Emit::new(EventKind::WorkerOffline, Severity::Warning, true, name)
                     .with("worker", name)
-                    .with("detail", reason.as_deref().unwrap_or("unreachable")),
+                    .with("detail", record.reason.as_deref().unwrap_or("unreachable")),
             ),
             (State::Offline, State::Online) => Some(
                 Emit::new(EventKind::WorkerOnline, Severity::Info, false, name)
                     .with("worker", name),
             ),
             _ => None,
-        };
+        }
+    }
+
+    fn emit(&self, event: Option<Emit>) {
         if let (Some(event), Some(events)) = (event, self.events.get()) {
             events(event);
         }
-        self.store_record(name, &record).await;
     }
 
-    /// Writes `name`'s record to the store.
-    async fn store_record(&self, name: &str, record: &Record) {
-        let Ok(doc) = serde_json::to_string(record) else {
+    /// Read the latest record: a replacement may have connected during `close`.
+    async fn store_record(&self, name: &str) {
+        let Some(doc) = self
+            .records()
+            .get(name)
+            .and_then(|r| serde_json::to_string(r).ok())
+        else {
             return;
         };
         let write = CoordWrite::Put {
@@ -1796,9 +1891,8 @@ impl Workers {
         self.open(name).await.map(|(link, _)| link)
     }
 
-    /// [`Workers::connect`], and when it made the connection: its last use before anyone else could
-    /// take it, or `None` when it was already there.
-    async fn open(self: &Arc<Self>, name: &str) -> Result<(Arc<Link>, Option<Instant>), String> {
+    /// [`Workers::connect`] and, only for a new connection, its initial generation.
+    async fn open(self: &Arc<Self>, name: &str) -> Result<(Arc<Link>, Option<u64>), String> {
         let config = Arc::clone(&self.config.borrow());
         let settings = config
             .workers
@@ -1815,17 +1909,28 @@ impl Workers {
         if self.stopped.load(Ordering::Acquire) {
             return Err(format!("{name}: the hub is stopping"));
         }
-        if let Some(link) = self.links().get(name).filter(|l| !l.mux.is_closed()) {
-            link.touch();
-            return Ok((Arc::clone(link), None));
+        if let Some(link) = self.live(name) {
+            return Ok((link, None));
         }
         let target = Target::of(name, settings, &self.config_dir, &self.logs)?;
         match Link::connect(&target).await {
             Ok((link, accepted)) => {
-                let made = link.used();
-                self.links().insert(name.to_string(), Arc::clone(&link));
-                self.set(name, State::Online, None, Some(link.hello.clone()))
-                    .await;
+                let made = link.activity().generation;
+                let registered = {
+                    let mut links = self.links();
+                    if self.stopped.load(Ordering::Acquire) {
+                        None
+                    } else {
+                        links.insert(name.to_string(), Arc::clone(&link));
+                        Some(self.transition(name, State::Online, None, Some(link.hello.clone())))
+                    }
+                };
+                let Some(event) = registered else {
+                    link.close().await;
+                    return Err(format!("{name}: the hub is stopping"));
+                };
+                self.emit(event);
+                self.store_record(name).await;
                 log::info("worker connected", &[("worker", &name)]);
                 self.settle(name, &link.hello.version).await;
                 self.reached(name, true);
@@ -1846,7 +1951,8 @@ impl Workers {
                     "worker connection failed",
                     &[("worker", &name), ("reason", &text)],
                 );
-                self.set(name, state, Some(text.clone()), hello).await;
+                self.emit(self.transition(name, state, Some(text.clone()), hello));
+                self.store_record(name).await;
                 Err(format!("{name}: {text}"))
             }
         }
@@ -1868,41 +1974,14 @@ impl Workers {
                 () = link.mux.closed() => break,
             }
         }
-        let current = self
-            .links()
-            .get(&link.name)
-            .is_some_and(|l| Arc::ptr_eq(l, &link));
-        if current {
-            self.links().remove(&link.name);
-            let idle = link.idle_for(QUIET);
-            link.close().await;
-            if idle {
-                self.set(&link.name, State::Idle, None, None).await;
-                self.due().insert(link.name.clone(), Instant::now());
-                log::info(
-                    "worker connection ended while idle",
-                    &[("worker", &link.name)],
-                );
-            } else {
-                self.set(
-                    &link.name,
-                    State::Offline,
-                    Some(format!(
-                        "connection lost at {}",
-                        crate::jobs::instant_text(now_ms())
-                    )),
-                    None,
-                )
-                .await;
-                log::warn("worker connection lost", &[("worker", &link.name)]);
-            }
-            self.changed.send_modify(|n| *n += 1);
-        }
+        self.release(&link, Release::Ended).await;
     }
 
     /// Ends the connection to `name`, if any.
     pub(crate) async fn disconnect(&self, name: &str) {
-        let link = self.links().remove(name);
+        let link = self.links().remove(name).inspect(|link| {
+            link.activity().admission = Admission::Disconnected;
+        });
         if let Some(link) = link {
             link.close().await;
         }
@@ -1913,7 +1992,7 @@ impl Workers {
     pub(crate) fn live(&self, name: &str) -> Option<Arc<Link>> {
         let links = self.links();
         let link = links.get(name).filter(|l| !l.mux.is_closed())?;
-        link.touch();
+        link.activity().touch();
         Some(Arc::clone(link))
     }
 
@@ -2505,7 +2584,7 @@ pub(crate) mod tests {
     }
 
     /// A connected link to an earlier compatible worker whose peer leaves requests unanswered.
-    fn unanswered() -> (Arc<Link>, DuplexStream) {
+    pub(super) fn unanswered() -> (Arc<Link>, DuplexStream) {
         let (hub, worker) = tokio::io::duplex(256 * 1024);
         let (read, write) = tokio::io::split(hub);
         let (mux, control, _) = Mux::start(read, write, Timing::STANDARD);
@@ -2548,19 +2627,104 @@ pub(crate) mod tests {
         link.mux.close();
     }
 
+    pub(super) fn test_table() -> Arc<Workers> {
+        let (store, _writer, dir) = crate::store::tests::open_temp("worker-retirement");
+        let config = crate::config::parse("[workers.box]\ndestination = \"dev@box\"\n").unwrap();
+        Workers::table(
+            watch::channel(Arc::new(config)).1,
+            &dir.join("config.toml"),
+            dir.to_path_buf(),
+            dir.join("logs"),
+            store,
+        )
+    }
+
+    #[tokio::test]
+    async fn delayed_sweep_keeps_reused_and_replaced_links() {
+        let workers = test_table();
+        let (link, _peer) = unanswered();
+        workers.links().insert(link.name.clone(), Arc::clone(&link));
+        let (candidate, mark) = workers.idle_links(Duration::ZERO).pop().unwrap();
+        // During another worker's close, a caller takes this connection.
+        let borrowed = workers.live("box").unwrap();
+        assert!(!workers.release(&candidate, Release::Unused(mark)).await);
+        assert!(Arc::ptr_eq(&link, &borrowed));
+        assert!(!borrowed.mux.is_closed());
+
+        // Even a request through an earlier hand-out blocks a fresh retirement decision.
+        let mark = link.idle_mark(Duration::ZERO).unwrap();
+        let request = borrowed.begin().unwrap();
+        assert!(!workers.release(&candidate, Release::Unused(mark)).await);
+        drop(request);
+        assert!(!workers.release(&candidate, Release::Unused(mark)).await);
+
+        let mark = link.idle_mark(Duration::ZERO).unwrap();
+        let (replacement, _other) = unanswered();
+        workers
+            .links()
+            .insert("box".into(), Arc::clone(&replacement));
+        assert!(!workers.release(&candidate, Release::Unused(mark)).await);
+        link.mux.close();
+        let (_, accepted) = mpsc::channel(1);
+        Arc::clone(&workers).watch(link, accepted).await;
+        assert!(Arc::ptr_eq(&workers.live("box").unwrap(), &replacement));
+        assert!(workers.records().is_empty());
+        let mark = replacement.idle_mark(Duration::ZERO).unwrap();
+        assert!(workers.release(&replacement, Release::Unused(mark)).await);
+        assert!(workers.live("box").is_none());
+        assert!(replacement.mux.is_closed());
+        assert!(replacement.begin().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_calls_share_one_deadline_and_cancel_without_sending() {
+        let (lines, mut rx) = mpsc::channel(1);
+        lines.try_send("full".into()).unwrap();
+        let client = Client {
+            lines,
+            pending: Arc::default(),
+            next: AtomicU64::new(1),
+        };
+        let limit = Duration::from_secs(5);
+        let call = || client.call(method::SPAWN, json!({}), limit);
+        let mut cx = Context::from_waker(Waker::noop());
+        {
+            let queued = call();
+            tokio::pin!(queued);
+            assert!(queued.as_mut().poll(&mut cx).is_pending());
+        }
+        assert!(client.pending.lock().unwrap().is_empty());
+        let result = tokio::time::timeout(limit * 2, call()).await.unwrap();
+        assert!(matches!(result, Err(CallError::Refused(_))));
+        assert!(client.pending.lock().unwrap().is_empty());
+
+        let start = tokio::time::Instant::now();
+        let queued = call();
+        tokio::pin!(queued);
+        assert!(queued.as_mut().poll(&mut cx).is_pending());
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert_eq!(rx.try_recv().unwrap(), "full");
+        assert!(queued.as_mut().poll(&mut cx).is_pending());
+        assert!(rx.try_recv().unwrap().contains(method::SPAWN));
+        assert!(rx.try_recv().is_err());
+        assert!(matches!(queued.await, Err(CallError::Unanswered(_))));
+        assert!(start.elapsed() < limit + Duration::from_secs(1));
+        assert!(client.pending.lock().unwrap().is_empty());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn cancelled_requests_release_the_link() {
         let (link, _worker) = unanswered();
         let mut cx = Context::from_waker(Waker::noop());
         {
-            let request = link.request(method::STATUS, json!({}), Duration::from_secs(30));
+            let request = link.call(method::STATUS, json!({}), Duration::from_secs(30));
             tokio::pin!(request);
             assert!(request.as_mut().poll(&mut cx).is_pending());
-            assert_eq!(link.pending.load(Ordering::Acquire), 1);
-            assert!(!link.idle_for(Duration::ZERO));
+            assert_eq!(link.client.pending.lock().unwrap().len(), 1);
+            assert!(link.idle_mark(Duration::ZERO).is_none());
         }
-        assert_eq!(link.pending.load(Ordering::Acquire), 0);
-        assert!(link.idle_for(Duration::ZERO));
+        assert!(link.client.pending.lock().unwrap().is_empty());
+        assert!(link.idle_mark(Duration::ZERO).is_some());
         link.mux.close();
     }
 
@@ -2586,7 +2750,7 @@ pub(crate) mod tests {
                 let spawning = link.spawn(&argv, "/", &[], "cancelled", None, None);
                 tokio::pin!(spawning);
                 assert!(spawning.as_mut().poll(&mut cx).is_pending());
-                assert_eq!(link.pending.load(Ordering::Acquire), 1);
+                assert!(link.idle_mark(Duration::ZERO).is_none());
                 if channel_first {
                     assert!(link.accept(channel.take().unwrap()).is_none());
                 }
@@ -2604,7 +2768,7 @@ pub(crate) mod tests {
                         ))
                         .unwrap();
                     assert!(spawning.as_mut().poll(&mut cx).is_pending());
-                    assert_eq!(link.pending.load(Ordering::Acquire), 0);
+                    assert!(link.idle_mark(Duration::ZERO).is_none());
                 }
             }
             if let Some(channel) = channel {
@@ -2620,8 +2784,8 @@ pub(crate) mod tests {
                 0,
                 "channel_first={channel_first}, reply_first={reply_first}"
             );
-            assert_eq!(link.pending.load(Ordering::Acquire), 0);
-            assert!(link.idle_for(Duration::ZERO));
+            assert!(link.client.pending.lock().unwrap().is_empty());
+            assert!(link.idle_mark(Duration::ZERO).is_some());
             link.mux.close();
         }
     }
@@ -3167,17 +3331,17 @@ pub(crate) mod tests {
     async fn a_check_reads_status_without_using_the_link() {
         let root = crate::sys::fs::tests::scratch("worker-check");
         let (link, _serving) = served(&root);
-        let mark = link.used();
+        let mark = link.idle_mark(Duration::ZERO).unwrap();
         let figures = link.resources().await.unwrap();
         assert!(figures.disk_free_gb.is_some(), "{figures:?}");
         assert!(
             figures.load.is_some() && figures.memory_free.is_some(),
             "{figures:?}"
         );
-        assert!(link.unused_since(mark));
+        assert_eq!(link.idle_mark(Duration::ZERO), Some(mark));
         // An operation is use.
         link.call(method::STATUS, json!({}), STATUS).await.unwrap();
-        assert!(!link.unused_since(mark));
+        assert_ne!(link.idle_mark(Duration::ZERO), Some(mark));
         link.mux.close();
     }
 

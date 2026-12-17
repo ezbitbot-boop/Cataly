@@ -1,6 +1,6 @@
 use std::env;
 use std::fs::{self, File};
-use std::io::{self, BufRead as _, BufReader, Read, Write as _};
+use std::io::{self, BufRead as _, BufReader, PipeWriter, Read, Write as _};
 use std::os::windows::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -12,7 +12,7 @@ use cigar_windows_ipc::{PrivateStorageDirectory, open_owner_only_credential_file
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
-use super::CREATE_NO_WINDOW;
+use super::{CREATE_NO_WINDOW, POLL, TIMEOUT, output::Output};
 use crate::status::{Progress, Report};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -28,7 +28,10 @@ const PANEL: &str = "https://discord.com/channels/";
 const MAX_LINE: u64 = 8 * 1024;
 const RECEIPT_MAX: u64 = 64 * 1024;
 const BINARY_MAX: u64 = 128 * 1024 * 1024;
-const POLL: Duration = Duration::from_millis(50);
+pub(super) const DIAGNOSE_LIMIT: Duration = Duration::from_secs(25);
+// Recovery may start the hub (30 s), wait for it (6 s) and start chat (75 s).
+pub(super) const RECOVER_LIMIT: Duration = Duration::from_mins(4);
+pub(super) const STOP_LIMIT: Duration = Duration::from_secs(15);
 
 pub(super) enum Guide {
     Portal,
@@ -105,7 +108,10 @@ impl Session {
     pub(super) fn stop_and_wait(self) {
         self.stop();
         drop(self.events);
-        let _ = self.worker.join();
+        let deadline = Instant::now() + STOP_LIMIT;
+        while !self.worker.is_finished() && Instant::now() < deadline {
+            thread::sleep(POLL);
+        }
     }
 }
 
@@ -203,7 +209,13 @@ impl Runtime {
         })
     }
 
-    fn spawn(mut self, mode: Mode) -> Result<Child, String> {
+    fn spawn(
+        mut self,
+        mode: Mode,
+        stdout: PipeWriter,
+        stderr: PipeWriter,
+        deadline: Option<Instant>,
+    ) -> Result<Child, String> {
         let executable = self.directory.path().join("cataly.exe");
         let mut hash = Sha256::new();
         let mut input = (&mut self.binary).take(BINARY_MAX + 1);
@@ -243,8 +255,8 @@ impl Runtime {
             .current_dir(self.root.path())
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stdout(stdout)
+            .stderr(stderr);
         match mode {
             Mode::Diagnose => {
                 command.arg("--diagnose");
@@ -256,6 +268,9 @@ impl Runtime {
                 command.arg("--start-at-sign-in");
             }
             Mode::Connect { sign_in: false } => {}
+        }
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(TIMEOUT.into());
         }
         command.spawn().map_err(|error| {
             format!(
@@ -339,6 +354,11 @@ fn launch(
     requests: &Receiver<Request>,
     events: &SyncSender<Event>,
 ) -> Result<(), String> {
+    let deadline = match mode {
+        Mode::Diagnose => Some(Instant::now() + DIAGNOSE_LIMIT),
+        Mode::Recover => Some(Instant::now() + RECOVER_LIMIT),
+        Mode::Connect { .. } => None, // A person can take as long as needed at a prompt.
+    };
     if mode == Mode::Diagnose {
         let base = local()?;
         if fs::symlink_metadata(base.join("Cataly"))
@@ -351,84 +371,64 @@ fn launch(
         }
     }
     let runtime = Runtime::open()?;
-    let version = runtime.receipt.version.clone();
-    let mut child = runtime.spawn(mode)?;
-    if mode != Mode::Diagnose {
-        return supervise(&mut child, requests, events, false);
+    let version = (mode == Mode::Diagnose).then(|| runtime.receipt.version.clone());
+    let reader = |protocol| {
+        let events = events.clone();
+        Output::start(move |input| {
+            read_lines(input, protocol, &events).inspect_err(|_| {
+                let _ = events.send(Event::Fault("Cataly's setup output could not be read."));
+            })
+        })
+        .map_err(|err| format!("Cannot read Cataly's output: {err}"))
+    };
+    let (stdout, progress) = reader(true)?;
+    let (stderr, errors) = reader(false)?;
+    // Report the version only after the binary matched its receipt and started.
+    let mut child = runtime.spawn(mode, stdout, stderr, deadline)?;
+    if let Some(version) = version {
+        let _ = events.send(Event::Installed(version));
     }
-    let _ = events.send(Event::Installed(version));
-    supervise(&mut child, requests, events, true)
+    let status = supervise(&mut child, requests, deadline, mode == Mode::Diagnose)?;
+    progress.finish()?;
+    errors.finish()?;
+    if status.success() {
+        Ok(())
+    } else if mode == Mode::Diagnose && status.code() == Some(2) {
+        let _ = events.send(Event::Report(Report::Legacy));
+        Ok(())
+    } else if status.code() == Some(2) {
+        Err(
+            "This installed version does not support Discord setup in this window. Choose Install / Update, then try again."
+                .into(),
+        )
+    } else {
+        Err(format!("Cataly stopped with {status}."))
+    }
 }
 
 fn supervise(
     child: &mut Child,
     requests: &Receiver<Request>,
-    events: &SyncSender<Event>,
+    mut deadline: Option<Instant>,
     diagnostic: bool,
-) -> Result<(), String> {
-    let started = Instant::now();
-    let mut stdin = Some(child.stdin.take().ok_or("Cataly input is unavailable.")?);
-    let stdout = child.stdout.take().ok_or("Cataly output is unavailable.")?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or("Cataly errors are unavailable.")?;
-    let read_progress = thread::Builder::new()
-        .spawn({
-            let events = events.clone();
-            move || pump(stdout, true, &events)
-        })
-        .map_err(|err| format!("Cannot read Cataly's setup progress: {err}"))?;
-    let read_errors = thread::Builder::new()
-        .spawn({
-            let events = events.clone();
-            move || pump(stderr, false, &events)
-        })
-        .map_err(|err| format!("Cannot read Cataly's errors: {err}"))?;
-
-    let mut status = None;
+) -> Result<std::process::ExitStatus, String> {
+    let mut stdin = child.stdin.take();
     let mut write_error = None;
     let mut requests = Some(requests);
     loop {
-        if diagnostic
-            && status.is_none()
-            && (requests.is_none() || started.elapsed() >= Duration::from_secs(25))
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|err| format!("Cannot get Cataly's setup result: {err}"))?
         {
-            // This is our own read-only helper, never the hub, setup or repair worker.
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("Cataly did not finish its health check.".into());
+            return write_error.map_or(Ok(status), Err);
         }
-        if status.is_none() {
-            status = child
-                .try_wait()
-                .map_err(|err| format!("Cannot get Cataly's setup result: {err}"))?;
-        }
-        if let Some(status) = status
-            && read_progress.is_finished()
-            && read_errors.is_finished()
-        {
-            read_progress
-                .join()
-                .map_err(|_| "The setup progress reader stopped unexpectedly.")?;
-            read_errors
-                .join()
-                .map_err(|_| "The setup error reader stopped unexpectedly.")?;
-            return if let Some(error) = write_error {
-                Err(error)
-            } else if status.success() {
-                Ok(())
-            } else if diagnostic && status.code() == Some(2) {
-                let _ = events.send(Event::Report(Report::Legacy));
-                Ok(())
-            } else if status.code() == Some(2) {
-                Err(
-                    "This installed version does not support Discord setup in this window. Choose Install / Update, then try again."
-                        .into(),
-                )
-            } else {
-                Err(format!("Cataly stopped with {status}."))
-            };
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            // The diagnostic is read-only. Recovery may already have started a hub or be
+            // applying changes: disconnect, never terminate a process tree or retry it.
+            if diagnostic {
+                let _ = child.kill();
+            }
+            return Err(TIMEOUT.into());
         }
         let Some(receiver) = requests else {
             thread::sleep(POLL);
@@ -445,23 +445,21 @@ fn supervise(
                 {
                     stdin = None;
                     write_error = Some(format!("Cannot send the answer to Cataly: {err}"));
+                    deadline = Some(Instant::now() + STOP_LIMIT);
                 }
             }
             Ok(Request::Stop) | Err(RecvTimeoutError::Disconnected) => {
                 // Close the input so the CLI can stop at a prompt without interrupting a save.
-                // Continue draining both outputs and wait for the CLI itself.
                 stdin = None;
                 requests = None;
+                if diagnostic {
+                    let _ = child.kill();
+                    return Err("Health check cancelled.".into());
+                }
+                deadline.get_or_insert_with(|| Instant::now() + STOP_LIMIT);
             }
             Err(RecvTimeoutError::Timeout) => {}
         }
-    }
-}
-
-fn pump(input: impl Read, protocol: bool, events: &SyncSender<Event>) {
-    if let Err(err) = read_lines(input, protocol, events) {
-        let _ = events.send(Event::Log(format!("Cannot read Cataly's output: {err}")));
-        let _ = events.send(Event::Fault("Cataly's setup output could not be read."));
     }
 }
 

@@ -187,6 +187,8 @@ On the first screen, choose whether to prepare OMP first. Setup checks the versi
 downloads a verified copy (331 MB) only if needed, without replacing your OMP.
 Installation progress counts completed steps; the OMP download reports bytes received.
 After 30 seconds without progress, Setup shows how long it has been since the last update.
+If Setup asks you to change an incompatible OMP, apply your choice and reopen Setup to update.
+If installation or recovery times out, wait before reopening Setup: work may still be running.
 For chat, click **Use my OMP default** to keep the model shown, or click a service card
 such as **Claude (Anthropic)** to choose a model for an account linked to OMP. If you don't
 see the option you want, check the next page for more cards. OMP keeps your login and
@@ -201,7 +203,7 @@ and chat. Update older versions that don't support diagnostics first. Confirm **
 to restore a missing bridge, apply saved settings and resume Cataly and chat as needed,
 then check the result. This may process waiting messages and use your account.
 Setup does not force-stop a busy or unresponsive hub. For installation damage, choose
-**Install / Update**. Keep `CatalyData` and its secrets.
+**Install / Update**, even for the same version. Keep `CatalyData` and its secrets.
 If a `current` folder conflict remains, check only that folder as directed. A downloaded binary
 alone is not a signed release folder; if `SHA256SUMS` is missing, use the Setup download above.
 

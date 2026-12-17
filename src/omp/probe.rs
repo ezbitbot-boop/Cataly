@@ -189,6 +189,11 @@ pub(crate) async fn probe(path: Option<&Path>, stderr_log: Option<&Path>) -> Rep
     let version = match version(path).await {
         Ok(v) => v,
         Err(e) => {
+            // Usage and lease readers also use the reported path, outside session admission.
+            #[cfg(windows)]
+            {
+                report.path = None;
+            }
             report.error = Some(e);
             return report;
         }
@@ -213,7 +218,12 @@ pub(crate) async fn probe(path: Option<&Path>, stderr_log: Option<&Path>) -> Rep
 
 /// `omp --version` → `omp/X.Y.Z`.
 pub(crate) async fn version(path: &Path) -> Result<Version, String> {
-    let argv = [path.display().to_string(), "--version".to_string()];
+    #[cfg(windows)]
+    if !crate::cli::trusted_omp(path) {
+        return Err("Cannot verify the OMP executable. Repair OMP in Cataly Setup.".into());
+    }
+    let program = path.to_str().ok_or("the OMP path is not valid UTF-8")?;
+    let argv = [program.to_owned(), "--version".to_string()];
     let env = child_env();
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let spec = Spec {
@@ -232,11 +242,14 @@ pub(crate) async fn version(path: &Path) -> Result<Version, String> {
     if done.truncated {
         return Err("omp --version printed more than 4 KiB".into());
     }
+    if done.pipes_held {
+        return Err("omp --version left its output open after exit".into());
+    }
     if !done.success() {
         return Err(format!("omp --version failed ({:?})", done.exit));
     }
-    let text = String::from_utf8_lossy(&done.stdout);
-    Version::parse_output(&text).ok_or_else(|| {
+    let text = std::str::from_utf8(&done.stdout).map_err(|_| "invalid UTF-8 from omp --version")?;
+    Version::parse_output(text).ok_or_else(|| {
         format!(
             "the configured executable did not identify itself as OMP: '{}'",
             crate::jobs::event::one_line(text.trim(), 80)

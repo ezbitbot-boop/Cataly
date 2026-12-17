@@ -48,7 +48,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, RwLock, watch};
 use crate::config::{Config, Language};
 use crate::host::inbox::{HUB_SENDER, Mailbox, Message, Note, Receipt, ReceiptState};
 use crate::host::lead::{Events, Factory};
-use crate::host::{Control, Runtime, Status, Workflow, inbox};
+use crate::host::{Control, DialogOpening, Runtime, Status, Workflow, inbox};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::log;
 use crate::omp::Omp;
@@ -248,33 +248,17 @@ fn may_answer(caller: &Caller, dialog: &crate::host::Dialog, answer: &Value) -> 
 pub(crate) struct LaneDialog {
     pub(crate) key: String,
     pub(crate) thread: Option<Snowflake>,
-    view: u64,
-    session_id: String,
-    id: String,
-    opened: u64,
+    opening: DialogOpening,
 }
 
 impl LaneDialog {
     pub(crate) fn card_key(&self) -> String {
         format!(
-            "lane:{}:{}:{}:{}:{}:{}",
+            "lane:{}:{}:{}",
             self.key,
-            self.view,
-            self.opened,
             self.thread.map_or(0, Snowflake::seq),
-            self.session_id,
-            self.id
+            self.opening
         )
-    }
-
-    fn pending<'a>(&self, snapshot: &'a crate::host::Snapshot) -> Option<&'a crate::host::Dialog> {
-        if snapshot.view != self.view || snapshot.session_id.as_ref() != Some(&self.session_id) {
-            return None;
-        }
-        snapshot
-            .dialogs
-            .iter()
-            .find(|d| d.id == self.id && d.opened == self.opened)
     }
 }
 
@@ -423,10 +407,7 @@ impl<R: Runtime> Lanes<R> {
                 let target = LaneDialog {
                     key: key.clone(),
                     thread,
-                    view: snap.view,
-                    session_id: session_id.clone(),
-                    id: dialog.id.clone(),
-                    opened: dialog.opened,
+                    opening: DialogOpening::new(snap.view, session_id, dialog),
                 };
                 cards.push((target, dialog.clone()));
             }
@@ -435,8 +416,14 @@ impl<R: Runtime> Lanes<R> {
     }
 
     /// The dialog the owner saw, never a replacement that happens to have the same ID.
-    pub(crate) fn pending_dialog(&self, card: &LaneDialog) -> Option<crate::host::Dialog> {
-        card.pending(&self.session(&card.key)?.snapshot()).cloned()
+    pub(crate) fn pending_dialog<V>(
+        &self,
+        card: &LaneDialog,
+        read: impl FnOnce(&crate::host::Dialog) -> V,
+    ) -> Option<V> {
+        card.opening
+            .pending(&self.session(&card.key)?.snapshot())
+            .map(read)
     }
 
     /// A lane's dialog opened or closed: oversight and the cards look again.
@@ -2391,7 +2378,8 @@ impl<R: Runtime> Lanes<R> {
         card: &LaneDialog,
         answer: &Value,
     ) -> Result<(), String> {
-        self.answer(&card.key, &card.id, answer, &Caller::Owner, Some(card))
+        let id = card.opening.id();
+        self.answer(&card.key, id, answer, &Caller::Owner, Some(card))
             .await
     }
 
@@ -2412,8 +2400,11 @@ impl<R: Runtime> Lanes<R> {
             return Err("the work session is closed, closing or bound to another session".into());
         }
         let asked = match card {
-            Some(card) if rec.discord_thread().and_then(Snowflake::parse) == card.thread => {
-                card.pending(&snapshot)
+            Some(card)
+                if rec.discord_thread().and_then(Snowflake::parse) == card.thread
+                    && rec.handle.as_ref() == Some(&snapshot.handle) =>
+            {
+                card.opening.pending(&snapshot)
             }
             Some(_) => None,
             None => snapshot.dialogs.iter().find(|d| d.id == dialog),
@@ -2423,9 +2414,14 @@ impl<R: Runtime> Lanes<R> {
             return Err(EVAL_OWNERS.into());
         }
         let id = rec.session_id.ok_or("the work session is not bound")?;
-        session
-            .answer_at(&id, dialog, Some(asked.opened), answer)
-            .await
+        let local;
+        let opening = if let Some(card) = card {
+            &card.opening
+        } else {
+            local = DialogOpening::new(snapshot.view, &id, asked);
+            &local
+        };
+        session.answer_at(opening, answer).await
     }
 
     pub(super) async fn empty_retry_action(&self, key: &str) -> Result<&'static str, String> {

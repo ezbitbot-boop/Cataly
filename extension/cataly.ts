@@ -39,56 +39,55 @@ async function keywordSettings(ctx: Ctx): Promise<((id: string) => boolean) | un
 	} catch { /* No settings proof; ordinary work and extension commands still work. */ }
 }
 
-/** One stream connection, as returned by `Deps.connect`. */
-export interface Wire { write(line: string): void; flush?(): Promise<void>; close(): void }
+/** One stream connection. A rejected frame closes the wire and returns false. */
+export interface Wire { write(line: string): void | false; flush?(): Promise<void>; close(): void }
 
 export interface Deps { env: Record<string, string | undefined>; connect: typeof unixConnect; uid(): number }
 
 /** The same bounded UTF-8 framing for a Unix socket or a Windows native pipe helper. */
 function lineReader(onLine: (line: string) => void, close: () => void): (chunk: Uint8Array) => void {
-	let buf = "";
-	const utf8 = new TextDecoder(); // streaming: a character split across chunks is kept until its last byte
+	const utf8 = new TextDecoder(); let buf = ""; // Streaming keeps a split character until its last byte.
 	return chunk => {
 		buf += utf8.decode(chunk, { stream: true });
 		if (buf.length > LINE_MAX * 2) return close();
-		const lines = buf.split("\n");
-		buf = lines.pop()!;
+		const lines = buf.split("\n"); buf = lines.pop()!;
 		for (const line of lines) if (line.trim()) onLine(line);
 	};
 }
 
-export async function unixConnect(path: string, onLine: (line: string) => void, onClose: () => void): Promise<Wire> {
-	if (!privateDir(dirname(path), process.getuid?.() ?? -1)) throw new Error("the hub socket's directory is not private");
-	let closed = false, queued = 0, drained: PromiseWithResolvers<void> | undefined;
-	const end = () => void (closed || ((closed = true), drained?.resolve(), onClose()));
-	const close = () => { end(); void pending.then(s => s.end(), () => undefined); };
-	const read = lineReader(line => { if (!closed) onLine(line); }, close);
-	// Bun writes are unbuffered. Keep a short write's UTF-8 suffix (including the newline)
-	// ahead of every later frame, even when the socket stopped in the middle of a character.
-	const out: Buffer[] = [];
-	const drain = (socket: Bun.Socket<unknown>) => {
-		while (!closed && out.length) {
-			const head = out[0], n = socket.write(head);
-			if (n < 0) return close();
+/** Keep every short write's UTF-8 suffix ahead of later frames. Bound a stalled peer to
+ * one in-flight line plus the offline budget; overflow closes rather than splicing frames. */
+function frameWriter(writeBytes: (bytes: Buffer) => number, onLine: (line: string) => void, end: () => void, inFlight = () => 0) {
+	const out: Buffer[] = []; let closed = false, queued = 0, drained: PromiseWithResolvers<void> | undefined;
+	const close = () => { if (!closed) { closed = true; out.length = 0; drained?.resolve(); end(); } };
+	const drain = () => {
+		while (out.length) {
+			const head = out[0], n = writeBytes(head);
+			if (closed || n < 0) return close();
 			queued -= n;
 			if (n < head.length) { out[0] = head.subarray(n); return; }
 			out.shift();
 		}
 		drained?.resolve(); drained = undefined;
 	};
-	const pending = Bun.connect({ unix: path, socket: { data: (_s, chunk) => read(chunk), drain, close: end, error: close } });
+	return { close, drain, read: lineReader(line => { if (!closed) onLine(line); }, close),
+		get closed() { return closed; }, flush: () => out.length ? (drained ??= Promise.withResolvers<void>()).promise : Promise.resolve(),
+		write(line: string): void | false {
+			if (closed) return false;
+			const bytes = Buffer.byteLength(line);
+			if (bytes > LINE_MAX + 1 || out.length > BUFFER_EVENTS || queued + bytes + inFlight() > LINE_MAX + 1 + BUFFER_BYTES) { close(); return false; }
+			queued += bytes; if (out.push(Buffer.from(line)) === 1) drain();
+			if (closed) return false;
+		} };
+}
+
+export async function unixConnect(path: string, onLine: (line: string) => void, onClose: () => void): Promise<Wire> {
+	if (!privateDir(dirname(path), process.getuid?.() ?? -1)) throw new Error("the hub socket's directory is not private");
+	const wire = frameWriter(bytes => sock!.write(bytes), onLine, () => { void pending.then(s => s.end(), () => undefined); onClose(); });
+	const pending: Promise<Bun.Socket<unknown>> = Bun.connect({ unix: path, socket: { data: (_s, chunk) => wire.read(chunk), drain: wire.drain, close: wire.close, error: wire.close } });
 	const sock = await withTimeout(pending, CONNECT_MS);
-	if (!sock || closed) { closed = true; void pending.then(s => s.end(), () => undefined); throw new Error("the hub did not accept a connection within 1 s"); }
-	const write = (line: string) => {
-		if (closed) return;
-		// Bound a stalled peer to one in-flight line plus the offline buffer budget.
-		// Dropping bytes would splice two requests together, so drop the connection instead.
-		const bytes = Buffer.byteLength(line);
-		if (bytes > LINE_MAX + 1 || out.length > BUFFER_EVENTS || queued + bytes > LINE_MAX + 1 + BUFFER_BYTES) return close();
-		queued += bytes;
-		if (out.push(Buffer.from(line)) === 1) drain(sock);
-	};
-	return { write, close, flush: () => !closed && out.length ? (drained ??= Promise.withResolvers<void>()).promise : Promise.resolve() };
+	if (!sock || wire.closed) { wire.close(); throw new Error("the hub did not accept a connection within 1 s"); }
+	return wire;
 }
 
 /** An absolute helper opens the local pipe and authenticates it before the launch token is sent. */
@@ -96,19 +95,22 @@ async function windowsConnect(path: string, onLine: (line: string) => void, onCl
 	const exe = process.env.CATALY_BRIDGE_EXE ?? join(process.env.LOCALAPPDATA ?? "", "Cataly", "bin", "cataly.exe");
 	if (!/^(?:[A-Za-z]:[\\/]|\\\\[^\\]+\\[^\\]+\\)/.test(exe)) throw new Error("Cataly bridge helper is not absolute");
 	const child = spawn(exe, ["--internal-bridge-pipe", path], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
-	const ready = Promise.withResolvers<boolean>();
-	let open = false, closed = false;
-	const end = () => { if (!closed) { closed = true; child.kill(); ready.resolve(false); onClose(); } };
-	const read = lineReader(onLine, end);
-	child.stdout.on("data", (chunk: Buffer) => {
-		if (open) return read(chunk);
-		if (chunk[0] !== 10) return end();
-		open = true; ready.resolve(true); read(chunk.subarray(1));
+	const ready = Promise.withResolvers<boolean>(), exited = Promise.withResolvers<void>();
+	let blocked = false;
+	const wire = frameWriter(bytes => {
+		if (blocked) return 0;
+		blocked = !child.stdin.write(bytes);
+		return bytes.length;
+	}, onLine, () => { child.kill(); ready.resolve(false); onClose(); }, () => child.stdin.writableLength);
+	child.stdout.once("data", (chunk: Buffer) => {
+		if (chunk[0] !== 10) return wire.close();
+		child.stdout.on("data", wire.read); ready.resolve(true); wire.read(chunk.subarray(1));
 	});
-	child.once("error", end).once("close", end);
-	child.stdin.once("error", end);
-	if (!await withTimeout(ready.promise, CONNECT_MS) || closed) { end(); throw new Error("the hub pipe was not verified"); }
-	return { write: line => void (!closed && child.stdin.write(line)), close: end };
+	child.once("error", wire.close).once("close", () => { exited.resolve(); wire.close(); });
+	child.stdin.once("error", wire.close).on("drain", () => { blocked = false; wire.drain(); });
+	if (!await withTimeout(ready.promise, CONNECT_MS) || wire.closed) { wire.close(); throw new Error("the hub pipe was not verified"); }
+	// EOF lets the helper copy its remaining stdin into the pipe before the bridge terminates it.
+	return { write: wire.write, close: wire.close, flush: async () => { await wire.flush(); if (!wire.closed) child.stdin.end(); await exited.promise; } };
 }
 
 function withTimeout<T>(p: Promise<T>, ms: number): Promise<T | undefined> {
@@ -156,11 +158,9 @@ function upstreamOf(model: Model | undefined): string | undefined {
 	const compat = model?.compat;
 	if (!compat) return;
 	const url = model.baseUrl?.toLowerCase();
-	const vercel = model.provider === "vercel-ai-gateway" || url?.includes("ai-gateway.vercel.sh");
-	const openrouter = model.provider === "openrouter" || url?.includes("openrouter.ai");
-	const routing = vercel && "vercelGatewayRouting" in compat ? compat.vercelGatewayRouting
-		: openrouter && "openRouterRouting" in compat ? compat.openRouterRouting : undefined;
-	if (routing?.only?.length === 1) return routing.only[0];
+	const routing = "vercelGatewayRouting" in compat && (model.provider === "vercel-ai-gateway" || url?.includes("ai-gateway.vercel.sh")) ? compat.vercelGatewayRouting
+		: "openRouterRouting" in compat && (model.provider === "openrouter" || url?.includes("openrouter.ai")) ? compat.openRouterRouting : undefined;
+	return routing?.only?.length === 1 ? routing.only[0] : undefined;
 }
 
 const lastThinking = (ctx: Ctx) => safe(() => ctx.sessionManager.getEntries().findLast(entry => entry.type === "thinking_level_change"));
@@ -173,7 +173,7 @@ export class Bridge {
 	wired = false; role = "none"; key: string | undefined; toolsActive: Promise<unknown> = Promise.resolve();
 	guidance = ""; session = ""; ctx!: Ctx;
 	// The connection, its numbering, its offline buffer and its reconnect state (EXT req. 13-15).
-	wire: Wire | undefined; connecting = false; shutting = false; lastRx = 0; attempt = 0;
+	wire: Wire | undefined; private live: Wire | undefined; connecting = false; shutting = false; lastRx = 0; attempt = 0;
 	pending = new Map<number, (v: Json | undefined, refused?: boolean) => void>();
 	next = 1; seq = 0; queue: string[] = []; queued = 0; dropped = 0;
 	warned = false; lastAnswer = false; shell = false; fallbackTo = "";
@@ -205,17 +205,16 @@ export class Bridge {
 		if (this.wired && this.role !== "none") {
 			if (switched || transition?.reason === "resume") await this.anchorThinking(ctx, transition?.reason);
 			this.ctx = ctx; this.changing = 0;
-			if (!switched) return;
-			this.jobs.clear(); this.fallbackTo = ""; this.lastAnswer = false;
-			this.session = id; this.sessionFile = file;
-			owners.set(String(ctx.agent?.id), id);
+			if (!switched) return this.capabilities();
+			this.jobs.clear();
+			[this.session, this.sessionFile, this.fallbackTo, this.lastAnswer] = [id, file, "", false];
 			const change: Json = this.switchTo = { session: id, file, ...transition };
-			const answer = await this.request("bridge.switch", change, TOOL_MS);
+			const wire = this.live; this.live = undefined;
+			const answer = wire && await this.request("bridge.switch", change, TOOL_MS);
 			if (this.switchTo !== change) return;
-			if (!answer && continuing(change.reason)) return this.wire?.close();
+			if ((!answer || wire !== this.wire) && continuing(change.reason)) return wire?.close();
 			this.switchTo = undefined;
-			this.apply(answer ?? { role: "none" });
-			if (this.role !== "none") this.resend();
+			this.apply(wire === this.wire && answer ? answer : { role: "none" });
 			this.capabilities();
 			return;
 		}
@@ -225,7 +224,7 @@ export class Bridge {
 			if (!this.parent) return;
 			this.pi.on("tool_call", (e, c) => this.veto(e, c));
 		} else if (!this.token && !marked(ctx)) return;
-		this.ctx = ctx; this.session = id; this.sessionFile = file;
+		[this.ctx, this.session, this.sessionFile] = [ctx, id, file];
 		if (!sub && ctx.mode === "rpc" && this.deps.env.CATALY_MANAGED_SUPERKIT === "on") this.keywordEnabled = await keywordSettings(ctx);
 		await this.anchorThinking(ctx, transition?.reason);
 		await this.connect();
@@ -270,42 +269,38 @@ export class Bridge {
 	async connect(): Promise<void> {
 		if (this.connecting || this.shutting) return;
 		this.connecting = true;
-		this.wire = await this.deps.connect(socketPath(this.deps), line => this.receive(line), () => this.closed()).catch(() => undefined);
-		if (!this.wire) return this.retry();
-		this.lastRx = Date.now();
+		if (this.wire) { const previous = this.wire; this.closed(); previous.close(); }
+		let wire: Wire | undefined, lost = false;
+		wire = await this.deps.connect(socketPath(this.deps), line => { if (wire && this.wire === wire) this.receive(line); },
+			() => { lost = true; if (wire && this.wire === wire) this.closed(); }).catch(() => undefined);
+		if (!wire || lost || this.shutting) { wire?.close(); return this.retry(); }
+		this.wire = wire; this.lastRx = Date.now();
 		const [cwd, agent, mode] = [this.ctx.cwd ?? "", this.ctx.agent?.kind ?? "main", this.ctx.mode ?? ""].map(String);
-		const ids = { version: VERSION, token: this.token, key: this.key, session: this.session, file: this.file(), parent: this.parent,
-			continuation: continuing(this.switchTo?.reason) ? this.switchTo?.reason : undefined };
-		const caps = { model_resolution_version: MODEL_RESOLUTION, model_change_proof: true, renamed_tools: true, memory_version: 1, hello_id: this.helloId ??= crypto.randomUUID() };
-		const hello = { ext: PROTOCOL, ...ids, ...caps, pid: process.pid, cwd, agent, mode, marker: marked(this.ctx),
-			managed_superkit: this.deps.env.CATALY_MANAGED_SUPERKIT === "on", ...this.facts(this.ctx) };
-		let answer = await this.request("bridge.hello", hello, TOOL_MS, true);
-		if (answer) this.token = undefined;
-		if (!answer || (this.wired && hello.session !== this.session)) return this.retry();
-		if (answer.role !== "lead" && answer.role !== "lane") return void (this.apply({ ...answer, role: "none" }), (this.connecting = false));
-		[this.attempt, this.key] = [0, String(answer.key ?? "")];
-		const change = this.switchTo;
-		if (change && continuing(change.reason)) {
+		const change = this.switchTo, revision = this.revision;
+		const hello = { ext: PROTOCOL, version: VERSION, token: this.token, key: this.key, session: this.session, file: this.file(), parent: this.parent,
+			continuation: continuing(change?.reason) ? change?.reason : undefined, hello_id: this.helloId ??= crypto.randomUUID(),
+			model_resolution_version: MODEL_RESOLUTION, model_change_proof: true, renamed_tools: true, memory_version: 1,
+			pid: process.pid, cwd, agent, mode, marker: marked(this.ctx), managed_superkit: this.deps.env.CATALY_MANAGED_SUPERKIT === "on", ...this.facts(this.ctx) };
+		let answer = await this.request("bridge.hello", hello, TOOL_MS);
+		if (!answer || this.wire !== wire || revision !== this.revision) return this.retry();
+		this.token = undefined;
+		if (answer.role !== "lead" && answer.role !== "lane") return void (this.apply({ role: "none" }), (this.connecting = false));
+		if (change) {
+			if (typeof answer.key === "string") this.key = answer.key;
 			answer = await this.request("bridge.switch", change, TOOL_MS);
-			if (this.switchTo !== change) return void (this.connecting = false);
-			if (!answer) return this.retry();
+			if (!answer || this.wire !== wire || this.switchTo !== change) return this.retry();
 			this.switchTo = undefined;
 		}
-		this.apply(answer);
+		const freshLane = !this.wired && answer.role === "lane" && !this.parent && mode === "rpc" && !hello.marker;
+		this.reportedCapabilities = undefined; this.apply(answer);
 		if (this.role === "none") return void (this.connecting = false);
-		owners.set(String(this.ctx.agent?.id), this.parent || this.session);
-		const freshLane = !this.wired && this.role === "lane" && !this.parent && mode === "rpc" && !hello.marker;
-		if (!this.wired) this.wire_up(); else this.resend();
+		if (!this.wired) this.wire_up();
 		// OMP normally delays creating the file until the first reply. The hub needs the user entry even without a reply.
-		if (freshLane) {
-			try { await this.ctx.sessionManager.ensureOnDisk(); }
-			catch { safe(() => this.ctx.ui.notify("Cataly could not save the new work session before its first reply.", "warning")); }
-		}
-		this.reportedCapabilities = undefined; // A new connection needs its own snapshot, including after a hub restart.
-		this.capabilities();
-		this.status(answer.status as string | undefined);
-		this.warned = this.connecting = false;
-		if (!this.wire) this.retry();
+		if (freshLane) try { await this.ctx.sessionManager.ensureOnDisk(); }
+		catch { safe(() => this.ctx.ui.notify("Cataly could not save the new work session before its first reply.", "warning")); }
+		if (!this.wire) return this.retry();
+		this.connecting = this.warned = false; this.attempt = 0;
+		this.capabilities(); if (this.live === wire && revision === this.revision) this.status(answer.status as string | undefined);
 	}
 
 	apply(answer: Json): void {
@@ -324,30 +319,37 @@ export class Bridge {
 			&& ((answer.memory_role === "source" && this.role === "lane") || (answer.memory_role === "sink" && this.role === "lead" && this.deps.env.CATALY_WORKER_MEMORY_SINK === "on"))
 			? import(pathToFileURL(path).href).then(m => m.attach(this, answer.memory_role, wire, session, { asyncPending, privateDir, withTimeout })).catch(() => undefined)
 			: undefined;
-		if (this.role === "none") {
-			this.switchTo = undefined;
-			[this.key, this.guidance, this.pin, this.shell, this.tern] = [undefined, "", undefined, false, false];
-			owners.delete(String(this.ctx?.agent?.id));
-			this.queue = []; this.queued = 0; this.dropped = 0;
-			this.wire?.close(); this.wire = undefined; this.status(undefined);
-		} else if (!this.parent && this.ctx && !marked(this.ctx))
-			safe(() => this.pi.appendEntry(MARKER, { v: PROTOCOL }));
+		const agent = String(this.ctx.agent?.id);
+		if (this.role !== "none") {
+			owners.set(agent, this.parent || session);
+			if (!this.parent && !marked(this.ctx)) safe(() => this.pi.appendEntry(MARKER, { v: PROTOCOL }));
+			if (wire && (this.wired || this.queue.length)) this.resend(wire);
+			else if (wire === this.wire) this.live = wire;
+			return;
+		}
+		[this.switchTo, this.key, this.guidance, this.pin, this.shell, this.tern] = [undefined, undefined, "", undefined, false, false];
+		this.queue.length = this.queued = this.dropped = 0;
+		owners.delete(agent); this.closed(); wire?.close(); this.status(undefined);
 	}
 
 	/** Reconnect: snapshot first, then what was buffered, then how much was lost (EXT req. 13-14). */
-	resend(): void {
-		this.send("bridge.event", { kind: "snapshot", session: this.session, role: this.role, ...this.facts(this.ctx), last_seq: this.seq });
-		for (const line of this.queue.splice(0)) this.wire?.write(line);
-		this.queued = 0;
-		if (this.dropped > 0) { this.event("dropped", { count: this.dropped }); this.dropped = 0; }
+	private resend(wire: Wire): void {
+		const write = (line: string) => this.wire === wire && wire.write(line) !== false && this.wire === wire;
+		if (!write(this.line("bridge.event", { kind: "snapshot", session: this.session, role: this.role, ...this.facts(this.ctx), last_seq: this.seq }))) return;
+		while (this.queue.length || this.dropped) {
+			const line = this.queue[0], count = this.dropped;
+			if (!write(line ?? this.eventLine("dropped", { count }))) return;
+			if (!line) this.dropped -= count;
+			else if (this.queue[0] === line) this.queued -= Buffer.byteLength(this.queue.shift()!);
+			else this.dropped--; // A reentrant arrival evicted a frame that was just sent.
+		}
+		this.live = wire;
 	}
 
 	retry(): void {
-		this.wire?.close(); this.connecting = false;
-		if (this.shutting) return;
+		this.wire?.close(); this.connecting = false; if (this.shutting || (this.wired && this.role === "none")) return;
 		if (!this.warned) {
-			this.warned = true;
-			safe(() => this.ctx?.ui?.notify?.("Cataly hub not reachable; retrying.", "warning"));
+			this.warned = true; safe(() => this.ctx?.ui?.notify?.("Cataly hub not reachable; retrying.", "warning"));
 			this.status("Cataly offline");
 		}
 		const wait = (BACKOFF_S[this.attempt++] ?? BACKOFF_S.at(-1)!) * 1000;
@@ -355,40 +357,42 @@ export class Bridge {
 	}
 
 	closed(): void {
-		this.wire = undefined;
+		this.wire = this.live = undefined;
 		for (const resolve of this.pending.values()) resolve(undefined);
 		if (this.wired && !this.connecting && this.role !== "none" && !this.shutting) this.retry();
 	}
 
 	receive(line: string): void {
 		this.lastRx = Date.now();
-		const msg = safe(() => JSON.parse(line) as Json);
-		if (!msg) return;
+		const msg = safe(() => JSON.parse(line) as Json); if (!msg) return;
 		const resolve = this.pending.get(Number(msg.id ?? 0));
 		if (resolve) return resolve(msg.err ? undefined : ((msg.ok as Json) ?? {}), Boolean(msg.err));
-		const { cmd, status } = (msg.item ?? {}) as { cmd?: Json; status?: unknown };
-		if (cmd && this.tern && cmd.op === "form") {
+		const { cmd, status } = (msg.item ?? {}) as { cmd?: Json; status?: unknown }, wire = this.wire;
+		if (cmd && wire && wire === this.live && this.tern && cmd.op === "form") {
 			// A form answer does not wait behind a command; the rest run one at a time, after a hello answer read with them (EXT req. 29).
 			const resolve = this.forms.get(String(cmd.call));
 			resolve?.(cmd.answer);
 			return this.send("bridge.reply", { n: cmd.n, ...(resolve ? {} : { refused: "the form was already answered" }) });
 		}
 		// Scoped extensions may answer without Tern; normal workspace commands still require Tern.
-		const wire = this.wire;
-		if (cmd) return void (this.chain = this.chain.then(async () => typeof cmd.op === "string" && cmd.op.startsWith("memory.")
-			? (await this.memory)?.command(cmd, wire) : this.tern || cmd.op === "model.resolve" ? this.command(cmd) : undefined));
+		if (cmd && wire) return void (this.chain = this.chain.then(async () => wire !== this.live ? undefined
+			: typeof cmd.op === "string" && cmd.op.startsWith("memory.") ? (await this.memory)?.command(cmd, wire)
+			: this.tern || cmd.op === "model.resolve" ? this.command(cmd, wire) : undefined));
 		if (typeof status === "string") this.status(status);
 	}
 
 	line(method: string, params: Json, id = 0): string { return `${JSON.stringify({ v: 1, id, method, params })}\n`; }
 
-	send(method: string, params: Json): void { this.wire?.write(this.line(method, params)); }
+	send(method: string, params: Json): void { this.live?.write(this.line(method, params)); }
 
-	/** One event, numbered; buffered while disconnected, oldest dropped first (EXT req. 13). */
+	private eventLine(kind: string, fields: Json): string { return this.line("bridge.event", { seq: ++this.seq, session: this.session, kind, ...fields }); }
+
+	/** Buffer through hello, switch and snapshot replay, not just while the transport is down. */
 	event(kind: string, fields: Json = {}): void {
-		const line = this.line("bridge.event", { seq: ++this.seq, session: this.session, kind, ...fields });
-		if (this.wire) return this.wire.write(line);
-		this.queue.push(line); this.queued += Buffer.byteLength(line);
+		const wire = this.live, line = this.eventLine(kind, fields);
+		if (wire && wire.write(line) !== false && this.live === wire) return;
+		if (wire) this.queue.unshift(line); else this.queue.push(line);
+		this.queued += Buffer.byteLength(line);
 		while (this.queue.length > BUFFER_EVENTS || this.queued > BUFFER_BYTES) {
 			this.queued -= Buffer.byteLength(this.queue.shift()!); this.dropped++;
 		}
@@ -396,12 +400,12 @@ export class Bridge {
 
 	/** A request answered by the hub, or `undefined` on timeout or disconnect. An early hello's explicit error
 	 * is an empty role answer (inert), not an unreachable hub; other requests still fail closed on errors. */
-	request(method: string, params: Json, ms: number, early = false): Promise<Json | undefined> {
-		if (!this.wire || (!early && !this.key)) return Promise.resolve(undefined);
-		const id = this.next++, { promise, resolve } = Promise.withResolvers<Json | undefined>();
-		const timer = setTimeout(() => this.pending.get(id)?.(undefined), ms);
+	request(method: string, params: Json, ms: number): Promise<Json | undefined> {
+		const early = method === "bridge.hello", wire = early || method === "bridge.switch" ? this.wire : this.live;
+		if (!wire || (!early && !this.key)) return Promise.resolve(undefined);
+		const id = this.next++, { promise, resolve } = Promise.withResolvers<Json | undefined>(), timer = setTimeout(() => this.pending.get(id)?.(undefined), ms);
 		this.pending.set(id, (v, refused) => (this.pending.delete(id), clearTimeout(timer), resolve(refused && early ? {} : v)));
-		this.wire.write(this.line(method, params, id));
+		if (wire.write(this.line(method, params, id)) === false) this.pending.get(id)?.(undefined);
 		return promise;
 	}
 
@@ -436,15 +440,14 @@ export class Bridge {
 
 	/** Public provenance identifies live integrations; the existing heartbeat also catches delayed MCP registration. */
 	private capabilities(heartbeat = false): void {
-		if (!this.wire || !this.key) return;
-		if (heartbeat && Date.now() - this.lastRx > SILENT_MS) return this.wire.close();
+		const wire = this.live; if (!wire || !this.key) return;
+		if (heartbeat && Date.now() - this.lastRx > SILENT_MS) return wire.close();
 		const active = new Set(this.pi.getActiveTools());
 		const nonstock = [...new Set(this.pi.getAllTools()
 			.filter(t => active.has(t.name) && t.sourceInfo.source !== "builtin" && !this.registered.has(t.name)).map(t => t.name))].sort();
 		const line = this.line("bridge.capabilities", { session: this.session, nonstock });
-		if (line !== this.reportedCapabilities) this.wire.write(line);
-		this.reportedCapabilities = line;
-		if (heartbeat) void Promise.resolve(this.memory).then(memory => this.send("bridge.ping", memory?.watermark() ?? {}));
+		if (line !== this.reportedCapabilities) wire.write(this.reportedCapabilities = line);
+		if (heartbeat) void Promise.resolve(this.memory).then(memory => { if (this.live === wire) this.send("bridge.ping", memory?.watermark() ?? {}); });
 	}
 
 	private managedWorkflows(ctx: Ctx, packagePath: unknown): string[] | undefined {
@@ -453,10 +456,10 @@ export class Bridge {
 		// `skills` is the effective readable registry, not the optionally visible /skill aliases.
 		// Older SDK contexts exposed only aliases; absence on those hosts cannot prove a skill.
 		const registry = (ctx as Ctx & { skills?: readonly { name: string; filePath: string }[] }).skills;
-		const commands = registry ? [] : this.pi.getCommands();
+		const commands = registry ? undefined : this.pi.getCommands();
 		const admitted = (name: string) => {
 			const file = registry ? registry.find(skill => skill.name === name)?.filePath :
-				commands.find(cmd => cmd.source === "skill" && cmd.name === `skill:${name}`)?.path;
+				commands?.find(cmd => cmd.source === "skill" && cmd.name === `skill:${name}`)?.path;
 			return Boolean(file && safe(() => realpathSync(file) === realpathSync(join(packagePath, "skills", name, "SKILL.md"))));
 		};
 		const workflows = ["super", "super-plan", "super-run", "super-research", "super-graph"].filter(admitted);
@@ -471,12 +474,10 @@ export class Bridge {
 
 	/** Reapply role visibility on every welcome or switch (EXT req. 17); register each tool only once. */
 	set_tools(answer: Json): void {
-		const pi = this.pi, tools: Json[] = this.role !== "none" && Array.isArray(answer.tools) ? answer.tools : [];
-		const names = tools.map(def => String(def.name ?? "")).filter(Boolean);
-		this.activeBridgeTools = new Set(names);
-		for (const def of tools.filter(def => def.name)) {
-			const name = String(def.name);
-			if (this.registered.has(name)) continue;
+		const pi = this.pi, tools = this.role !== "none" && Array.isArray(answer.tools) ? (answer.tools as Json[]).filter(def => def.name) : [];
+		const names = tools.map(def => String(def.name)); this.activeBridgeTools = new Set(names);
+		for (const def of tools) {
+			const name = String(def.name); if (this.registered.has(name)) continue;
 			this.registered.add(name);
 			// The hub sets each tool's answer deadline (a lane report reads evidence files), and longer ones per op (an answer
 			// waits for its post).
@@ -488,17 +489,15 @@ export class Bridge {
 			const legacyName = typeof def.legacy_name === "string" ? def.legacy_name : undefined;
 			// The hub checks every operation, so OMP need not ask (extension API `approval`; a user deny still wins). An
 			// `essential` tool stays a direct call, never a bash command, where the outer bash approval would ask.
-			const execute: ToolDefinition["execute"] = (callId, params, signal, _u, ctx) =>
-				this.tool(name, Number(ops[String((params as Json)?.op)]) || ms, callId, params as Json, ctx, resultOp, signal);
-			pi.registerTool({ name, label, description, parameters, approval: { tier: "write", policy: "allow" }, legacyName, loadMode: "essential", execute });
+			pi.registerTool({ name, label, description, parameters, approval: { tier: "write", policy: "allow" }, legacyName, loadMode: "essential",
+				execute: (callId, params, signal, _u, ctx) => this.tool(name, Number(ops[String((params as Json)?.op)]) || ms, callId, params as Json, ctx, resultOp, signal) });
 		}
 		this.toolsActive = this.toolsActive.then(() => safe(() => pi.setActiveTools?.([...(pi.getActiveTools?.() ?? []).filter(name => !this.registered.has(name)), ...names]))).catch(() => undefined);
 	}
 
 	/** Install handlers once; commands wait for role-tool activation so goal mode cannot drop a pending tool. */
 	wire_up(): void {
-		this.wired = true;
-		const pi = this.pi;
+		this.wired = true; const pi = this.pi;
 		this.timer(() => this.capabilities(true), HEARTBEAT_MS, true);
 		pi.on("before_agent_start", async (e, ctx) => (await this.barrier(ctx), this.guide(e, ctx)));
 		// Lane and terminal hooks, added only once the hub said they apply (EXT req. 1, 32, 34, 38, 42).
@@ -534,7 +533,6 @@ export class Bridge {
 		if (!this.main(ctx)) return;
 		this.changing = 0; this.jobs.clear();
 		this.event(kind, { file: this.file(), reason });
-		this.capabilities();
 	}
 
 	/** A user's switch, branch or tree move (EXT req. 31; PATCH-01 rules 6-7): cancelled while a hub command is
@@ -552,13 +550,13 @@ export class Bridge {
 
 	/** One hub command (EXT req. 25-31), answered with `bridge.reply`. A command for another
 	 * session, or during a user's session change, is refused "not current" without calling OMP. */
-	async command(c: Json): Promise<void> {
+	async command(c: Json, wire: Wire): Promise<void> {
 		const current = c.session === this.session && !this.changing;
 		this.applying += Number(current);
-		const out = current ? await this.toolsActive.then(() => this.run(c, this.ctx)).catch(e => c.op === "model.resolve"
+		const out = current ? await this.toolsActive.then(() => this.live === wire ? this.run(c, this.ctx) : { refused: "not current" }).catch(e => c.op === "model.resolve"
 			? { model_unverified: `OMP could not resolve the model ${c.selector}: ${e?.message ?? e}` } : { refused: String(e?.message ?? e) }) : { refused: "not current" };
 		this.applying -= Number(current);
-		this.send("bridge.reply", { n: c.n, ...out });
+		if (this.live === wire) this.send("bridge.reply", { n: c.n, ...out });
 	}
 
 	async run(c: Json, ctx: Ctx): Promise<Json> {
@@ -606,9 +604,8 @@ export class Bridge {
 		const key = `${c.mode}\n${text}`, seen = this.delivered.get(id);
 		if (seen) return seen.key === key ? seen.out : { refused: "this delivery ID came with other text" };
 		const out = c.mode === "steer" && idle ? { refused: "no running turn to steer" } : { sent: true };
-		if (c.mode !== "steer") {
-			await this.pi.sendMessage({ customType: DELIVERY, content: text, display: true, details: { delivery: id } }, { triggerTurn: true, deliverAs: "followUp" });
-		} else if (!idle) await this.pi.sendUserMessage(text, { deliverAs: "steer" });
+		if (c.mode !== "steer") await this.pi.sendMessage({ customType: DELIVERY, content: text, display: true, details: { delivery: id } }, { triggerTurn: true, deliverAs: "followUp" });
+		else if (!idle) await this.pi.sendUserMessage(text, { deliverAs: "steer" });
 		this.delivered.set(id, { key, out });
 		if (this.delivered.size > IDS_KEPT) this.delivered.delete(this.delivered.keys().next().value ?? "");
 		return out;
@@ -624,8 +621,7 @@ export class Bridge {
 		const local = new AbortController(), forms = Promise.withResolvers<unknown>();
 		this.forms.set(call, forms.resolve);
 		const remote = forms.promise.then(answer => ({ by: "Discord", answer }));
-		const questions = (e.input as Json)?.questions as ExtensionAskDialogQuestion[];
-		const here = Promise.resolve(safe(() => ask.call(ctx.ui, questions, { signal: local.signal })))
+		const here = Promise.resolve(safe(() => ask.call(ctx.ui, (e.input as Json)?.questions as ExtensionAskDialogQuestion[], { signal: local.signal })))
 			.catch(() => undefined).then(answer => ({ by: "the terminal", answer }));
 		const won = await Promise.race([here, remote]);
 		this.forms.delete(call); local.abort();
@@ -667,17 +663,19 @@ export class Bridge {
 	/** Messages, with the delivery ID of a delivered custom message as its receipt (EXT req. 27). */
 	message(e: MessageEndEvent, ctx: Ctx): void {
 		if (!this.main(ctx)) return;
-		const ev = e as unknown as Json, m = (ev.message ?? ev) as Json;
-		const [role, content] = [String(m.role ?? ""), m.content] as const;
+		const ev = e as unknown as Json, m = (ev.message ?? ev) as Json, role = String(m.role ?? ""), { content } = m;
 		if (role !== "user" && role !== "assistant" && !(role === "custom" && m.display)) return;
-		const all = typeof content === "string" ? content : (Array.isArray(content) ? content as Json[] : [])
-			.flatMap(b => (b?.type === "text" && typeof b.text === "string" ? [b.text] : [])).join("\n");
+		const stop = m.stopReason as string | undefined, delivery = (m.details as Json | undefined)?.delivery;
+		const parts = Array.isArray(content) ? content as Json[] : [], text = (b: Json) => b?.type === "text" && typeof b.text === "string" ? b.text : undefined;
+		const final = role === "assistant" && stop === "stop" && !parts.some(b => b?.type === "toolCall" || b?.type === "tool_use" || b?.type === "toolUse")
+			? (typeof content === "string" ? content : parts.reduce((out, b) => { const t = b?.phase !== "commentary" && text(b); return typeof t === "string" ? (out ? `${out}\n${t}` : t) : out; }, "")) : "";
+		const final_answer = role === "assistant" ? /[^\p{White_Space}]/u.test(final) : undefined;
+		const all = final_answer ? final : typeof content === "string" ? content : parts.flatMap(b => { const t = text(b); return t === undefined ? [] : [t]; }).join("\n");
 		// A UTF-16 unit needs at least one UTF-8 byte; encodeInto stops before splitting a scalar.
 		const { read } = new TextEncoder().encodeInto(all.slice(0, TEXT_CUT + 1), new Uint8Array(TEXT_CUT));
 		const visible = { text: all.slice(0, read).toWellFormed(), truncated: read < all.length };
-		const stop = m.stopReason as string | undefined, delivery = (m.details as Json | undefined)?.delivery;
-		if (role === "assistant") this.lastAnswer = visible.text.trim() !== "" && stop === "stop";
-		this.event("message_end", { role, ...visible, stop, entry: ev.entryId ?? m.id, at: m.timestamp, ...(delivery ? { delivery, file: this.file() } : {}) });
+		if (final_answer !== undefined) this.lastAnswer = final_answer && /[^\p{White_Space}]/u.test(visible.text);
+		this.event("message_end", { role, ...visible, final_answer, stop, entry: ev.entryId ?? m.id, at: m.timestamp, ...(delivery ? { delivery, file: this.file() } : {}) });
 	}
 
 	/** Track running jobs by call, forwarding only the first terminal update for each. */
@@ -700,11 +698,12 @@ export class Bridge {
 	 * stop never waits for the hub: OMP confirms an abort only once every tool call has ended. */
 	async tool(name: string, ms: number, callId: string, params: Json, ctx: Ctx, resultOp?: string, signal?: AbortSignal): Promise<AgentToolResult> {
 		if (!this.main(ctx) || !this.activeBridgeTools.has(name)) throw new Error(`${name} is not available in this session.`);
+		if (signal?.aborted) throw new Error("Stopped before sending the call to Cataly.");
+		if (!this.live || !this.key) throw new Error("The call was not sent because Cataly is not connected.");
+		const { promise, resolve } = Promise.withResolvers<"stopped">(), abort = () => resolve("stopped");
+		signal?.addEventListener("abort", abort, { once: true });
 		const call = { session: this.session, agent: ctx?.agent?.id, call: callId, tool: name, input: params };
-		const stopped = Promise.withResolvers<"stopped">();
-		if (signal?.aborted) stopped.resolve("stopped");
-		else signal?.addEventListener("abort", () => stopped.resolve("stopped"), { once: true });
-		const answer = await Promise.race([this.request("bridge.tool", call, ms), stopped.promise]);
+		const answer = await Promise.race([this.request("bridge.tool", call, ms), promise]).finally(() => signal?.removeEventListener("abort", abort));
 		const unsure = resultOp ? `the call may still be running or may be done. Do not repeat it: read its result with op ${resultOp}, call "${callId}".` : UNSURE;
 		if (answer === "stopped") throw new Error(`Stopped before Cataly answered: ${unsure}`);
 		if (!answer) throw new Error(resultOp ? `Cataly did not answer within ${ms / 1000} s; ${unsure}` : `Cataly did not answer in time: ${UNSURE}`);
@@ -725,8 +724,9 @@ export class Bridge {
 		this.shutting = true;
 		if (!this.parent) this.event("session_shutdown");
 		// The triggering command still owes its reply. Drain it and the shutdown event within one bound (EXT req. 16).
-		if (this.wire) await (this.wire.flush ? withTimeout(this.chain.then(this.wire.flush), SHUTDOWN_MS) : Bun.sleep(SHUTDOWN_MS / 10));
-		void (this.wire?.close(), (this.wire = undefined));
+		const wire = this.wire;
+		if (wire) await withTimeout(this.chain.then(() => { if (this.wire === wire) { this.live = undefined; return wire.flush?.(); } }), SHUTDOWN_MS);
+		this.closed(); wire?.close();
 	}
 }
 

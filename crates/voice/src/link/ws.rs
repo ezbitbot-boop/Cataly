@@ -2,27 +2,18 @@
 //! PCM in `session.input_audio.append` and `session.output_audio.delta`.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::HeaderValue;
-use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
-use super::{Endpoint, Link, LinkEvent, Out, RealtimeLink, SESSIONS_PATH, classify};
+use super::{
+    Endpoint, Link, LinkEvent, Out, RealtimeLink, SESSIONS_PATH, WRITE, classify, open_socket,
+};
 use crate::audio::samples;
 use crate::host::VoiceHost;
 use crate::text::short;
-
-/// Handshake deadline after the connection is open.
-const HANDSHAKE: Duration = Duration::from_secs(10);
-/// One write may take this long.
-const WRITE: Duration = Duration::from_secs(5);
-/// Largest provider message.
-const FRAME_MAX: usize = 16 * 1024 * 1024;
 
 /// The WebSocket transport.
 pub struct WebSocket;
@@ -34,36 +25,17 @@ impl RealtimeLink for WebSocket {
         key: &str,
         session: Value,
     ) -> Result<Link, String> {
-        let io = host
-            .connect(endpoint.tls, &endpoint.host, endpoint.port)
-            .await?;
-        let scheme = if endpoint.tls { "wss" } else { "ws" };
-        let url = format!(
-            "{scheme}://{}:{}{SESSIONS_PATH}",
-            endpoint.host, endpoint.port
-        );
-        let mut request = url
-            .into_client_request()
-            .map_err(|e| format!("bad realtime URL: {e}"))?;
-        let auth = HeaderValue::from_str(&format!("Bearer {key}"))
-            .map_err(|_| "the key holds characters a header cannot carry".to_string())?;
-        request.headers_mut().insert("authorization", auth);
-        let config = WebSocketConfig::default()
-            .max_message_size(Some(FRAME_MAX))
-            .max_frame_size(Some(FRAME_MAX));
-        let (mut ws, _) = timeout(
-            HANDSHAKE,
-            tokio_tungstenite::client_async_with_config(request, io, Some(config)),
-        )
-        .await
-        .map_err(|_| "realtime handshake timed out".to_string())?
-        .map_err(|e| format!("realtime handshake failed: {}", short(&e.to_string())))?;
         let start =
             json!({"type": "session.start", "event_id": "cataly_start", "session": session});
-        timeout(WRITE, ws.send(Message::text(start.to_string())))
-            .await
-            .map_err(|_| "session.start write timed out".to_string())?
-            .map_err(|e| format!("session.start write failed: {e}"))?;
+        let mut ws = open_socket(
+            host.as_ref(),
+            endpoint,
+            SESSIONS_PATH,
+            ("authorization", &format!("Bearer {key}")),
+            &start,
+            "session.start",
+        )
+        .await?;
         let (mut link, mut out_rx, in_tx) = Link::new();
         link.task = tokio::spawn(async move {
             let reason = loop {

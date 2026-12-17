@@ -74,7 +74,7 @@ test("a launched session is accepted, gets its tool and guidance, forwards calls
 	await pi.emit("message_end", { message: { role: "assistant", content: [{ type: "text", text: "done" }], stopReason: "stop" } }, ctx);
 	expect(await pi.emit("session_stop", {}, ctx)).toBeUndefined();
 	const end = sent.find(m => m.params?.kind === "message_end");
-	expect(end.params).toMatchObject({ role: "assistant", text: "done", truncated: false });
+	expect(end.params).toMatchObject({ role: "assistant", text: "done", truncated: false, final_answer: true });
 });
 
 test("message_end previews keep a whole-character UTF-8 prefix of at most 2 KiB", async () => {
@@ -92,10 +92,10 @@ test("message_end previews keep a whole-character UTF-8 prefix of at most 2 KiB"
 	for (const [content, text, truncated, answered] of [
 		["a".repeat(2047) + "😀x", "a".repeat(2047), true, true],
 		["한".repeat(1_000_000), "한".repeat(682), true, true],
-		[exactBlocks, exact, false, true],
-		[[...exactBlocks, textBlock("")], exact, true, true],
+		[exactBlocks, exact, false, false],
+		[[...exactBlocks, textBlock("")], exact, true, false],
 		[[textBlock("a".repeat(2047)), textBlock("")], "a".repeat(2047) + "\n", false, true],
-		[[textBlock(""), textBlock("한")], "\n한", false, true],
+		[[textBlock(""), textBlock("한")], "한", false, true],
 		["\uFEFF\uD800x\uDC00", "\uFEFF\uFFFDx\uFFFD", false, true],
 		[" ".repeat(2048) + "x", " ".repeat(2048), true, false],
 	] as const) {
@@ -105,6 +105,27 @@ test("message_end previews keep a whole-character UTF-8 prefix of at most 2 KiB"
 		expect(new TextEncoder().encode(end.params.text).byteLength).toBeLessThanOrEqual(2048);
 		expect(await pi.emit("session_stop", {}, ctx)).toEqual(answered ? undefined : { continue: true, additionalContext: "owed" });
 	}
+});
+
+test("only final assistant answers exclude commentary; user and general previews stay visible", async () => {
+	const pi = fakePi(), sent: { params: Record<string, unknown> }[] = [], ctx = ctxOf(pi);
+	bridge(pi, { env: { CATALY_LAUNCH: "tok" }, connect: fakeHub("lead", sent, { n: 0 }), uid: () => 1 });
+	await pi.emit("session_start", {}, ctx);
+	const aside = { type: "text", phase: "commentary", text: "still checking" };
+	const answer = { type: "text", text: "done" };
+	const message = async (role: string, stopReason: string, content: unknown) => {
+		await pi.emit("message_end", { message: { role, content, stopReason } }, ctx);
+		return sent.at(-1)?.params;
+	};
+	expect(await message("assistant", "stop", [aside])).toMatchObject({ final_answer: false, text: aside.text });
+	expect(await message("assistant", "error", [aside, answer])).toMatchObject({ final_answer: false, text: `${aside.text}\ndone` });
+	for (const type of ["toolCall", "tool_use", "toolUse"])
+		expect(await message("assistant", "stop", [aside, answer, { type }])).toMatchObject({ final_answer: false, text: `${aside.text}\ndone` });
+	expect(await message("assistant", "stop", [{ ...aside, text: "x".repeat(3000) }, { ...answer, text: "한".repeat(683) }]))
+		.toMatchObject({ final_answer: true, text: "한".repeat(682), truncated: true });
+	const user = await message("user", "stop", [aside, answer]);
+	expect(user?.text).toBe(`${aside.text}\ndone`);
+	expect(user).not.toHaveProperty("final_answer");
 });
 
 test.each([
@@ -518,6 +539,94 @@ test("a replayed continuation whose reply is lost again keeps reconnecting", asy
 	expect([connections, b.role, b.key]).toEqual([3, "lead", "key-3"]);
 });
 
+test.each(["hello", "continuation"])("a hub restart replays an offline approval before its resolution during %s", async phase => {
+	type Frame = { method: string; id: number; params: Record<string, unknown> };
+	const pi = fakePi(), sent: (Frame & { connection: number })[] = [];
+	let session = "s1";
+	const peers: { close(): void; welcome(id: number): void }[] = [];
+	let nextFrame = Promise.withResolvers<Frame>();
+	const connect: Deps["connect"] = async (_path, onLine, onClose) => {
+		const connection = peers.length + 1;
+		const welcome = (id: number) => onLine(JSON.stringify({ id, ok: { role: "lead", key: `k${connection}` } }));
+		peers.push({ close: onClose, welcome });
+		return { close: onClose, write(line) {
+			const msg: Frame = JSON.parse(line);
+			sent.push({ connection, ...msg });
+			if (connection === 1 && msg.method === "bridge.hello") queueMicrotask(() => welcome(msg.id));
+			if (msg.id) nextFrame.resolve(msg);
+		} };
+	};
+	const b = bridge(pi, { env: { CATALY_LAUNCH: "tok" }, connect, uid: () => 1 });
+	const ctx = { ...ctxOf(pi), setTimeout: () => 0 };
+	ctx.sessionManager.getSessionId = () => session;
+	ctx.sessionManager.getSessionFile = () => `/s/${session}.jsonl`;
+	const approval = { toolCallId: "approval", toolName: "bash" };
+	const events = (connection: number) => sent.filter(m => m.connection === connection && m.method === "bridge.event");
+	await pi.emit("session_start", {}, ctx);
+	peers[0].close();
+	if (phase === "continuation") {
+		session = "continued";
+		await pi.emit("session_switch", { reason: "new" }, ctx);
+	}
+	for (let i = 0; i < 1_001; i++) b.event("turn_end");
+	await pi.emit("tool_approval_requested", approval, ctx);
+	nextFrame = Promise.withResolvers<Frame>();
+	const failed = b.connect();
+	const failedHello = await nextFrame.promise;
+	// Even a welcome read just before EOF is unusable. Preserve the FIFO and drop count.
+	peers[1].welcome(failedHello.id);
+	peers[1].close();
+	await failed;
+	expect(events(2)).toEqual([]);
+
+	nextFrame = Promise.withResolvers<Frame>();
+	const reconnect = b.connect();
+	let handshake = await nextFrame.promise;
+	if (phase === "continuation") {
+		nextFrame = Promise.withResolvers<Frame>();
+		peers[2].welcome(handshake.id);
+		handshake = await nextFrame.promise;
+		expect(handshake.method).toBe("bridge.switch");
+	}
+	await pi.emit("tool_approval_resolved", { ...approval, choice: "allow" }, ctx);
+	expect(events(3)).toEqual([]);
+	peers[1].close(); // An old callback must not invalidate the replacement or its pending welcome.
+	peers[2].welcome(handshake.id);
+	await reconnect;
+	const replay = events(3);
+	expect(replay[0].params).toMatchObject({ kind: "snapshot", session, last_seq: 1_003 });
+	expect(replay.slice(1, -1).map(m => m.params.seq)).toEqual(Array.from({ length: 1000 }, (_, i) => i + 4));
+	expect(replay.slice(-3).map(m => m.params)).toMatchObject([
+		{ kind: "tool_approval_requested", call: "approval" },
+		{ kind: "tool_approval_resolved", call: "approval", choice: "allow" },
+		{ kind: "dropped", count: 3 },
+	]);
+});
+
+test("a dropped-count frame rejected by the transport remains due after reconnect", async () => {
+	const pi = fakePi(), ctx = { ...ctxOf(pi), setTimeout: () => 0 };
+	const sent: { method: string; params: Record<string, unknown> }[] = [];
+	let connects = 0;
+	const hub = fakeHub("lead", sent, { n: 0 });
+	const connect: Deps["connect"] = async (path, onLine, onClose) => {
+		const wire = await hub(path, onLine, onClose), connection = ++connects;
+		return { close: onClose, write(line) {
+			if (connection === 2 && JSON.parse(line).params.kind === "dropped") { onClose(); return false as const; }
+			wire.write(line);
+		} };
+	};
+	const b = bridge(pi, { env: { CATALY_LAUNCH: "tok" }, connect, uid: () => 1 });
+	const reports = () => sent.filter(m => m.method === "bridge.event" && m.params.kind === "dropped").map(m => m.params.count);
+	await pi.emit("session_start", {}, ctx);
+	b.wire?.close();
+	for (let i = 0; i < 1_002; i++) b.event("turn_end");
+	await b.connect();
+	expect(reports()).toEqual([]);
+	await b.connect();
+	expect(reports()).toEqual([2]);
+	expect(sent.filter(m => m.params.kind === "turn_end")).toHaveLength(1_000);
+});
+
 test("events are buffered while disconnected, oldest dropped first", () => {
 	const pi = fakePi();
 	const b = bridge(pi, { env: {}, connect: fakeHub("lead", [], { n: 0 }), uid: () => 1 });
@@ -534,7 +643,7 @@ test("the offline event budget counts UTF-8 bytes and replays the newest suffix"
 	b.closed();
 	sent.length = 0;
 	const text = "한글".repeat(300); // 1,800 UTF-8 bytes, within the 2 KiB message preview cap.
-	const fields = { role: "assistant", text, truncated: false, stop: "stop" };
+	const fields = { role: "assistant", text, truncated: false, final_answer: true, stop: "stop" };
 	const total = 600, limit = 1 << 20;
 	for (let i = 0; i < total; i++)
 		await pi.emit("message_end", { message: { role: "assistant", content: [{ type: "text", text }], stopReason: "stop" } }, ctx);
@@ -1391,7 +1500,10 @@ test("a stopped turn ends a call the hub has not answered at once, naming the ca
 	// The 60 s wait is never armed: only the stop can end the call.
 	globalThis.setTimeout = (() => 0) as unknown as typeof setTimeout;
 	try {
-		const stop = new AbortController();
+		const stop = new AbortController(), cancelled = AbortSignal.abort();
+		await expect(pi.tools[0].execute("never-sent", { op: "work.open", key: "k" }, cancelled, undefined, ctx))
+			.rejects.toThrow("Stopped before sending the call to Cataly.");
+		expect(sent).toEqual([]);
 		const done = pi.tools[0].execute("toolu_slow", { op: "work.open", key: "k" }, stop.signal, undefined, ctx).then(
 			() => "answered",
 			(e: Error) => e.message,

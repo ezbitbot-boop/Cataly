@@ -32,6 +32,8 @@ type Identity = (u64, u64, u32, u64, u64, u64);
 pub(crate) struct Snapshot {
     identity: Option<Identity>,
     pub(crate) bytes: Option<Vec<u8>>,
+    /// Rechecks, publication and read-back must enforce the same bound as the first read.
+    limit: u64,
 }
 
 impl Snapshot {
@@ -42,76 +44,73 @@ impl Snapshot {
     }
 }
 
-fn check_size(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > FILE_MAX {
-        return Err(format!("{} is larger than 1 MiB", path.display()));
+fn size_error(path: &Path, limit: u64) -> String {
+    if limit == FILE_MAX {
+        format!("{} is larger than 1 MiB", path.display())
+    } else {
+        format!("{} is larger than {limit} bytes", path.display())
+    }
+}
+
+fn check_size(path: &Path, bytes: &[u8], limit: u64) -> Result<(), String> {
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > limit {
+        return Err(size_error(path, limit));
     }
     Ok(())
 }
 
-#[cfg(unix)]
 pub(crate) fn snapshot(path: &Path) -> Result<Snapshot, String> {
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Snapshot {
-                identity: None,
-                bytes: None,
-            });
-        }
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
-    // The same rule the hub applies when it reads the file: refuse, naming the fix.
-    crate::sys::fs::check_private_file(path, &meta)
-        .map_err(|e| format!("{e}; nothing is written to it"))?;
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    check_size(path, &bytes)?;
-    Ok(Snapshot {
-        identity: Some((
-            meta.dev(),
-            meta.ino(),
-            meta.mode(),
-            meta.uid(),
-            meta.gid(),
-            meta.size(),
-            meta.mtime(),
-            meta.mtime_nsec(),
-            meta.ctime(),
-            meta.ctime_nsec(),
-        )),
-        bytes: Some(bytes),
-    })
+    snapshot_bounded(path, FILE_MAX)
 }
 
-#[cfg(windows)]
-pub(crate) fn snapshot(path: &Path) -> Result<Snapshot, String> {
-    use std::os::windows::fs::MetadataExt;
-
-    // Validate and read the same opened object. An ACL check on the path followed by fs::read
-    // would not prove that the bytes or identity came from the object that passed inspection.
-    let Some(file) = crate::sys::fs::open_checked_private(path)
+/// Read a private file and its identity from the same checked handle, including when
+/// setup is planning a secret-file edit under a smaller bound than the config file's.
+pub(crate) fn snapshot_bounded(path: &Path, limit: u64) -> Result<Snapshot, String> {
+    let Some((file, meta)) = crate::sys::fs::private_reader(path)
         .map_err(|e| format!("{e}; nothing is written to it"))?
     else {
         return Ok(Snapshot {
             identity: None,
             bytes: None,
+            limit,
         });
     };
-    let io = |e| format!("{}: {e}", path.display());
-    let info = winapi_util::file::information(&file).map_err(io)?;
-    let meta = file.metadata().map_err(io)?;
-    let bytes = crate::sys::fs::read_bounded(path, file, info.file_size(), FILE_MAX)
-        .map_err(|e| e.to_string())?;
-    Ok(Snapshot {
-        identity: Some((
+    #[cfg(unix)]
+    let identity = (
+        meta.dev(),
+        meta.ino(),
+        meta.mode(),
+        meta.uid(),
+        meta.gid(),
+        meta.size(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+    );
+    #[cfg(windows)]
+    let identity = {
+        use std::os::windows::fs::MetadataExt;
+        let info = winapi_util::file::information(&file)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        (
             info.volume_serial_number(),
             info.file_index(),
             meta.file_attributes(),
             info.file_size(),
             meta.creation_time(),
             meta.last_write_time(),
-        )),
+        )
+    };
+    let bytes =
+        crate::sys::fs::read_bounded(path, file, meta.len(), limit).map_err(|e| match e {
+            crate::sys::fs::FsError::TooLarge { .. } => size_error(path, limit),
+            other => other.to_string(),
+        })?;
+    Ok(Snapshot {
+        identity: Some(identity),
         bytes: Some(bytes),
+        limit,
     })
 }
 
@@ -403,7 +402,7 @@ pub(crate) fn edit(
 /// Re-checks the snapshot, writes atomically (never overwriting a file that appeared meanwhile), and
 /// reads the result back.
 pub(crate) fn publish(path: &Path, before: &Snapshot, bytes: &[u8]) -> Result<(), String> {
-    check_size(path, bytes)?;
+    check_size(path, bytes, before.limit)?;
     if let Some(dir) = path.parent() {
         crate::sys::fs::ensure_private_dir(dir).map_err(|e| e.to_string())?;
     }
@@ -412,7 +411,7 @@ pub(crate) fn publish(path: &Path, before: &Snapshot, bytes: &[u8]) -> Result<()
 
 /// [`publish`] without requiring or creating an owner-only parent directory.
 pub(crate) fn publish_in_place(path: &Path, before: &Snapshot, bytes: &[u8]) -> Result<(), String> {
-    check_size(path, bytes)?;
+    check_size(path, bytes, before.limit)?;
     check_unchanged(path, before)?;
     let written = if before.bytes.is_some() {
         write_atomic(path, bytes)
@@ -420,15 +419,15 @@ pub(crate) fn publish_in_place(path: &Path, before: &Snapshot, bytes: &[u8]) -> 
         create_atomic(path, bytes)
     };
     written.map_err(|e| e.to_string())?;
-    match read_private(path, FILE_MAX) {
+    match read_private(path, before.limit) {
         Ok(Some(back)) if back == bytes => Ok(()),
         _ => Err(format!("{} did not read back as written", path.display())),
     }
 }
 
-/// Verifies that the exact config checked earlier is still the one on disk.
+/// Verifies that the exact file checked earlier is still the one on disk.
 pub(crate) fn check_unchanged(path: &Path, before: &Snapshot) -> Result<(), String> {
-    if snapshot(path)? != *before {
+    if snapshot_bounded(path, before.limit)? != *before {
         return Err(format!(
             "{} changed meanwhile; your edit is kept, try again",
             path.display()
@@ -837,10 +836,25 @@ mod tests {
         assert!(snapshot(&path).is_ok());
     }
 
-    #[cfg(windows)]
+    #[test]
+    fn private_edits_keep_the_original_read_limit() {
+        let dir = crate::sys::fs::tests::scratch("bounded-edit");
+        let path = dir.join("secret");
+        let before = snapshot_bounded(&path, 3).unwrap();
+        assert!(publish(&path, &before, b"four").is_err());
+        assert!(!path.exists());
+        publish(&path, &before, b"one").unwrap();
+        let saved = snapshot_bounded(&path, 3).unwrap();
+        assert!(publish(&path, &saved, b"four").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"one");
+        write_atomic(&path, b"four").unwrap();
+        let error = check_unchanged(&path, &saved).unwrap_err();
+        assert!(error.contains("larger than 3 bytes"), "{error}");
+    }
+
     #[test]
     fn a_byte_identical_replacement_is_still_a_different_snapshot() {
-        let dir = crate::sys::fs::tests::scratch("setup-win-identity");
+        let dir = crate::sys::fs::tests::scratch("setup-identity");
         let path = dir.join("config.toml");
         write_atomic(&path, b"[hub]\n").unwrap();
         let before = snapshot(&path).unwrap();

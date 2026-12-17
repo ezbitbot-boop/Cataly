@@ -269,6 +269,15 @@ struct Target {
     noted: bool,
 }
 
+/// Transient state of one outbox delivery. Its identity is the same (room, source) as
+/// the stored parts; Telegram can issue the same message ID in unrelated chats.
+#[derive(Default)]
+struct Delivery {
+    target: Option<Target>,
+    stuck: bool,
+    stored: Option<Instant>,
+}
+
 /// What changed during this posting pass. The destination pin is overwritten on the next
 /// attempt, and tells us neither why it moved nor whether the new post was a linked reply.
 struct RoomMove {
@@ -344,7 +353,7 @@ struct LookupState {
 /// read again only when it or the request changed.
 #[derive(Debug, Default)]
 struct LaterTurns {
-    /// The request, session file, its length and whether the session was idle at the last read.
+    /// The request ID, session file, its length and whether the session was idle at the last read.
     read: Option<(String, PathBuf, u64, bool)>,
     /// The request whose turns ended (an input followed), so it is not read for them again.
     ended: Option<String>,
@@ -399,12 +408,10 @@ pub(crate) struct Core<T: Runtime> {
     /// `[context]` is read from here at each hand-off.
     config: watch::Receiver<Arc<Config>>,
     context: Context,
-    /// Sources whose stuck delivery was logged (once per request, DISC-OUT req. 27).
-    stuck: Mutex<HashSet<String>>,
-    /// Where each answer being posted goes, by source, decided before its first part.
-    targets: Mutex<HashMap<String, Target>>,
-    /// The answer room looked up per open request, by source.
-    lookups: Mutex<HashMap<String, Lookup>>,
+    /// Transient state of the deliveries still being posted, by request room and source.
+    deliveries: Mutex<HashMap<Key, Delivery>>,
+    /// The answer room looked up per open request, shared by typing and posting.
+    lookups: Mutex<HashMap<Key, Lookup>>,
     /// Only the lead's later turns post as continuations of a relay answer.
     later: Mutex<LaterTurns>,
     /// Request positions retained only while their answer or later turns are being read, by
@@ -428,9 +435,8 @@ pub(crate) struct Core<T: Runtime> {
     pub(crate) wake_latency: Latency,
     /// The answer path by stage.
     answer_latency: AnswerLatency,
-    /// When each answer being posted was handed to the store, by source, until its first part
-    /// is out.
-    stored: Mutex<HashMap<String, Instant>>,
+    /// At most one background pass through the pending Discord warning reactions.
+    marking_failed: AtomicBool,
 }
 
 /// What a relay's pipeline needs from the hub besides the relay itself.
@@ -463,8 +469,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             events: parts.events,
             config: parts.config,
             context: Context::default(),
-            stuck: Mutex::default(),
-            targets: Mutex::default(),
+            deliveries: Mutex::default(),
             lookups: Mutex::default(),
             later: Mutex::default(),
             reply_offsets: Mutex::default(),
@@ -475,7 +480,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             live: Mutex::default(),
             wake_latency: shared.wake_latency.clone(),
             answer_latency: shared.answer.clone(),
-            stored: Mutex::default(),
+            marking_failed: AtomicBool::new(false),
             stop: parts.stop,
             tries: Arc::clone(&shared.tries),
         };
@@ -546,11 +551,33 @@ impl<T: Runtime> Core<T> {
                     .await?;
             }
         }
-        let controls = self
+        let warnings = relay == crate::relay::discord::intake::NAME
+            && !self.marking_failed.load(Ordering::Acquire);
+        let (controls, failed) = self
             .store
-            .read(move |r| r.controls_posting(relay))
+            .read(move |r| {
+                let failed = if warnings {
+                    r.failed_marks(relay)?
+                } else {
+                    Vec::new()
+                };
+                Ok((r.controls_posting(relay)?, failed))
+            })
             .await
             .map_err(|e| e.to_string())?;
+        if !failed.is_empty() {
+            self.marking_failed.store(true, Ordering::Release);
+            let me = Arc::clone(self);
+            crate::sys::spawn_detached(async move {
+                for (room, message) in failed {
+                    if *me.stop.borrow() {
+                        break;
+                    }
+                    me.lanes.mark_failed(room, message).await;
+                }
+                me.marking_failed.store(false, Ordering::Release);
+            });
+        }
         for control in &controls {
             // These receipts are already written, not requests to look up in the lead transcript.
             self.post_parts(control, &control.message, false, &mut None)
@@ -563,16 +590,25 @@ impl<T: Runtime> Core<T> {
     }
 
     /// Posts the answers being posted, one delivery at a time in request order (DISC-OUT req. 28).
+    /// A delivery that cannot finish now holds back every later delivery of the same answering
+    /// session (the hand-off's target), in any room, restart results included; another session's
+    /// deliveries go on. A held delivery stays pending in the outbox for the next pass.
     async fn post_answers(self: &Arc<Self>, restart_results: &[HandoffRow]) -> Result<(), String> {
         let (posting, restart_sources) = self.posting(restart_results).await?;
-        for h in &posting {
-            if !self.post_parts(h, &h.message, true, &mut None).await? {
+        let deliveries = posting.iter().map(|h| (h, h.message.as_str())).chain(
+            restart_results
+                .iter()
+                .zip(restart_sources.iter().map(String::as_str)),
+        );
+        let mut held: HashSet<&str> = HashSet::new();
+        for (h, source) in deliveries {
+            if *self.stop.borrow() {
                 break;
             }
-        }
-        for (h, source) in restart_results.iter().zip(&restart_sources) {
-            if !self.post_parts(h, source, true, &mut None).await? {
-                break;
+            if !held.contains(h.target.as_str())
+                && !self.post_parts(h, source, true, &mut None).await?
+            {
+                held.insert(&h.target);
             }
         }
         Ok(())
@@ -678,7 +714,7 @@ impl<T: Runtime> Core<T> {
                 Ok(format!(
                     "this answer to {tag} is already posted: nothing posted again"
                 ))
-            } else if h.answer == "posting" {
+            } else if h.answer == "posting" && !unresolved(&first) {
                 Ok(format!(
                     "this answer to {tag} is already stored and still being posted by itself"
                 ))
@@ -912,13 +948,11 @@ impl<T: Runtime> Core<T> {
                     let linked = linked || (bound && part.idx == 0);
                     if !bound && target.moved_from.is_some() {
                         target.moved_from = None;
-                        self.set_target(source, target);
                     }
                     return Ok(Some(PartOutcome::Posted { id, linked }));
                 }
                 other => return Ok(Some(other)),
             }
-            self.set_target(source, target);
         }
     }
 
@@ -954,30 +988,53 @@ impl<T: Runtime> Core<T> {
         answers: bool,
         moved: &mut Option<RoomMove>,
     ) -> Result<bool, String> {
+        // Posting is serial. Take the state out while posting; completed deliveries (including
+        // tool-only replies that never need a handling round) leave no cached destination.
+        let key = (h.room.clone(), source.to_string());
+        let mut delivery = self.deliveries().remove(&key).unwrap_or_default();
+        let result = self
+            .post_delivery(h, source, answers, moved, &mut delivery)
+            .await;
+        if !matches!(result, Ok(true)) {
+            self.deliveries().insert(key, delivery);
+        }
+        result
+    }
+
+    async fn post_delivery(
+        self: &Arc<Self>,
+        h: &HandoffRow,
+        source: &str,
+        answers: bool,
+        moved: &mut Option<RoomMove>,
+        delivery: &mut Delivery,
+    ) -> Result<bool, String> {
         let parts = self.parts_of(&h.room, source).await?;
         if !parts.iter().any(|p| p.state == "pending") {
             return Ok(true);
         }
-        let mut target = match self.target(h, source, &parts).await {
-            Ok(target) => target,
-            Err(why) => {
-                if self.first_stuck(source) {
-                    log::warn(
-                        "where the answer goes is not known yet; retrying",
-                        &[("message", &h.message), ("reason", &why)],
-                    );
+        let target = match delivery.target.take() {
+            Some(target) => target,
+            None => match self.target(h, &parts).await {
+                Ok(target) => target,
+                Err(why) => {
+                    if !std::mem::replace(&mut delivery.stuck, true) {
+                        log::warn(
+                            "where the answer goes is not known yet; retrying",
+                            &[("message", &h.message), ("reason", &why)],
+                        );
+                    }
+                    return Ok(false);
                 }
-                return Ok(false);
-            }
+            },
         };
-        let mut unresolved = parts
-            .iter()
-            .any(|p| p.turn == 0 && p.uncertain && p.state == "dropped");
+        let target = delivery.target.insert(target);
+        let mut in_doubt = unresolved(&parts);
         let control = h.target == SUPERKIT_TARGET;
         for part in parts.iter().filter(|p| p.state == "pending") {
             // The hub's stop waits for this try and the store of its outcome.
             let _try = self.tries.read().await;
-            let attempt = self.post_part(h, source, part, &mut target, moved);
+            let attempt = self.post_part(h, source, part, target, moved);
             let Some(outcome) = attempt.await? else {
                 return Ok(false);
             };
@@ -987,9 +1044,14 @@ impl<T: Runtime> Core<T> {
                         change.linked = Some(linked);
                     }
                     self.record_posted_part(h, source, part, id, linked).await?;
+                    if part.idx == 0
+                        && let Some(at) = delivery.stored.take()
+                    {
+                        self.answer_latency.first_part.record(at.elapsed());
+                    }
                     if answers
                         && !source.ends_with(RESTART_RESULT_SUFFIX)
-                        && !unresolved
+                        && !in_doubt
                         && answered(&parts, part.idx)
                     {
                         self.mark_done(&h.room, &h.message);
@@ -1020,17 +1082,8 @@ impl<T: Runtime> Core<T> {
                 }
                 PartOutcome::Uncertain(why) if part.uncertain || !self.post.repeatable => {
                     // No safe replay, or the one durable retry already ended without a receipt.
-                    log::warn(
-                        "answer part uncertain; not posted again",
-                        &[
-                            ("relay", &self.name),
-                            ("message", &h.message),
-                            ("part", &part.idx),
-                            ("reason", &why),
-                        ],
-                    );
-                    self.record_uncertain_answer(h, source).await?;
-                    unresolved |= part.turn == 0;
+                    self.record_uncertain_answer(h, source, part, &why).await?;
+                    in_doubt |= part.turn == 0;
                     if source != h.message {
                         return Ok(true);
                     }
@@ -1038,7 +1091,7 @@ impl<T: Runtime> Core<T> {
                 PartOutcome::Rejected(why)
                 | PartOutcome::Closed(why)
                 | PartOutcome::Uncertain(why) => {
-                    if self.first_stuck(source) {
+                    if !std::mem::replace(&mut delivery.stuck, true) {
                         log::warn(
                             "answer part not posted; retrying with the same nonce",
                             &[
@@ -2366,7 +2419,7 @@ impl<T: Runtime> Core<T> {
             })
             .await
             .map_err(|e| e.to_string())?;
-        let mut newest = newest.filter(|h| self.later().ended.as_deref() != Some(&h.message));
+        let mut newest = newest.filter(|h| self.later().ended.as_deref() != Some(&h.request_id));
         let mut waiting: HashMap<&str, Vec<&HandoffRow>> = HashMap::new();
         let mut post = !restart_results.is_empty();
         for h in &open {
@@ -2388,7 +2441,7 @@ impl<T: Runtime> Core<T> {
         self.lookups
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .retain(|m, _| open.iter().any(|h| h.message == *m));
+            .retain(|(room, m), _| open.iter().any(|h| h.room == *room && h.message == *m));
         for (target, requests) in waiting {
             let Some(answerer) = self.answerer(target, turn_over).await? else {
                 continue;
@@ -2450,7 +2503,7 @@ impl<T: Runtime> Core<T> {
         let later = newest.filter(|h| {
             let seen = &self.later().read;
             !matches!((seen, length), (Some((m, f, l, s)), Some(length))
-                if *m == h.message && *f == file && *l == length && *s == settled)
+                if *m == h.request_id && *f == file && *l == length && *s == settled)
         });
         if waiting.is_empty() && later.is_none() {
             return Ok(false);
@@ -2511,7 +2564,7 @@ impl<T: Runtime> Core<T> {
         if let (Some(h), Some(reply)) = (later, later_reply) {
             self.later_turns(&h, reply).await?;
             if let Some(length) = length {
-                self.later().read = Some((h.message, file, length, settled));
+                self.later().read = Some((h.request_id, file, length, settled));
             }
         }
         Ok(post)
@@ -2630,20 +2683,17 @@ impl<T: Runtime> Core<T> {
             .iter()
             .map(|h| format!("{}{RESTART_RESULT_SUFFIX}", h.message))
             .collect();
-        let still: HashSet<&str> = posting
+        let still = posting
             .iter()
-            .map(|h| h.message.as_str())
-            .chain(restart_sources.iter().map(String::as_str))
+            .map(|h| (&h.room, &h.message))
+            .chain(
+                restart_results
+                    .iter()
+                    .zip(&restart_sources)
+                    .map(|(h, source)| (&h.room, source)),
+            )
             .collect();
-        keep_only(&self.stuck, &still);
-        self.targets
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|m, _| still.contains(m.as_str()));
-        self.stored
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|m, _| still.contains(m.as_str()));
+        keep_only(&mut self.deliveries(), &still);
         Ok((posting, restart_sources))
     }
 
@@ -2673,13 +2723,6 @@ impl<T: Runtime> Core<T> {
         to: Option<&str>,
         files: Option<String>,
     ) -> Result<(), String> {
-        if let Some(to) = to {
-            let target = Target {
-                room: Some(to.to_string()),
-                ..Target::default()
-            };
-            self.set_target(&h.message, &target);
-        }
         let parts = parts
             .into_iter()
             .enumerate()
@@ -2691,7 +2734,7 @@ impl<T: Runtime> Core<T> {
                 )
             })
             .collect();
-        self.stored_now(&h.message);
+        let stored = Instant::now();
         self.store
             .relay(RelayWrite::Outbox {
                 // Recall stores only owner and lead roles. Keep the work session's
@@ -2713,6 +2756,10 @@ impl<T: Runtime> Core<T> {
             })
             .await
             .map_err(|e| e.to_string())?;
+        self.deliveries()
+            .entry((h.room.clone(), h.message.clone()))
+            .or_default()
+            .stored = Some(stored);
         Ok(())
     }
 
@@ -2734,9 +2781,21 @@ impl<T: Runtime> Core<T> {
             Some("abandoned") => Err(format!(
                 "answer to {tag} may not have been posted (uncertain): check before repeating it"
             )),
-            _ if self.lookup(&posting.message).lock().await.waiting => Ok(format!(
-                "answer to {tag} stored ({count} part(s)); it goes into the thread the work session being opened makes from it, after its kickoff, once that open is done: do not repeat it"
-            )),
+            _ if unresolved(&self.parts_of(&posting.room, &posting.message).await?) => {
+                Err(format!(
+                    "answer to {tag} is uncertain in part: check the room; only parts never tried are retried by themselves"
+                ))
+            }
+            _ if self
+                .lookup(&posting.room, &posting.message)
+                .lock()
+                .await
+                .waiting =>
+            {
+                Ok(format!(
+                    "answer to {tag} stored ({count} part(s)); it goes into the thread the work session being opened makes from it, after its kickoff, once that open is done: do not repeat it"
+                ))
+            }
             _ => Ok(format!(
                 "answer to {tag} stored ({count} part(s)); posting failed for now and is retried by itself: do not repeat it"
             )),
@@ -3073,7 +3132,7 @@ impl<T: Runtime> Core<T> {
             Reply::NotFound | Reply::Joined | Reply::Tool | Reply::Cut => true,
         };
         if ended {
-            self.later().ended = Some(h.message.clone());
+            self.later().ended = Some(h.request_id.clone());
         }
         Ok(())
     }
@@ -3096,12 +3155,12 @@ impl<T: Runtime> Core<T> {
                 Ok(split) => split,
                 Err(why) => {
                     let mut later = self.later();
-                    if !matches!(&later.refused, Some((m, t)) if *m == h.message && *t == turn) {
+                    if !matches!(&later.refused, Some((m, t)) if *m == h.request_id && *t == turn) {
                         log::warn(
                             "later turn not posted",
                             &[("message", &h.message), ("turn", &turn), ("reason", &why)],
                         );
-                        later.refused = Some((h.message.clone(), turn));
+                        later.refused = Some((h.request_id.clone(), turn));
                     }
                     continue;
                 }
@@ -3138,30 +3197,12 @@ impl<T: Runtime> Core<T> {
     /// Where the parts of `source` (the answer to `h`, or a follow-up) go: resume from the last
     /// attempted or confirmed destination, never a fresh lookup after a post. Parts stored for
     /// another room go there (DISC-OUT req. 21a).
-    async fn target(
-        &self,
-        h: &HandoffRow,
-        source: &str,
-        parts: &[PartRow],
-    ) -> Result<Target, String> {
-        // Local receipts reply in their admitted room even if a lead answer elsewhere has the
-        // same source ID (Telegram message IDs are chat-local).
+    async fn target(&self, h: &HandoffRow, parts: &[PartRow]) -> Result<Target, String> {
+        // Local receipts and work replies stay in their admitted room.
         if h.target != inbox::LEAD {
             return Ok(Target::default());
         }
-        let known = self
-            .targets
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(source)
-            .cloned();
-        if let Some(target) = known {
-            return Ok(target);
-        }
-        let saved = parts
-            .iter()
-            .rev()
-            .find_map(|part| part.destination.as_deref());
+        let saved = last_tried(parts).and_then(|part| part.destination.as_deref());
         let room = match saved {
             Some(room) => (room != h.room).then(|| room.to_string()),
             None => self.answer_room(&h.room, &h.message).await?,
@@ -3190,7 +3231,6 @@ impl<T: Runtime> Core<T> {
                 &[("message", &h.message), ("room", room)],
             );
         }
-        self.set_target(source, &target);
         Ok(target)
     }
 
@@ -3202,12 +3242,12 @@ impl<T: Runtime> Core<T> {
             .map_err(|e| e.to_string())
     }
 
-    fn lookup(&self, source: &str) -> Lookup {
+    fn lookup(&self, room: &str, source: &str) -> Lookup {
         Arc::clone(
             self.lookups
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .entry(source.to_string())
+                .entry((room.to_string(), source.to_string()))
                 .or_default(),
         )
     }
@@ -3225,7 +3265,7 @@ impl<T: Runtime> Core<T> {
         room: &str,
         source: &str,
     ) -> Result<Option<String>, String> {
-        let lookup = self.lookup(source);
+        let lookup = self.lookup(room, source);
         let mut state = lookup.lock().await;
         state.waiting = false;
         let cataly_threads = self.lanes.cataly_takes(self.discord_room(room)).await;
@@ -3318,37 +3358,20 @@ impl<T: Runtime> Core<T> {
     /// Where the answer to `source` in `room` goes when that was looked up already (the room bound
     /// to it, else `room`); `None` while it is not (or a lookup runs).
     pub(crate) fn known_answer_room(&self, room: &str, source: &str) -> Option<String> {
-        let lookup = self.lookup(source);
+        let lookup = self.lookup(room, source);
         let state = lookup.try_lock().ok()?;
         state
             .settled
             .then(|| state.room.clone().unwrap_or_else(|| room.to_string()))
     }
 
-    /// Marks a delivery stuck; true the first time, so it is logged once (DISC-OUT req. 27).
-    fn first_stuck(&self, source: &str) -> bool {
-        self.stuck
+    fn deliveries(&self) -> MutexGuard<'_, HashMap<Key, Delivery>> {
+        self.deliveries
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(source.to_string())
     }
 
-    fn set_target(&self, source: &str, target: &Target) {
-        self.targets
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(source.to_string(), target.clone());
-    }
-
-    /// Starts the clock of an answer about to be stored.
-    fn stored_now(&self, source: &str) {
-        self.stored
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(source.to_string(), Instant::now());
-    }
-
-    /// Stores the confirmation, then stops the first-part latency clock for a lead answer.
+    /// Stores the confirmation of one part.
     async fn record_posted_part(
         &self,
         h: &HandoffRow,
@@ -3368,17 +3391,6 @@ impl<T: Runtime> Core<T> {
             })
             .await
             .map_err(|e| e.to_string())?;
-        if h.target == SUPERKIT_TARGET || part.turn != 0 || part.idx != 0 {
-            return Ok(());
-        }
-        let stored = self
-            .stored
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(source);
-        if let Some(at) = stored {
-            self.answer_latency.first_part.record(at.elapsed());
-        }
         Ok(())
     }
 
@@ -3387,7 +3399,6 @@ impl<T: Runtime> Core<T> {
     /// never in the place of a part, so no part's text changes and a failed note holds nothing up.
     async fn post_moved_note(&self, h: &HandoffRow, source: &str, target: &mut Target) {
         target.noted = true;
-        self.set_target(source, target);
         let Some(note) = target
             .moved_from
             .as_deref()
@@ -3462,9 +3473,24 @@ impl<T: Runtime> Core<T> {
         Ok(())
     }
 
-    /// A follow-up has no hand-off of its own; retain the uncertain answer or end that
-    /// follow-up's parts so neither a handling round nor a repeated call can replay them.
-    async fn record_uncertain_answer(&self, h: &HandoffRow, source: &str) -> Result<(), String> {
+    /// A follow-up has no hand-off of its own; end its parts so neither a handling round nor a
+    /// repeated call can replay them. An answer keeps only its never-tried parts pending.
+    async fn record_uncertain_answer(
+        &self,
+        h: &HandoffRow,
+        source: &str,
+        part: &PartRow,
+        why: &str,
+    ) -> Result<(), String> {
+        log::warn(
+            "answer part uncertain; not posted again",
+            &[
+                ("relay", &self.name),
+                ("message", &h.message),
+                ("part", &part.idx),
+                ("reason", &why),
+            ],
+        );
         if source != h.message {
             return self.drop_answer(&h.room, source).await;
         }
@@ -3577,11 +3603,15 @@ fn last_tried(parts: &[PartRow]) -> Option<&PartRow> {
 
 /// Keeps only the sources still being posted: a delivery that finished or was given up leaves no
 /// entry behind.
-fn keep_only(stuck: &Mutex<HashSet<String>>, still: &HashSet<&str>) {
-    stuck
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .retain(|m| still.contains(m.as_str()));
+fn keep_only(deliveries: &mut HashMap<Key, Delivery>, still: &HashSet<(&String, &String)>) {
+    deliveries.retain(|(room, source), _| still.contains(&(room, source)));
+}
+
+/// A part given up in doubt is never confirmed by successfully posting the suffix.
+fn unresolved(parts: &[PartRow]) -> bool {
+    parts
+        .iter()
+        .any(|p| p.turn == 0 && p.uncertain && p.state == "dropped")
 }
 
 /// Whether the answer is posted once its parts up to `idx` are: none of the answer's parts after it
@@ -3614,15 +3644,17 @@ mod tests {
 
     #[test]
     fn stuck_deliveries_are_forgotten_once_settled() {
-        let stuck = Mutex::new(HashSet::new());
+        let mut deliveries = HashMap::new();
+        let (room, message) = key("101");
+        deliveries.insert((room.clone(), message.clone()), Delivery::default());
         for n in 0..1000 {
-            let message = format!("m{n}");
-            stuck.lock().unwrap().insert(message.clone());
-            keep_only(&stuck, &HashSet::from([message.as_str()]));
+            deliveries.insert((format!("chat{n}"), message.clone()), Delivery::default());
+            keep_only(&mut deliveries, &HashSet::from([(&room, &message)]));
         }
-        assert_eq!(stuck.lock().unwrap().len(), 1);
-        keep_only(&stuck, &HashSet::new());
-        assert!(stuck.lock().unwrap().is_empty());
+        assert_eq!(deliveries.len(), 1);
+        assert!(deliveries.contains_key(&(room, message)));
+        keep_only(&mut deliveries, &HashSet::new());
+        assert!(deliveries.is_empty());
     }
 
     fn part(idx: i64, turn: i64) -> PartRow {

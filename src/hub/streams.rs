@@ -103,15 +103,7 @@ pub(crate) struct Streams {
 }
 
 fn spec_of(input: &Value) -> Result<Spec, String> {
-    let name = p::NAME.text(input).unwrap_or_default();
-    let valid = !name.is_empty()
-        && name.len() <= 64
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
-    if !valid {
-        return Err("name: 1 to 64 letters, digits, '-', '_' or '.'".into());
-    }
+    let name = super::tool::watch_name(input)?;
     let (argv, filter) = if matches!(p::OP.text(input), Some("job.questions" | "job.question")) {
         let allowed = [p::OP.name(), p::NAME.name(), p::MESSAGE.name()];
         if input

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use super::windows_path;
 use super::{
-    BINARY, Behind, EXTENSION, Layout, RUNTIME_SYNCED, Record, copy_hashed, ensure_dir,
+    BINARY, Behind, EXTENSION, Layout, RUNTIME_SYNCED, Record, Staged, copy_hashed, ensure_dir,
     fresh_staging, running_exe, verify_files,
 };
 use crate::sys::fs::{
@@ -205,8 +205,8 @@ fn atomic_temp(target: &str, name: &str) -> bool {
 
 /// Pin the actual directory while listing it. A link, junction, shared directory or file
 /// cannot qualify. A nonempty copy must also match a release before it can be moved.
-fn current_folder(layout: &Layout) -> Result<(fs::File, bool), String> {
-    let path = canonical_private_directory(&layout.current()).map_err(|e| e.to_string())?;
+fn release_folder(path: &Path) -> Result<(fs::File, bool), String> {
+    let path = canonical_private_directory(path).map_err(|e| e.to_string())?;
     let pin = pin_workspace_dir(&path, false).map_err(|e| e.to_string())?;
     let mut empty = true;
     for entry in fs::read_dir(path).map_err(|e| e.to_string())? {
@@ -223,7 +223,7 @@ fn install_root(layout: &Layout) -> Result<bool, String> {
     ensure_not_retiring(layout)?;
     if let Err(problem) = current(layout) {
         let (_pin, empty) =
-            current_folder(layout).map_err(|reason| format!("{problem} ({reason})"))?;
+            release_folder(&layout.current()).map_err(|reason| format!("{problem} ({reason})"))?;
         return native_root(layout, empty).map_err(|reason| pointer_conflict(layout, reason));
     }
     native_root(layout, false)
@@ -244,27 +244,29 @@ fn check_file(path: &Path) -> Result<(), String> {
 }
 
 pub(super) fn hash_if_present(path: &Path, cap: u64) -> Result<Option<String>, String> {
-    match open_checked_private(path).map_err(|e| e.to_string())? {
-        Some(file) => {
-            let mut reader = file.take(cap + 1);
-            let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
-            let mut buf = vec![0; 64 * 1024];
-            loop {
-                let n = reader
-                    .read(&mut buf)
-                    .map_err(|e| format!("{}: {e}", path.display()))?;
-                if n == 0 {
-                    break;
-                }
-                hash.update(buf.get(..n).unwrap_or_default());
-            }
-            if reader.limit() == 0 {
-                return Err(format!("{} exceeds {cap} bytes", path.display()));
-            }
-            Ok(Some(crate::sys::hex(hash.finish().as_ref())))
+    open_checked_private(path)
+        .map_err(|e| e.to_string())?
+        .map(|file| hash_file(path, file, cap))
+        .transpose()
+}
+
+fn hash_file(path: &Path, file: fs::File, cap: u64) -> Result<String, String> {
+    let mut reader = file.take(cap + 1);
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = vec![0; 64 * 1024];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if n == 0 {
+            break;
         }
-        None => Ok(None),
+        hash.update(buf.get(..n).unwrap_or_default());
     }
+    if reader.limit() == 0 {
+        return Err(format!("{} exceeds {cap} bytes", path.display()));
+    }
+    Ok(crate::sys::hex(hash.finish().as_ref()))
 }
 
 fn foreign(path: &Path) -> String {
@@ -324,19 +326,108 @@ fn check_entrypoints(layout: &Layout) -> Result<(), String> {
     }
 }
 
+/// A signed candidate can restore only the two private leaves owned by this exact receipt.
+/// Validate both before publishing either. Never move the folder or replace a healthy image:
+/// an installed invocation can be running from it even when the extension is damaged.
+fn repair_version(layout: &Layout, old: &Record, staged: &Staged) -> Result<(), String> {
+    let candidate = &staged.record;
+    if old.version != candidate.version
+        || old.target != TARGET
+        || old.commit != candidate.commit
+        || old.binary_sha256 != candidate.binary_sha256
+        || old.extension_sha256 != candidate.extension_sha256
+    {
+        return Err(format!(
+            "version {} does not match the signed release; nothing changed",
+            old.version
+        ));
+    }
+    check_private_dir(&layout.records()).map_err(|e| e.to_string())?;
+    ensure_dir(&layout.versions(), 0o700)?;
+    let versions = canonical_private_directory(&layout.versions()).map_err(|e| e.to_string())?;
+    let _parent = pin_workspace_dir(&versions, true).map_err(|e| e.to_string())?;
+    let dir = versions.join(&old.version);
+    ensure_dir(&dir, 0o700)?;
+    let _pin = pin_workspace_dir(&dir, true).map_err(|e| e.to_string())?;
+
+    let mut repairs = Vec::new();
+    for (name, want, cap) in old.files().into_iter().rev() {
+        let dest = dir.join(name);
+        let existing = open_checked_private(&dest).map_err(|e| e.to_string())?;
+        let replace = existing.is_some();
+        if let Some(file) = existing
+            && file.metadata().map_err(|e| e.to_string())?.len() <= cap
+            && hash_file(&dest, file, cap)? == want
+        {
+            continue;
+        }
+        let source = staged.dir.join(name);
+        if hash_if_present(&source, cap)?.as_deref() != Some(want) {
+            return Err(format!("{} does not match its record", source.display()));
+        }
+        repairs.push((source, dest, replace));
+    }
+    if repairs.is_empty() {
+        return Ok(());
+    }
+    // Publish the executable last. A failed or interrupted repair never removes a working
+    // file or points at staging; each completed rename installs the original signed bytes.
+    for (source, dest, replace) in repairs {
+        if replace {
+            atomicwrites::replace_atomic(&source, &dest)
+        } else {
+            atomicwrites::move_atomic(&source, &dest)
+        }
+        .map_err(|e| format!("{}: {e}", dest.display()))?;
+    }
+    verify_files(layout, old)
+}
+
+/// Reuse a receipt without changing its role or provenance. An interruption after a fresh
+/// rename but before its receipt can leave an unclaimed folder: adopt only an exact copy.
+pub(crate) fn place(layout: &Layout, staged: Staged) -> Result<Record, String> {
+    let version = &staged.record.version;
+    if let Some(old) = layout.record(version) {
+        let result = repair_version(layout, &old, &staged);
+        staged.discard();
+        return result.map(|()| old);
+    }
+    if current(layout)?.as_deref() == Some(version.as_str())
+        || open_checked_private(&layout.record_file(version))
+            .map_err(|e| e.to_string())?
+            .is_some()
+    {
+        return Err(format!("version {version} has no trusted record"));
+    }
+    ensure_dir(&layout.versions(), 0o700)?;
+    let dest = layout.version_dir(version);
+    match fs::symlink_metadata(&dest) {
+        Ok(_) => {
+            let (_pin, _) = release_folder(&dest)?;
+            verify_files(layout, &staged.record)?;
+            make_writable_and_remove(&staged.dir)?;
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            atomicwrites::move_atomic(&staged.dir, &dest)
+                .map_err(|e| format!("{}: {e}", dest.display()))?;
+        }
+        Err(e) => return Err(format!("{}: {e}", dest.display())),
+    }
+    layout.write_record(&staged.record)?;
+    Ok(staged.record)
+}
+
 /// Under the install lock, after signature and payload checks. Never let a lost pointer turn
 /// an update into a first install, bypassing version, OMP and store compatibility checks.
-pub(crate) fn repair_current(
-    layout: &Layout,
-    candidate: &Record,
-) -> Result<Option<PathBuf>, String> {
+pub(crate) fn repair_current(layout: &Layout, staged: &Staged) -> Result<Option<PathBuf>, String> {
+    let candidate = &staged.record;
     let folder = match current(layout) {
         Ok(Some(_)) => return Ok(None),
         // A crash after the backup rename can leave a missing pointer in an installed
         // tree. Require the same receipts and downgrade checks as a blocked pointer.
         Ok(None) if entries(layout)?.is_none() => return Ok(None),
         Ok(None) => None,
-        Err(problem) => Some(current_folder(layout).map_err(|_| problem)?),
+        Err(problem) => Some(release_folder(&layout.current()).map_err(|_| problem)?),
     };
     let records = layout.read_records();
     let mut selected = records.iter().filter(|r| r.role == "current");
@@ -353,27 +444,8 @@ pub(crate) fn repair_current(
         (None, None, Some(_), [r]) if r.role == "kept" && r.version == candidate.version => Some(r),
         _ => return Err(pointer_conflict(layout, "no unambiguous active release")),
     };
-    if let Some(old) = old {
-        if old.target != TARGET
-            || release::Version::parse(&candidate.version) < release::Version::parse(&old.version)
-            || (old.version == candidate.version
-                && (old.binary_sha256 != candidate.binary_sha256
-                    || old.extension_sha256 != candidate.extension_sha256))
-        {
-            return Err(pointer_conflict(
-                layout,
-                "the release does not match this installation",
-            ));
-        }
-        verify_files(layout, old)?;
-    }
     let path = layout.current();
-    let Some((pin, empty)) = folder else {
-        let active = old.ok_or_else(|| pointer_conflict(layout, "missing active release"))?;
-        create_atomic(&path, active.version.as_bytes()).map_err(|e| pointer_conflict(layout, e))?;
-        return Ok(None);
-    };
-    if !empty {
+    if matches!(folder, Some((_, false))) {
         let binary = hash_if_present(&path.join(BINARY), BINARY_MAX)
             .map_err(|e| pointer_conflict(layout, e))?;
         let bridge = hash_if_present(&path.join(EXTENSION), EXTENSION_MAX)
@@ -389,6 +461,26 @@ pub(crate) fn repair_current(
             ));
         }
     }
+    if let Some(old) = old {
+        if old.target != TARGET
+            || release::Version::parse(&candidate.version) < release::Version::parse(&old.version)
+        {
+            return Err(pointer_conflict(
+                layout,
+                "the release does not match this installation",
+            ));
+        }
+        if old.version == candidate.version {
+            repair_version(layout, old, staged)?;
+        } else {
+            verify_files(layout, old)?;
+        }
+    }
+    let Some((pin, _)) = folder else {
+        let active = old.ok_or_else(|| pointer_conflict(layout, "missing active release"))?;
+        create_atomic(&path, active.version.as_bytes()).map_err(|e| pointer_conflict(layout, e))?;
+        return Ok(None);
+    };
     // Keep the original outside the tree that a later uninstall retires. Neither rename can
     // replace another entry, and publishing a missing pointer must not overwrite a new file.
     let backup = layout.root.with_file_name(format!(

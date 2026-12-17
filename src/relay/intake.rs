@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use tokio::sync::{Notify, RwLock, broadcast, oneshot, watch};
 
-use super::Relay;
 use super::pipeline::{Arrival, Pipeline, Step};
+use super::{Inbound, Relay};
 use crate::config::Config;
 use crate::host::lead::{Events, Lead};
 use crate::host::{Runtime, SessionEvent};
@@ -517,11 +517,31 @@ impl<R: Relay, T: Runtime> Round<R, T> {
     }
 
     async fn handle(&self, row: &QueueRow) -> Result<Step, String> {
+        match self.pipeline.prepare_inbound(row).await? {
+            std::ops::ControlFlow::Break(step) => Ok(step),
+            std::ops::ControlFlow::Continue((inbound, read_at)) => {
+                self.pipeline
+                    .core
+                    .hand_off(row, &inbound, read_at, None)
+                    .await
+            }
+        }
+    }
+}
+
+impl<R: Relay, T: Runtime> Pipeline<R, T> {
+    /// Finish replays and local controls before any relay routes a new owner message.
+    pub(super) async fn prepare_inbound(
+        &self,
+        row: &QueueRow,
+    ) -> Result<std::ops::ControlFlow<Step, (Inbound, Option<Instant>)>, String> {
+        use std::ops::ControlFlow::{Break, Continue};
+
         // A live arrival still committing: the next round hands it off with its read time.
-        let Ok(read_at) = self.pipeline.core.read_at(&row.room, &row.message) else {
-            return Ok(Step::Deferred);
+        let Ok(read_at) = self.core.read_at(&row.room, &row.message) else {
+            return Ok(Break(Step::Deferred));
         };
-        let inbound = match self.pipeline.relay.normalise(row) {
+        let inbound = match self.relay.normalise(row) {
             Ok(i) => i,
             Err(fault) => {
                 log::warn(
@@ -532,23 +552,17 @@ impl<R: Relay, T: Runtime> Round<R, T> {
                         ("fault", &fault),
                     ],
                 );
-                self.pipeline
-                    .core
-                    .finish(&row.room, &row.message, None)
-                    .await?;
-                return Ok(Step::Done);
+                self.core.finish(&row.room, &row.message, None).await?;
+                return Ok(Break(Step::Done));
             }
         };
-        if let Some(step) = self.pipeline.core.resume(row, &inbound, read_at).await? {
-            return Ok(step);
+        if let Some(step) = self.core.resume(row, &inbound, read_at).await? {
+            return Ok(Break(step));
         }
-        if let Some(step) = self.pipeline.superkit(row, &inbound).await? {
-            return Ok(step);
+        if let Some(step) = self.superkit(row, &inbound).await? {
+            return Ok(Break(step));
         }
-        self.pipeline
-            .core
-            .hand_off(row, &inbound, read_at, None)
-            .await
+        Ok(Continue((inbound, read_at)))
     }
 }
 

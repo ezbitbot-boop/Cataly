@@ -256,7 +256,10 @@ pub(crate) struct OutputCleanup {
 /// Delivery states of an event at one destination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Delivery {
+    /// Claim the delivery; `detail` holds the replay proof, if any, until settlement.
     Attempting,
+    /// Bind a claimed, first-attempt channel name to its resolved receiver before sending.
+    Resolved,
     Sent,
     Failed,
     Uncertain,
@@ -267,7 +270,7 @@ pub(crate) enum Delivery {
 impl Delivery {
     fn as_str(self) -> &'static str {
         match self {
-            Self::Attempting => "attempting",
+            Self::Attempting | Self::Resolved => "attempting",
             Self::Sent => "sent",
             Self::Failed => "failed",
             Self::Uncertain | Self::UncertainFinal => "uncertain",
@@ -281,6 +284,8 @@ pub(crate) struct DeliveryAttempt {
     pub(crate) uncertain: bool,
     pub(crate) retry_done: bool,
     pub(crate) attempted_ms: Option<i64>,
+    /// The unresolved receipt, which may start with a proof. Older rows contain only a reason.
+    pub(crate) proof: Option<String>,
 }
 
 /// What start-up recovery found.
@@ -290,7 +295,7 @@ pub(crate) struct Recovery {
     pub(crate) broken: Vec<RunRecord>,
     /// Runs that finished but whose outcome was not applied; applied again, so events may repeat.
     pub(crate) unapplied: Vec<RunRecord>,
-    /// Deliveries that were being attempted; now uncertain, never retried.
+    /// Interrupted attempts, now uncertain. The router checks for proof before any replay.
     pub(crate) uncertain_deliveries: usize,
 }
 
@@ -432,7 +437,20 @@ impl Store {
         name: String,
         patch: JobPatch,
     ) -> Result<Option<JobRow>, StoreError> {
-        self.call(|r| Request::PatchJob(name, patch, r)).await
+        self.patch_job_with_events(name, patch, Vec::new())
+            .await
+            .map(|(_, row)| row)
+    }
+
+    /// Changes the job and appends its events in the same transaction.
+    pub(crate) async fn patch_job_with_events(
+        &self,
+        name: String,
+        patch: JobPatch,
+        events: Vec<NewEvent>,
+    ) -> Result<(Vec<EventRecord>, Option<JobRow>), StoreError> {
+        self.call(|r| Request::PatchJob(name, patch, events, r))
+            .await
     }
 
     pub(crate) async fn run_started(&self, start: RunStart) -> Result<i64, StoreError> {

@@ -936,10 +936,11 @@ async fn tool(hub: &Arc<Hub>, lane: Option<(&str, &str)>, params: &Value) -> Val
         None
     } else {
         let caller = lane.map_or(Caller::Lead, |(handle, _)| Caller::Lane(handle.into()));
-        match hub.links.calls().begin(&caller, &call, op) {
+        match hub.links.calls().begin(&caller, &call, op).await {
             Begun::New(running) => Some(running),
-            // The same call ID again runs nothing twice: it gets the first call's answer.
-            Begun::Again(seen) => {
+            // The same call ID again runs nothing twice: it gets the first call's answer. A call
+            // that found no room gets its refusal; it ran nothing either.
+            Begun::Answered(seen) => {
                 return match seen.wait(None).await {
                     Outcome::Done(Answer { text, error }) => {
                         json!({ "text": text, "error": error })

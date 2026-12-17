@@ -96,6 +96,14 @@ impl Line {
     }
 }
 
+/// Looks up the first matching `key=value` line in a carrier's credential file.
+fn credential_field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    text.lines().find_map(|line| {
+        let (name, value) = line.split_once('=')?;
+        (name.trim() == key).then(|| value.trim())
+    })
+}
+
 /// The keys a call needs, read from their owner-only files.
 #[derive(Debug, Clone)]
 pub(crate) struct Keys {

@@ -66,12 +66,7 @@ impl Credentials {
     /// Reads the owner-only file of `account_id=` and `api_key=` lines.
     pub(crate) fn read(path: &Path) -> Result<Self, String> {
         let text = crate::relay::intake::read_secret(path)?;
-        let value = |key: &str| {
-            text.lines().find_map(|l| {
-                let (k, v) = l.split_once('=')?;
-                (k.trim() == key).then(|| v.trim())
-            })
-        };
+        let value = |key| super::credential_field(&text, key);
         let (Some(id), Some(key)) = (value("account_id"), value("api_key")) else {
             return Err(format!(
                 "{}: needs account_id and api_key lines",

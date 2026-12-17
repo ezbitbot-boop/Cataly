@@ -95,14 +95,18 @@ impl Spoken {
                 self.following = true;
                 return None;
             }
-            // A message with no text (only tool calls) leaves the last words as they were.
             SessionEvent::Message {
                 role,
                 text,
                 assistant,
+                final_answer: true,
                 ..
             } if self.following && role == "assistant" && !text.trim().is_empty() => {
                 self.words = Some((text.clone(), assistant.clone()));
+                return None;
+            }
+            SessionEvent::TurnFailed { .. } => {
+                self.words = None;
                 return None;
             }
             SessionEvent::TurnEnded { at_ms, .. } => {
@@ -895,6 +899,7 @@ mod tests {
             text: text.into(),
             truncated: false,
             assistant: None,
+            final_answer: role == "assistant",
         }
     }
 
@@ -944,6 +949,22 @@ mod tests {
         let turn = spoken.follow(&awaiting).unwrap();
         assert_eq!((turn.after, turn.until), (50, 60));
         assert_eq!(turn.words, "waiting on a job");
+    }
+
+    #[test]
+    fn a_failed_turn_cannot_publish_earlier_words_as_its_answer() {
+        let mut spoken = Spoken::new(10);
+        spoken.follow(&SessionEvent::TurnStarted);
+        spoken.follow(&said("assistant", "still working"));
+        spoken.follow(&SessionEvent::TurnFailed {
+            message: "model stopped".into(),
+            inputs: vec![],
+        });
+        assert_eq!(spoken.follow(&ended(20)), None);
+        assert_eq!(spoken.follow(&SessionEvent::Quiet), None);
+        spoken.follow(&SessionEvent::TurnStarted);
+        spoken.follow(&said("assistant", "recovered"));
+        assert_eq!(spoken.follow(&ended(30)).unwrap().words, "recovered");
     }
 
     /// A turn's window runs from the previous end the session read to its own, so a report made

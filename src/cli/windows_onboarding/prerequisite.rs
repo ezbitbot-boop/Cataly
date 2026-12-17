@@ -3,11 +3,10 @@
 use std::path::{Path, PathBuf};
 
 use super::{
-    Failure, OMP_DIGEST, OMP_SIZE, block_on, frame, local_program, omp_location_free, omp_problem,
-    owner_only,
+    Failure, OMP_DIGEST, OMP_SIZE, OmpSetup, frame, local_program, owner_only, select_omp,
 };
 use crate::cli::windows_download;
-use crate::sys::paths::Paths;
+use crate::sys::{install::Layout, paths::Paths, release};
 use crate::{config, omp};
 
 pub(super) fn locations() -> Result<(PathBuf, PathBuf), Failure> {
@@ -38,10 +37,15 @@ fn under_tools(path: &Path, tools: &Path) -> bool {
     })
 }
 
-pub(super) fn trusted(path: &Path, managed: &Path) -> bool {
-    let Some(tools) = managed.ancestors().nth(2) else {
+/// Admit ordinary OMP executables, but only the pinned release beneath CatalyTools.
+pub(crate) fn trusted_omp(path: &Path) -> bool {
+    let Ok(root) = local_program("CatalyTools") else {
         return false;
     };
+    trusted(path, &root)
+}
+
+fn trusted(path: &Path, tools: &Path) -> bool {
     if !path.is_absolute() || path.to_str().is_none() {
         return false;
     }
@@ -58,7 +62,7 @@ pub(super) fn trusted(path: &Path, managed: &Path) -> bool {
     windows_download::matches_pin(path, OMP_DIGEST, OMP_SIZE)
 }
 
-pub(super) fn prepare() -> Result<(), Failure> {
+pub(super) fn prepare(prefix: Option<&Path>) -> Result<(), Failure> {
     let paths = Paths::from_env().map_err(|err| Failure::Refused(err.to_string()))?;
     owner_only(&paths)?;
     frame('G', "omp-check")?;
@@ -71,48 +75,13 @@ pub(super) fn prepare() -> Result<(), Failure> {
         })?
         .omp
         .path;
-    let (local, managed) = locations()?;
-    let resolved = omp::resolve(&setting).filter(|path| path.is_absolute());
-    let candidate = resolved
-        .as_deref()
-        .or_else(|| local.is_file().then_some(local.as_path()));
-    block_on(ensure(candidate, &local, &managed))?;
+    let upgrade = Layout::from_env(prefix)
+        .map_err(Failure::Refused)?
+        .current_version()
+        .is_some_and(|current| current != release::VERSION);
+    let resolved = omp::resolve(&setting);
+    select_omp(&OmpSetup::Prepare { upgrade }, &setting, resolved)?;
     frame('G', "omp-ready")
-}
-
-async fn ensure(candidate: Option<&Path>, local: &Path, managed: &Path) -> Result<(), Failure> {
-    if let Some(path) = candidate
-        && trusted(path, managed)
-        && omp_problem(omp::probe::version(path).await.ok()).is_none()
-    {
-        return Ok(());
-    }
-    if candidate != Some(managed)
-        && windows_download::matches_pin(managed, OMP_DIGEST, OMP_SIZE)
-        && omp_problem(omp::probe::version(managed).await.ok()).is_none()
-    {
-        return Ok(());
-    }
-
-    // An unsupported configured/PATH executable shadows the local slot in prepare_omp. Only
-    // the known managed slot will be offered then. A unique repair path would be orphaned.
-    let destination = if candidate.is_none() && omp_location_free(local) {
-        local
-    } else if omp_location_free(managed) {
-        managed
-    } else {
-        return Err(Failure::Refused(
-            "No compatible OMP was found and Setup cannot install one without replacing existing files. Repair OMP in Cataly Setup instead."
-                .into(),
-        ));
-    };
-    download(destination).await.map_err(Failure::Refused)?;
-    if let Some(reason) = omp_problem(omp::probe::version(destination).await.ok()) {
-        return Err(Failure::Refused(format!(
-            "OMP was installed but failed its version check. {reason} Cataly’s settings were not changed."
-        )));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

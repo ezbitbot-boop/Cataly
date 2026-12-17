@@ -498,7 +498,7 @@ fn rollback_config_layout(hub: &TestHub, current: &str, previous: &str, accepted
     let candidate = versions.join(previous).join("cataly");
     let version = serde_json::json!({
         "version": previous, "target": target(), "commit": "test",
-        "omp_minimum": "", "extension_protocol": 1, "store_reader": 999,
+        "omp_minimum": "19.1.1", "extension_protocol": 1, "store_reader": 999,
     });
     let script = format!(
         r#"#!/bin/sh
@@ -551,6 +551,39 @@ esac
         fs::write(&record_path, record.to_string()).unwrap();
         fs::set_permissions(record_path, fs::Permissions::from_mode(0o600)).unwrap();
     }
+}
+
+#[test]
+fn rollback_requires_a_complete_successful_version_from_the_configured_omp() {
+    let hub = sandbox("");
+    let program = hub.root.join("configured omp");
+    let config = format!("[omp]\npath = '{}'\n", program.display());
+    hub.write_config(&config);
+    rollback_config_layout(&hub, &bump(V1, 1), V1, Some(&config));
+    let before = snapshot(&hub);
+    let rollback = |reply: &str| {
+        let script = format!("#!/bin/sh\n[ \"$1\" = --version ] || exit 2\n{reply}\n");
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        hub.cli(&["rollback", "--no-restart"])
+    };
+    for reply in [
+        "echo omp/19.1.0",
+        "echo omp/19.1.1; exit 1",
+        "printf 'omp/19.1.1 %5000s' x",
+        "echo omp/19.1.1; exec sleep 60",
+    ] {
+        let out = rollback(reply);
+        assert_eq!(out.status.code(), Some(6), "{}", text(&out));
+        assert!(text(&out).contains("OMP"), "{}", text(&out));
+        assert_eq!(snapshot(&hub), before);
+    }
+    let out = rollback("echo omp/19.1.1");
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(
+        std::fs::read_link(root(&hub).join("current")).unwrap(),
+        Path::new("versions").join(V1)
+    );
 }
 
 fn rollback_backups(hub: &TestHub) -> Vec<PathBuf> {

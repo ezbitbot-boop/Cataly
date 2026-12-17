@@ -16,10 +16,10 @@ const EVENT_COLUMNS: &str =
 
 // The states are disjoint. Merge the two ordered partial indexes with one page limit,
 // rather than walking past every settled destination in the primary key.
-const WAITING_DELIVERIES: &str = "SELECT event_id, destination, 0 AS uncertain, retry_done, attempted_ms \
+const WAITING_DELIVERIES: &str = "SELECT event_id, destination, 0 AS uncertain, retry_done, attempted_ms, NULL \
      FROM event_deliveries WHERE state = 'waiting' \
      UNION ALL \
-     SELECT event_id, destination, 1, retry_done, attempted_ms \
+     SELECT event_id, destination, 1, retry_done, attempted_ms, detail \
      FROM event_deliveries WHERE state = 'uncertain' AND retry_done = 0 \
      ORDER BY event_id, destination LIMIT ?1";
 
@@ -233,6 +233,7 @@ impl Reads {
                 uncertain: r.get(2)?,
                 retry_done: r.get(3)?,
                 attempted_ms: r.get(4)?,
+                proof: r.get(5)?,
             })
         })?
         .collect()

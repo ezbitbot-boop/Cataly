@@ -8,6 +8,19 @@
   unresponsive chat and review available repairs before applying them.
 - On Windows, checking whether Cataly is running no longer makes a restarting
   hub give up immediately when the check briefly holds a shared lock.
+- Setup waits for approval before saving a Discord token or enabling Message Content.
+  A preview or cancellation leaves those settings untouched.
+- Windows Setup can repair a missing or damaged executable of the same version.
+  It now distinguishes a working panel from a ready chat and stops waiting if installation
+  or recovery stalls.
+- Telegram replies stay in the right chat even when two chats use the same message number.
+  An old Discord approval cannot answer a replacement question.
+- After a restart, Cataly checks the original recipient before retrying an interrupted
+  Discord notification and resumes pending failure marks on work messages.
+- Reconnecting OMP keeps events in order. Repeated tool calls with the same ID no longer
+  run again after a long session, and progress text is not mistaken for a final answer.
+- A one-time job that falls due during a manual run records a skip. Cleaning up idle
+  worker connections no longer disconnects a worker that just took new work.
 
 ## 0.2.25 (2026-12-17)
 

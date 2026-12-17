@@ -125,6 +125,13 @@ fn a_busy_worker_applies_when_idle() {
     assert!(now["live"] == true && now["lost"].is_null(), "{now}");
     assert_eq!(list(&hub)[0]["update"]["result"], "pending");
 
+    // A repeated request joins the pending update without replacing the live connection.
+    let again = hub.cli(&["worker", "update", "box"]);
+    assert!(again.status.success(), "{again:?}");
+    assert_eq!(stdout(&again), stdout(&out));
+    assert_eq!(w.serve_pid(&hub_id), Some(serve));
+    assert_eq!(w.runs().len(), 1);
+
     lane(&hub, "close", &json!({ "key": "busy", "note": "done" })).unwrap();
     let workers = hub.until(WAIT, || {
         let workers = list(&hub);

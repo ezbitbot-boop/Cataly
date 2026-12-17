@@ -97,11 +97,7 @@ impl Relay for DiscordRelay {
     const LIVE_ONCE: bool = true;
 
     fn parts(&self, answer: &str) -> Result<Vec<text::SplitPart>, String> {
-        let answer = answer.trim();
-        text::check(answer, &self.checks)
-            .map_err(|e| format!("refused by the outgoing text checks: {e}"))?;
-        text::split_parts(&text::render_tables(answer), DISCORD_LIMIT)
-            .ok_or_else(|| "empty answer".into())
+        text::answer_parts(answer, &self.checks, DISCORD_LIMIT)
     }
 
     fn nonce(&self, room: &str, source: &str, index: usize) -> String {
@@ -1681,30 +1677,10 @@ impl<T: Runtime> Intake<T> {
     }
 
     async fn handle(self: &Arc<Self>, row: &QueueRow) -> Result<Step, String> {
-        // A live arrival still committing: the next round hands it off with its read time.
-        let Ok(read_at) = self.pipeline.core.read_at(&row.room, &row.message) else {
-            return Ok(Step::Deferred);
+        let (inbound, read_at) = match self.pipeline.prepare_inbound(row).await? {
+            std::ops::ControlFlow::Break(step) => return Ok(step),
+            std::ops::ControlFlow::Continue(ready) => ready,
         };
-        let inbound = match self.pipeline.relay.normalise(row) {
-            Ok(i) => i,
-            Err(fault) => {
-                log::warn(
-                    "owner message unreadable; skipped",
-                    &[("message", &row.message), ("fault", &fault)],
-                );
-                self.pipeline
-                    .core
-                    .finish(&row.room, &row.message, None)
-                    .await?;
-                return Ok(Step::Done);
-            }
-        };
-        if let Some(step) = self.pipeline.core.resume(row, &inbound, read_at).await? {
-            return Ok(step);
-        }
-        if let Some(step) = self.pipeline.superkit(row, &inbound).await? {
-            return Ok(step);
-        }
         // An answer to an open question goes there first (DISC-IN req. 40; DISC-OUT req. 71).
         if self.answer_by_text(row, &inbound).await {
             self.pipeline.core.taken(row).await?;

@@ -543,11 +543,12 @@ fn telegram_superkit_receipt_does_not_retry_a_permanent_refusal() {
     assert!(hub.stop().success());
 }
 
-#[test]
-fn telegram_superkit_receipt_ignores_another_chats_cached_answer_room() {
-    let tg = FakeTelegram::start();
+/// The refused tail that keeps the forum answer of [`pending_forum_answer`] pending.
+const FORUM_TAIL: &str = "Refuse this tail";
+
+fn pending_forum_answer(tg: &FakeTelegram) -> (TestHub, support::LeadBridge) {
     let mut hub = relay_hub(
-        Some(&tg),
+        Some(tg),
         None,
         "chats = [-100]\n\n[hub]\nlanguage = \"en\"\n",
     );
@@ -562,8 +563,8 @@ fn telegram_superkit_receipt_ignores_another_chats_cached_answer_room() {
     relay_delivered(&hub, "telegram", "-100:5", "101");
     let (mut lead, _) = support::LeadBridge::connect(&hub);
     // Confirm a part in General, then keep the rest of that lead answer pending so its explicit
-    // destination stays cached while the DM's command (same chat-local ID) is processed.
-    let tail = "Refuse this tail";
+    // destination stays cached while the DM (same chat-local ID) is processed.
+    let tail = FORUM_TAIL;
     tg.refuse_text(tail);
     let (said, error) = lead.tool(&json!({
         "op": "answer", "message": "telegram:-100:5/101", "room": "-100:1",
@@ -573,7 +574,76 @@ fn telegram_superkit_receipt_ignores_another_chats_cached_answer_room() {
     assert!(tg.calls("sendMessage").iter().any(|s| {
         s.body["chat_id"] == -100 && s.body["text"] == tail && s.body["message_thread_id"].is_null()
     }));
+    (hub, lead)
+}
 
+#[test]
+fn telegram_reply_ignores_another_chats_cached_answer_room() {
+    let tg = FakeTelegram::start();
+    let (mut hub, mut lead) = pending_forum_answer(&tg);
+    tg.push(
+        "message",
+        FakeTelegram::message(101, FakeTelegram::dm(), 7, "private question"),
+    );
+    relay_delivered(&hub, "telegram", "7", "101");
+    let (said, error) = lead.tool(&json!({
+        "op": "answer", "message": "telegram:7/101", "text": "private answer"
+    }));
+    assert!(!error && said.contains("posted as its reply"), "{said}");
+    let private: Vec<_> = tg
+        .calls("sendMessage")
+        .into_iter()
+        .filter(|s| s.body["text"] == "private answer")
+        .collect();
+    assert_eq!(private.len(), 1);
+    assert_eq!(private[0].body["chat_id"], 7);
+    assert_eq!(private[0].body["reply_parameters"]["message_id"], 101);
+    assert!(hub.stop().success());
+}
+
+/// DISC-OUT req. 28 holds per session across rooms: the forum answer's refused tail keeps the
+/// lead's later answer in the DM from being retried ahead of it. Two more tries of the tail mean
+/// at least one whole posting round passed after the DM answer was stored.
+#[test]
+fn a_stuck_answer_holds_the_same_sessions_later_answer_in_another_room() {
+    let tg = FakeTelegram::start();
+    let (mut hub, mut lead) = pending_forum_answer(&tg);
+    tg.push(
+        "message",
+        FakeTelegram::message(102, FakeTelegram::dm(), 7, "another room"),
+    );
+    relay_delivered(&hub, "telegram", "7", "102");
+    tg.script_send(400);
+    let (said, error) = lead.tool(&json!({
+        "op": "answer", "message": "telegram:7/102", "text": "later answer"
+    }));
+    assert!(!error && said.contains("retried by itself"), "{said}");
+    let sent = |f: &FakeTelegram, text: &str| {
+        f.calls("sendMessage")
+            .iter()
+            .filter(|s| s.body["text"] == text)
+            .count()
+    };
+    let tail_tries = sent(&tg, FORUM_TAIL);
+    tg.wait(WAIT, |f| {
+        (sent(f, FORUM_TAIL) >= tail_tries + 2).then_some(())
+    });
+    assert_eq!(sent(&tg, "later answer"), 1, "only the call's own try");
+    let answer: String = relay_db(&hub)
+        .query_row(
+            "SELECT answer FROM handoffs WHERE relay = 'telegram' AND room = '7' AND message = '102'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(answer, "posting");
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn telegram_superkit_receipt_ignores_another_chats_cached_answer_room() {
+    let tg = FakeTelegram::start();
+    let (mut hub, _lead) = pending_forum_answer(&tg);
     tg.push(
         "message",
         FakeTelegram::message(101, FakeTelegram::dm(), 7, "/superkit off"),
@@ -2407,6 +2477,99 @@ fn telegram_answer_room_distinguishes_bad_topics_from_refused_posts() {
         );
     }
     assert!(hub.stop().success());
+}
+
+#[test]
+fn telegram_retries_only_the_safe_suffix_after_an_uncertain_part() {
+    uncertain_suffix(false);
+}
+
+#[test]
+fn telegram_resumes_only_the_safe_suffix_after_restart() {
+    uncertain_suffix(true);
+}
+
+fn uncertain_suffix(restart: bool) {
+    let tg = FakeTelegram::start();
+    let mut hub = telegram_answer_hub(&tg, "");
+    let (mut lead, _) = support::LeadBridge::connect(&hub);
+    let lost = "x".repeat(4080);
+    let refused = "y".repeat(4080);
+    let suffix = "the last part must stay behind the refused part";
+    let call = json!({
+        "op": "answer", "message": "telegram:7/21",
+        "text": format!("{lost}\n\n{refused}\n\n{suffix}")
+    });
+    tg.script_send(500);
+    if restart {
+        tg.refuse_text(&refused);
+    } else {
+        tg.script_send(400);
+    }
+    let (said, error) = lead.tool(&call);
+    assert!(error && said.contains("uncertain"), "{said}");
+    let db = relay_db(&hub);
+    let answer = || {
+        db.query_row(
+            "SELECT answer FROM handoffs WHERE relay = 'telegram' AND room = '7' AND message = '21'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    let recovered = if restart {
+        assert_eq!(answer(), "posting");
+        let (said, error) = lead.tool(&call);
+        assert!(error && said.contains("check the room"), "{said}");
+        let (said, error) = lead.tool(&json!({
+            "op": "answer", "message": "telegram:7/21", "text": "cannot jump ahead"
+        }));
+        assert!(error && said.contains("still being posted"), "{said}");
+        assert!(hub.stop().success());
+        // The same bot accepts the suffix again after the outage.
+        let recovered = FakeTelegram::start();
+        let config = std::fs::read_to_string(hub.config_path()).unwrap();
+        hub.write_config(&config.replace(&tg.base(), &recovered.base()));
+        hub.start();
+        ready(&hub, &["telegram"]);
+        Some(recovered)
+    } else {
+        None
+    };
+    hub.until(WAIT, || (answer() == "abandoned").then_some(()));
+    let counts = status(&hub, "telegram")["counts"].clone();
+    assert_eq!(counts["owed_open"], 1);
+    assert_eq!(counts["owed_settled"], 0);
+    assert!(hub.stop().success());
+
+    let answer_parts = |bot: &FakeTelegram| -> Vec<fake_tg::Seen> {
+        bot.calls("sendMessage")
+            .into_iter()
+            .filter(|s| {
+                let text = &s.body["text"];
+                *text == lost || *text == refused || *text == suffix
+            })
+            .collect()
+    };
+    let mut sends = answer_parts(&tg);
+    if let Some(recovered) = &recovered {
+        let resumed = answer_parts(recovered);
+        assert_eq!(resumed.len(), 2);
+        sends.extend(resumed);
+    }
+    assert!(sends.len() >= 4, "{sends:?}");
+    assert_eq!(sends[0].body["text"], lost);
+    assert!(
+        sends[1..sends.len() - 1]
+            .iter()
+            .all(|s| s.body["text"] == refused)
+    );
+    assert_eq!(sends.last().unwrap().body["text"], suffix);
+    for bot in std::iter::once(&tg).chain(recovered.as_ref()) {
+        assert!(bot.calls("setMessageReaction").iter().all(|s| {
+            s.body["message_id"] != 21 || s.body["reaction"][0]["emoji"] == "\u{270D}"
+        }));
+    }
 }
 
 /// Telegram enforces no nonce, so an `answer` whose send ended uncertain is never posted again: not

@@ -10,6 +10,7 @@ use std::sync::Mutex as StdMutex;
 use super::*;
 use crate::config::session::MemoryBackend;
 use crate::host::testing::spec;
+use crate::host::{DialogOpening, MESSAGE_CUT, TEXT_MAX, Timing};
 
 type Seen = Arc<StdMutex<Vec<Value>>>;
 
@@ -735,6 +736,59 @@ async fn approvals_block_and_are_never_answered_but_mirrored_forms_are() {
     assert_eq!(session.snapshot().dialogs, Vec::<Dialog>::new());
 }
 
+#[tokio::test]
+async fn a_late_form_reply_does_not_close_an_identical_replacement() {
+    let (port, attached) = port();
+    let form = json!({"call":"f1", "input":{"questions":[
+        {"id":"q", "question":"Color?", "options":[{"label":"Red"}, {"label":"Blue"}]}
+    ]}});
+    let bridge = Arc::downgrade(&port);
+    let replacement = form.clone();
+    let (seen, tx) = fake_bridge(&port, move |cmd| {
+        if cmd["answer"]["answers"][0]["selectedOptions"][0] == "Red" {
+            let bridge = bridge.upgrade().unwrap();
+            bridge.event(&json!({"kind":"form_closed", "call":"f1"}));
+            bridge.form(&replacement);
+        }
+        json!({})
+    });
+    port.attach(&hello("s1", 42), "k1", tx, false).unwrap();
+    attached.await.unwrap();
+    port.bind(&spec("t1", None)).await.unwrap();
+    let session = Session {
+        port,
+        links: Arc::default(),
+    };
+    session.port.form(&form);
+    let first = session.snapshot();
+    let old = DialogOpening::new(first.view, "s1", &first.dialogs[0]);
+    let answer = |color| json!({"answers":[{"id":"q", "selectedOptions":[color]}]});
+    session.answer_at(&old, &answer("Red")).await.unwrap();
+    let second = session.snapshot();
+    assert_eq!(second.status, Status::Blocked);
+    assert_ne!(second.dialogs[0].opened, first.dialogs[0].opened);
+    assert!(session.answer_at(&old, &answer("Red")).await.is_err());
+    session.answer("s1", "f1", &answer("Blue")).await.unwrap();
+    assert_eq!(session.snapshot().status, Status::Idle);
+    assert_eq!(seen.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn terminal_narration_remains_visible_but_is_not_a_turn_answer() {
+    let (session, _) = bound(|_| json!({})).await;
+    let mut events = session.subscribe();
+    session
+        .port
+        .event(&json!({"kind":"message_end", "role":"assistant",
+        "text":"checking", "final_answer":false}));
+    let (_, event) = events.try_recv().unwrap();
+    assert!(matches!(
+        event,
+        SessionEvent::Message { final_answer: false, text, .. } if text == "checking"
+    ));
+    assert_eq!(session.snapshot().recent.last().unwrap().text, "checking");
+}
+
 /// A terminal session's words are masked whole before they are clipped: a private key whose header
 /// lies before the clip never reaches the kept words.
 #[tokio::test]
@@ -750,9 +804,13 @@ async fn a_clipped_terminal_message_never_keeps_a_key_body() {
         .port
         .event(&json!({ "kind": "message_end", "role": "assistant", "text": text }));
     let (_, said) = events.recv().await.unwrap();
-    let SessionEvent::Message { text, .. } = said else {
+    let SessionEvent::Message {
+        text, final_answer, ..
+    } = said
+    else {
         panic!("{said:?}");
     };
+    assert!(final_answer, "an older bridge has no final_answer field");
     assert_eq!(text, "here:\n[masked]\ndone");
 }
 

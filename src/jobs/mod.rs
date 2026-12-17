@@ -86,6 +86,8 @@ impl From<StoreError> for JobsError {
 pub(crate) enum Command {
     /// A job row changed outside the scheduler (hold, resume); re-read it.
     Refresh(String),
+    /// A scheduled one-shot no longer needs its in-memory reservation.
+    OnceFinished(String),
     /// A live condition run finished; schedule its next probe.
     Finished {
         name: String,
@@ -119,6 +121,18 @@ pub(crate) struct Ctx {
     route_wake: Arc<Notify>,
     /// The ops room: the panel and its alerts.
     pub(crate) ops: ops::Ops,
+}
+
+/// Owns exclusive execution permission without keeping the registry locked.
+struct RunClaim {
+    ctx: Arc<Ctx>,
+    job: Arc<Job>,
+}
+
+impl Drop for RunClaim {
+    fn drop(&mut self) {
+        self.ctx.release(&self.job.name);
+    }
 }
 
 /// Where the engine keeps and finds its files.
@@ -211,12 +225,17 @@ impl Ctx {
         Ok(rest)
     }
 
-    /// Marks a job as running; `false` when a run of it is already in progress (runs never overlap).
-    fn claim(&self, name: &str) -> bool {
-        self.running
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(name.to_string())
+    /// Claims the job for one run, or returns `None` if a run is already in progress.
+    fn claim(self: &Arc<Self>, job: &Arc<Job>) -> Option<RunClaim> {
+        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        if running.contains(&job.name) {
+            return None;
+        }
+        running.insert(job.name.clone());
+        Some(RunClaim {
+            ctx: Arc::clone(self),
+            job: Arc::clone(job),
+        })
     }
 
     fn release(&self, name: &str) {
@@ -376,12 +395,10 @@ impl Jobs {
         if *self.ctx.shutdown.borrow() {
             return Err(JobsError::Stopped);
         }
-        if !self.ctx.claim(name) {
+        let Some(claim) = self.ctx.claim(&job) else {
             return Err(JobsError::Busy(name.into()));
-        }
-        let result = perform(&self.ctx, &job, None, true, false).await;
-        self.ctx.release(name);
-        result
+        };
+        perform(&claim.ctx, &claim.job, None, true, false).await
     }
 
     /// Puts a job on hold (`job disable`).

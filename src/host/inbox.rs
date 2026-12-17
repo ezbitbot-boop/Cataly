@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use super::{Control, DeliverOutcome, Delivery, Snapshot, Status, Timing, Workflow};
+use super::{Control, DeliverOutcome, Delivery, Snapshot, Status, TEXT_MAX, Timing, Workflow};
 use crate::omp::transcript::{self, Found};
 use crate::store::host::{
     Admit, Admitted, DeliveryRow, HANDOFF_PREFIX, HostDone, HostWrite, IN_DOUBT_NOTICE,
@@ -63,8 +63,6 @@ const NOTICE_LISTED: u32 = 20;
 const PREVIEW_READ: u32 = 61;
 /// Identity prefix of notes that may reach a quota-blocked lead.
 pub(crate) const QUOTA_PREFIX: &str = "quota-blocked:";
-/// Largest delivered text, including its envelope.
-const TEXT_MAX: usize = 256 * 1024;
 /// A delivery ID as wide as every real one: random and early-wake IDs are 16 hex digits.
 const ID_WIDTH: &str = "0000000000000000";
 // This sender is created only by the trusted lane dispatcher. Relay text is always below
@@ -1503,6 +1501,7 @@ mod tests {
             role: role.into(),
             text: "hi".into(),
             truncated: false,
+            final_answer: false,
             assistant: None,
         };
         let quiet = Duration::from_secs(60);

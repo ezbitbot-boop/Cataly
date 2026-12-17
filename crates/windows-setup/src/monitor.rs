@@ -23,7 +23,7 @@ pub(super) struct Monitor {
     pub(super) prepared: bool,
     pub(super) completed: bool,
     stage: Option<Progress>,
-    since: Instant,
+    pub(super) since: Instant,
     last: Instant,
     seconds: Option<u64>,
 }
@@ -101,11 +101,17 @@ impl Monitor {
     pub(super) fn bind(&self, wizard: &super::Rc<super::RefCell<Wizard>>) {
         self.again.on().bn_clicked({
             let wizard = wizard.clone();
-            move || wizard.borrow_mut().check(false)
+            move || {
+                let mut wizard = wizard.borrow_mut();
+                if matches!(wizard.stage, Stage::Report(_)) {
+                    wizard.check(false)?;
+                }
+                Ok(())
+            }
         });
         self.configure.on().bn_clicked({
             let wizard = wizard.clone();
-            move || wizard.borrow_mut().connect()
+            move || wizard.borrow_mut().offer_connection()
         });
     }
 }
@@ -295,8 +301,8 @@ impl Wizard {
             Action::Recheck => (
                 tr("Connection options", "연결 관리"),
                 tr(
-                    "Check again without changing anything, or review your AI and Discord settings.",
-                    "다시 검사는 설정을 바꾸지 않아요. 계정이나 Discord 서버를 바꾸려면\n‘연결 설정’을 선택하세요.",
+                    "Check again without changes. Use Connection setup to review Discord,\nAI or Windows sign-in startup.",
+                    "다시 검사는 설정을 바꾸지 않아요. AI 계정, Discord 서버, Windows 로그인 시\n자동 실행은 ‘연결 설정’에서 확인하세요.",
                 ),
             ),
         };

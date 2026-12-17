@@ -36,6 +36,9 @@ const OWED_OUTSTANDING: &str = "o.settled_ms IS NULL";
 /// A request's done mark is recorded as a read mark under the request's message with this suffix,
 /// which no platform's message ID carries (MSG-04).
 const DONE_MARK: &str = ":done";
+/// Pending terminal-error reactions use a reserved room prefix, never a Discord snowflake.
+/// This keeps the poll an indexed range read, independent of the week's ordinary marks.
+const FAILED_ROOM: &str = "#failed:";
 
 /// The read-mark key of the done mark of the request `message`.
 pub(crate) fn done_mark(message: &str) -> String {
@@ -342,7 +345,14 @@ pub(crate) enum RelayWrite {
         handle: String,
         inputs: Vec<String>,
     },
-    /// The answer of a hand-off: `abandoned`, `posted` (a follow-up answered a request let go), or
+    /// The warning was tried (or superseded). Never change the hand-off on acknowledgment.
+    FailedMarkTried {
+        relay: String,
+        room: String,
+        message: String,
+    },
+    /// The answer of a hand-off: `abandoned` (its uncertain part dropped; it stays `posting` while
+    /// a part never tried is pending), `posted` (a follow-up answered a request let go), or
     /// `dropped` with its pending parts discarded.
     Answer {
         relay: String,
@@ -562,7 +572,10 @@ fn bind(
         )
         .optional()?;
     match found {
-        Some((a, o)) if a == account && o == owner => Ok(RelayDone::Bound(None)),
+        Some((a, o)) if a == account && o == owner => {
+            resume_suffixes(tx, relay, now)?;
+            Ok(RelayDone::Bound(None))
+        }
         Some(other) => Ok(RelayDone::Bound(Some(other))),
         None => {
             tx.execute(
@@ -572,6 +585,34 @@ fn bind(
             Ok(RelayDone::Bound(None))
         }
     }
+}
+
+/// At intake start: earlier hubs could abandon a whole answer after dropping one uncertain part,
+/// stranding its never-tried suffix. Resume that suffix in order; drop it (never sent) once a
+/// replacement final superseded it or its hand-off is no longer answerable, so no row is left
+/// pending forever. The uncertain part itself stays dropped.
+fn resume_suffixes(tx: &Transaction<'_>, relay: &str, now: i64) -> rusqlite::Result<()> {
+    tx.execute(
+        "UPDATE outbox_parts AS p SET state = 'dropped', updated_ms = ?2 \
+         WHERE p.relay = ?1 AND p.state = 'pending' AND instr(p.source, '~') = 0 \
+         AND EXISTS (SELECT 1 FROM outbox_parts u WHERE u.relay = p.relay AND u.room = p.room \
+                     AND u.source = p.source AND u.idx < p.idx AND u.state = 'dropped' AND u.uncertain = 1) \
+         AND (NOT EXISTS (SELECT 1 FROM handoffs h WHERE h.relay = p.relay AND h.room = p.room \
+                          AND h.message = p.source AND h.answer IN ('posting', 'abandoned')) \
+              OR EXISTS (SELECT 1 FROM outbox_parts f WHERE f.relay = p.relay AND f.room = p.room \
+                         AND f.source BETWEEN p.source || ?3 AND p.source || ?3 || '~'))",
+        params![relay, now, FINAL_SUFFIX],
+    )?;
+    tx.execute(
+        "UPDATE handoffs AS h SET answer = 'posting', updated_ms = ?2 \
+         WHERE h.relay = ?1 AND h.answer = 'abandoned' AND h.state IN ('handed', 'delivered', 'in_doubt') \
+         AND EXISTS (SELECT 1 FROM outbox_parts p WHERE p.relay = h.relay AND p.room = h.room \
+                     AND p.source = h.message AND p.state = 'pending') \
+         AND EXISTS (SELECT 1 FROM outbox_parts u WHERE u.relay = h.relay AND u.room = h.room \
+                     AND u.source = h.message AND u.state = 'dropped' AND u.uncertain = 1)",
+        params![relay, now],
+    )
+    .map(drop)
 }
 
 fn reset(tx: &Transaction<'_>, relay: &str) -> rusqlite::Result<()> {
@@ -727,6 +768,17 @@ pub(super) fn write(
             handle,
             inputs,
         } => failed_turn(tx, relay, room, target, handle, inputs, now),
+        RelayWrite::FailedMarkTried {
+            relay,
+            room,
+            message,
+        } => {
+            tx.execute(
+                "DELETE FROM read_marks WHERE relay = ?1 AND room = ?2 || ?3 AND message = ?4",
+                params![relay, FAILED_ROOM, room, message],
+            )?;
+            Ok(RelayDone::Done)
+        }
         RelayWrite::Answer { .. } | RelayWrite::Question { .. } | RelayWrite::Continue { .. } => {
             write_marks(tx, change, now)
         }
@@ -1363,7 +1415,13 @@ fn failed_turn(
         .query_map(params![relay, room, target, handle, batches, now], |r| {
             r.get(0)
         })?
-        .collect::<rusqlite::Result<_>>()?;
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    for message in &messages {
+        tx.execute(
+            "INSERT INTO read_marks (relay, room, message, at_ms) VALUES (?1, ?2 || ?3, ?4, ?5)",
+            params![relay, FAILED_ROOM, room, message, now],
+        )?;
+    }
     Ok(RelayDone::FailedMessages(messages))
 }
 
@@ -1375,10 +1433,6 @@ fn write_marks(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite:
             message,
             answer,
         } => {
-            tx.execute(
-                "UPDATE handoffs SET answer = ?4, updated_ms = ?5 WHERE relay = ?1 AND room = ?2 AND message = ?3",
-                params![relay, room, message, answer, now],
-            )?;
             if answer == "abandoned" {
                 tx.execute(
                     "UPDATE outbox_parts SET state = 'dropped', retry_done = 1, updated_ms = ?4 \
@@ -1393,6 +1447,15 @@ fn write_marks(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite:
                     params![relay, room, message, now],
                 )?;
             }
+            // An unsafe part is terminal, not its suffix. Keep the delivery in the
+            // ordered posting queue until no part is pending. PartDone preserves doubt.
+            tx.execute(
+                "UPDATE handoffs SET answer = CASE WHEN ?4 = 'abandoned' AND EXISTS (\
+                   SELECT 1 FROM outbox_parts WHERE relay = ?1 AND room = ?2 AND source = ?3 \
+                   AND state = 'pending') THEN 'posting' ELSE ?4 END, updated_ms = ?5 \
+                 WHERE relay = ?1 AND room = ?2 AND message = ?3",
+                params![relay, room, message, answer, now],
+            )?;
             // A joined request settles with the confirmed combined reply.
             if answer == "posted" {
                 end_progress(tx, relay, room, message, now)?;
@@ -2052,6 +2115,33 @@ impl Reads {
         )
     }
 
+    /// Only `FailedTurn` creates these markers. Ordinary abandoned answers owe no warning.
+    pub(crate) fn failed_marks(&self, relay: &str) -> rusqlite::Result<Vec<(String, String)>> {
+        let mut stmt = self.0.prepare_cached(
+            "SELECT substr(room, length(?2) + 1), message FROM read_marks \
+             WHERE relay = ?1 AND room BETWEEN ?2 AND ?2 || '~' ORDER BY at_ms, room, message",
+        )?;
+        stmt.query_map(params![relay, FAILED_ROOM], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect()
+    }
+
+    /// Recheck just before the reaction: a newer answer, deletion or reset wins.
+    pub(crate) fn failure_current(
+        &self,
+        relay: &str,
+        room: &str,
+        message: &str,
+    ) -> rusqlite::Result<bool> {
+        self.0.query_row(
+            "SELECT EXISTS (SELECT 1 FROM handoffs WHERE relay = ?1 AND room = ?2 AND message = ?3 \
+             AND answer = 'abandoned' AND state IN ('handed', 'delivered') \
+             AND EXISTS (SELECT 1 FROM read_marks WHERE relay = ?1 AND room = ?4 || ?2 AND message = ?3) \
+             AND NOT EXISTS (SELECT 1 FROM read_marks WHERE relay = ?1 AND room = ?2 AND message = ?3 || ?5))",
+            params![relay, room, message, FAILED_ROOM, DONE_MARK],
+            |r| r.get(0),
+        )
+    }
+
     /// Hand-offs whose answer was posted since `since_ms` and whose done mark is not recorded. The
     /// answer is posted once its own parts are, whatever later turn still waits to follow it.
     pub(crate) fn done_owed(
@@ -2180,6 +2270,7 @@ mod tests {
                 ("3", "waiting", "earlier", "a"),
                 ("4", "waiting", "current", "b"),
                 ("5", "dropped", "current", "a"),
+                ("6", "abandoned", "current", "a"),
             ] {
                 tx.execute(
                     "INSERT INTO inbox (target,sender,text,urgent,owner,state,delivery_id,created_ms,updated_ms) \
@@ -2217,6 +2308,41 @@ mod tests {
             store.relay(claim).await.unwrap(),
             RelayDone::FailedMessages(vec![])
         );
+        let marks = |r: &Reads| r.failed_marks("discord");
+        assert_eq!(
+            store.read(marks).await.unwrap(),
+            [("thread".to_string(), "1".to_string())]
+        );
+        let current = |r: &Reads| r.failure_current("discord", "thread", "1");
+        assert!(store.read(current).await.unwrap());
+        store
+            .relay(RelayWrite::Answer {
+                relay: "discord".into(),
+                room: "thread".into(),
+                message: "1".into(),
+                answer: "posted".into(),
+            })
+            .await
+            .unwrap();
+        assert!(!store.read(current).await.unwrap());
+        store
+            .relay(RelayWrite::FailedMarkTried {
+                relay: "discord".into(),
+                room: "thread".into(),
+                message: "1".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            store.read(marks).await.unwrap(),
+            Vec::<(String, String)>::new()
+        );
+        let h = store
+            .read(|r| r.handoff("discord", "thread", "1"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(h.answer, "posted");
     }
 
     #[tokio::test]
@@ -2417,6 +2543,46 @@ mod tests {
         let refused = store.read(|r| r.parts("discord", "c", "12")).await.unwrap();
         assert!(!refused[0].uncertain && !refused[0].retry_done);
         assert_eq!(refused[0].attempted_ms, None);
+    }
+
+    #[tokio::test]
+    async fn a_rebind_recovers_only_unsuperseded_uncertain_answer_tails() {
+        let (store, _writer, dir) = open_temp("relay-stranded-suffix");
+        let db = rusqlite::Connection::open(dir.join("cataly.db")).unwrap();
+        db.execute_batch(
+            "INSERT INTO bindings VALUES ('telegram', 'bot', 'owner', 1);
+             INSERT INTO handoffs (relay,room,message,seq,target,request_id,digest,state,answer,created_ms,updated_ms)
+             VALUES ('telegram','7','1',1,'lead','a','d','delivered','abandoned',1,1),
+                    ('telegram','8','1',1,'lead','b','d','delivered','abandoned',1,1);
+             INSERT INTO outbox_parts (relay,room,source,idx,text,nonce,state,uncertain,created_ms,updated_ms)
+             VALUES ('telegram','7','1',0,'lost','a','dropped',1,1,1),
+                    ('telegram','7','1',1,'retry','b','pending',0,1,1),
+                    ('telegram','8','1',0,'lost','c','dropped',1,1,1),
+                    ('telegram','8','1',1,'obsolete','d','pending',0,1,1),
+                    ('telegram','8','1~final~abc',0,'new','e','pending',0,1,1);",
+        )
+        .unwrap();
+        store
+            .relay(RelayWrite::Bind {
+                relay: "telegram".into(),
+                account: "bot".into(),
+                owner: "owner".into(),
+            })
+            .await
+            .unwrap();
+        store
+            .read(|r| {
+                let posting = r.answers_posting("telegram")?;
+                assert!(matches!(&posting[..], [h] if h.room == "7" && h.message == "1"));
+                let parts = r.parts("telegram", "7", "1")?;
+                assert!(parts[0].uncertain && parts[0].state == "dropped");
+                assert_eq!(parts[1].state, "pending");
+                assert_eq!(r.parts("telegram", "8", "1")?[1].state, "dropped");
+                assert_eq!(r.parts("telegram", "8", "1~final~abc")?[0].state, "pending");
+                Ok(())
+            })
+            .await
+            .unwrap();
     }
 
     /// A seen reaction cannot settle an answer while any original part is still pending.

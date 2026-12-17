@@ -40,8 +40,6 @@ const STOP_WAIT: Duration = Duration::from_mins(1);
 const END_MARGIN: Duration = Duration::from_secs(15);
 /// The new hub must answer with its version within this time.
 const START_WAIT: Duration = Duration::from_secs(30);
-/// `omp --version`: 5 s (IR req. 25).
-const OMP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Migration 0022 raises the reader floor to this only while recovery is pending.
 const MODEL_RECOVERY_READER: i64 = 22;
 /// Released binaries without `store_reader`, verified from their migration registries.
@@ -256,48 +254,35 @@ fn workers_update(paths: &Paths, say: Say) -> String {
     }
 }
 
-/// `omp --version` as `(a, b, c)`, or `None` when OMP is absent or says nothing usable.
-async fn omp_version(paths: &Paths) -> Option<(u64, u64, u64)> {
-    use crate::sys::command::{KILL_GRACE, Output, Spec};
-    // Setup can pin a compatible private OMP while an older one remains on PATH.
-    let program = loaded(paths).map_or_else(|| "omp".to_string(), |cfg| cfg.omp.path);
-    let argv = [program, "--version".to_string()];
-    let done = crate::sys::command::run(&Spec {
-        argv: &argv,
-        cwd: None,
-        env: &[],
-        timeout: OMP_TIMEOUT,
-        kill_grace: KILL_GRACE,
-        output_cap: 4096,
-        output: Output::Capture,
-    })
-    .await
-    .ok()?;
-    let v = crate::omp::Version::parse_output(&String::from_utf8_lossy(&done.stdout))?;
-    Some((v.0, v.1, v.2))
-}
-
-/// IR req. 25: a first install warns; an update or rollback is held while OMP is too old.
+/// IR req. 25: absent OMP only warns. A present but incompatible or unverifiable
+/// executable holds a switch; only a first install may proceed with a warning.
 async fn omp_gate(paths: &Paths, minimum: &str, first: bool, say: Say) -> Result<(), Outcome> {
     let Some(min) = Version::parse(minimum) else {
         return Ok(());
     };
-    match omp_version(paths).await {
-        None => {
-            out::line(&say.warning(&say.omp_missing()));
-            Ok(())
-        }
-        Some(found) if found < min.core => {
-            let (a, b, c) = found;
-            let why = say.omp_too_old(&format!("{a}.{b}.{c}"), minimum);
-            if first {
-                out::line(&say.warning(&why));
-                Ok(())
-            } else {
-                Err(Outcome::Held(why))
-            }
-        }
-        Some(_) => Ok(()),
+    let cfg = loaded(paths);
+    let path = crate::omp::resolve(cfg.as_ref().map_or("omp", |cfg| cfg.omp.path.as_str()));
+    let Some(path) = path else {
+        out::line(&say.warning(&say.omp_missing()));
+        return Ok(());
+    };
+    let why = match crate::omp::probe::version(&path).await {
+        Ok(v) if (v.0, v.1, v.2) >= min.core => return Ok(()),
+        Ok(v) => say.omp_too_old(&v.to_string(), minimum),
+        Err(_) => match say.0 {
+            Language::Korean => format!(
+                "설정된 OMP 버전을 확인하지 못했습니다. `cataly setup --omp <path>`로 {minimum} 이상을 선택하세요."
+            ),
+            Language::English => format!(
+                "Could not verify the configured OMP; select OMP {minimum} or newer with `cataly setup --omp <path>`."
+            ),
+        },
+    };
+    if first {
+        out::line(&say.warning(&why));
+        Ok(())
+    } else {
+        Err(Outcome::Held(why))
     }
 }
 
@@ -387,7 +372,7 @@ async fn from_folder(
         Err(e) => return Outcome::Held(say.nothing_changed(&e)),
     };
     #[cfg(windows)]
-    match layout_ops::repair_current(l, &staged.record) {
+    match layout_ops::repair_current(l, &staged) {
         Ok(Some(backup)) => out::line(&format!(
             "Saved the old `current` folder at {}",
             backup.display()

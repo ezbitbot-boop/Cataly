@@ -17,40 +17,27 @@
 use std::collections::{HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
-use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::HeaderValue;
-use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
-use super::{Endpoint, Link, LinkEvent, Out, RealtimeLink};
+use super::{Endpoint, HANDSHAKE, Link, LinkEvent, Out, RealtimeLink, Socket, WRITE, open_socket};
 use crate::audio::samples;
-use crate::host::{Io, VoiceHost};
+use crate::host::VoiceHost;
 use crate::text::short;
 
 /// Path of the Gemini Live endpoint (API version `v1beta`).
 pub const GEMINI_PATH: &str =
     "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
-/// Handshake deadline after the connection is open; for a resumed connection, until its
-/// `setupComplete`.
-const HANDSHAKE: Duration = Duration::from_secs(10);
-/// One write may take this long.
-const WRITE: Duration = Duration::from_secs(5);
-/// Largest provider message.
-const FRAME_MAX: usize = 16 * 1024 * 1024;
 /// The input audio format: what the call sends every provider.
 const INPUT_MIME: &str = "audio/pcm;rate=24000";
 /// Messages held while a resumed connection is set up: more than the handshake deadline's worth
 /// of paced input audio.
 const HELD_MAX: usize = 1024;
 
-type Socket = WebSocketStream<Box<dyn Io>>;
 /// A resumed connection once set up, with any usage its `setupComplete` carried.
 type Resuming = Pin<Box<dyn Future<Output = Result<(Socket, Option<Value>), String>> + Send>>;
 
@@ -133,36 +120,16 @@ async fn connect<H: VoiceHost>(
     key: &str,
     setup: &Value,
 ) -> Result<Socket, String> {
-    let io = host
-        .connect(endpoint.tls, &endpoint.host, endpoint.port)
-        .await?;
-    let scheme = if endpoint.tls { "wss" } else { "ws" };
-    let url = format!(
-        "{scheme}://{}:{}{GEMINI_PATH}",
-        endpoint.host, endpoint.port
-    );
-    let mut request = url
-        .into_client_request()
-        .map_err(|e| format!("bad realtime URL: {e}"))?;
-    let key = HeaderValue::from_str(key)
-        .map_err(|_| "the key holds characters a header cannot carry".to_string())?;
-    request.headers_mut().insert("x-goog-api-key", key);
-    let config = WebSocketConfig::default()
-        .max_message_size(Some(FRAME_MAX))
-        .max_frame_size(Some(FRAME_MAX));
-    let (mut ws, _) = timeout(
-        HANDSHAKE,
-        tokio_tungstenite::client_async_with_config(request, io, Some(config)),
+    let first = json!({"setup": setup});
+    open_socket(
+        host,
+        endpoint,
+        GEMINI_PATH,
+        ("x-goog-api-key", key),
+        &first,
+        "setup",
     )
     .await
-    .map_err(|_| "realtime handshake timed out".to_string())?
-    .map_err(|e| format!("realtime handshake failed: {}", short(&e.to_string())))?;
-    let first = json!({"setup": setup});
-    timeout(WRITE, ws.send(Message::text(first.to_string())))
-        .await
-        .map_err(|_| "setup write timed out".to_string())?
-        .map_err(|e| format!("setup write failed: {e}"))?;
-    Ok(ws)
 }
 
 /// A frame as the link reads it.

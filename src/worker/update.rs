@@ -11,7 +11,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
-use super::{Link, State, Workers};
+use super::{Admission, Link, Release, SWEEP, State, Workers};
 use crate::config::Language;
 use crate::sys::command::Finished;
 use crate::sys::now_ms;
@@ -161,7 +161,7 @@ impl Workers {
                 updating.insert(name.to_string(), rx.clone());
                 let (workers, name, tag) = (Arc::clone(self), name.to_string(), tag.to_string());
                 tokio::spawn(async move {
-                    let outcome = workers.update_once(&name, &tag).await;
+                    let outcome = workers.update_once(&name, &tag, &tx).await;
                     crate::log::info(
                         "worker update",
                         &[
@@ -169,7 +169,13 @@ impl Workers {
                             ("result", &outcome.text(Language::English)),
                         ],
                     );
-                    let update = workers.keep(&name, outcome).await;
+                    // Pending was stored at installation. A new connection could already
+                    // have settled it; never write the old pending result over that.
+                    let update = if matches!(outcome, Outcome::Pending { .. }) {
+                        workers.last(&name)
+                    } else {
+                        workers.keep(&name, outcome).await
+                    };
                     let _ = tx.send(Some(update));
                     workers
                         .updating
@@ -192,8 +198,13 @@ impl Workers {
         }
     }
 
-    /// Connects, compares, installs and applies; the result is not stored yet.
-    async fn update_once(self: &Arc<Self>, name: &str, tag: &str) -> Outcome {
+    /// Connects, compares, installs and applies, recording a pending install before reconnecting.
+    async fn update_once(
+        self: &Arc<Self>,
+        name: &str,
+        tag: &str,
+        tx: &watch::Sender<Option<Update>>,
+    ) -> Outcome {
         let hub = release::VERSION;
         let link = match self.connect(name).await {
             Ok(link) => link,
@@ -223,8 +234,7 @@ impl Workers {
             )
             .await;
         }
-        drop(link);
-        self.apply(name).await
+        self.apply(&link, tx).await
     }
 
     /// The result for a worker the hub could not connect to: an installed update still waits for
@@ -246,17 +256,56 @@ impl Workers {
         Outcome::Offline { reason }
     }
 
-    /// Applies an installed update by reconnecting a worker with nothing running; a busy one
-    /// keeps its connection, and the update applies once it is idle.
-    async fn apply(self: &Arc<Self>, name: &str) -> Outcome {
+    /// Keep a single owner of the installed update through the idle wait. Callers can
+    /// already see `Pending` while this task waits to reconnect the original link.
+    async fn apply(
+        self: &Arc<Self>,
+        link: &Arc<Link>,
+        tx: &watch::Sender<Option<Update>>,
+    ) -> Outcome {
+        let name = &link.name;
         let Some((from, to)) = self.pending(name) else {
-            return self.last(name);
+            return self.last(name).outcome;
         };
-        if self.busy(name).await.is_some() {
-            self.await_idle(name);
+        loop {
+            let quiet = link.quiet.notified();
+            tokio::pin!(quiet);
+            quiet.as_mut().enable();
+            if link.mux.is_closed() || !self.links().get(name).is_some_and(|l| Arc::ptr_eq(l, link))
+            {
+                break;
+            }
+            let (why, durable) = if let Some(mark) = link.idle_mark(Duration::ZERO) {
+                let Some(why) = self.held(name).await else {
+                    if self.release(link, Release::Unused(mark)).await {
+                        break;
+                    }
+                    // Reused, replaced, or closed during the journal check. A hand-out
+                    // alone has no matching quiet notification: take a fresh snapshot.
+                    continue;
+                };
+                (why, true)
+            } else {
+                ("a work session or operation is in flight".into(), false)
+            };
+            if tx.borrow().is_none() {
+                crate::log::info(
+                    "worker update applies when the worker is idle",
+                    &[("worker", name), ("busy", &why)],
+                );
+                tx.send_replace(Some(self.last(name)));
+            }
+            tokio::select! {
+                () = quiet => {}
+                () = link.mux.closed() => break,
+                // Lost lanes and journals can clear without a request on this link.
+                () = tokio::time::sleep(SWEEP), if durable => {}
+            }
+        }
+        // An explicit disconnect (notably `worker remove`) must not be undone by this waiter.
+        if link.activity().admission == Admission::Disconnected {
             return Outcome::Pending { from, to };
         }
-        self.disconnect(name).await;
         match self.connect(name).await {
             Ok(link) => {
                 applied(&from, &to, &link.hello.version).unwrap_or_else(|| Outcome::Failed {
@@ -271,18 +320,8 @@ impl Workers {
         }
     }
 
-    /// Why `name` is not idle: a lane or an operation on its connection, a lost lane that waits
-    /// for it, or an attempt on it whose end the hub has no proof of. `None` when it is idle.
-    async fn busy(&self, name: &str) -> Option<String> {
-        if let Some(link) = self.live(name) {
-            let lanes = link.lanes.load(std::sync::atomic::Ordering::Acquire);
-            if lanes > 0 {
-                return Some(format!("{lanes} work sessions run on it"));
-            }
-            if link.pending.load(std::sync::atomic::Ordering::Acquire) > 0 {
-                return Some("an operation on it is in flight".into());
-            }
-        }
+    /// A lost lane or a journal whose attempt has no proven end also prevents a reconnect.
+    async fn held(&self, name: &str) -> Option<String> {
         let rows = match self.store.read(|r| r.lanes(true)).await {
             Ok(rows) => rows,
             Err(e) => return Some(format!("its work sessions cannot be read: {e}")),
@@ -302,54 +341,6 @@ impl Workers {
             Ok(n) => Some(format!("{n} attempts on it have no proven end")),
             Err(e) => Some(format!("its attempt journals cannot be read: {e}")),
         }
-    }
-
-    /// Waits, without a timer, for a busy worker with an installed update to be idle: each lane or
-    /// operation that ends on its connection checks again; a connection that closes (idle, lost,
-    /// or the hub stopping) is replaced by one that runs the installed binary, or by the next
-    /// connection when the worker does not answer.
-    fn await_idle(self: &Arc<Self>, name: &str) {
-        let first = self
-            .awaiting
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(name.to_string());
-        if !first {
-            return;
-        }
-        let (workers, name) = (Arc::clone(self), name.to_string());
-        tokio::spawn(async move {
-            loop {
-                if workers.pending(&name).is_none() {
-                    break;
-                }
-                let Some(link) = workers.live(&name) else {
-                    let _ = workers.connect(&name).await;
-                    break;
-                };
-                let quiet = link.quiet.notified();
-                tokio::pin!(quiet);
-                quiet.as_mut().enable();
-                let Some(why) = workers.busy(&name).await else {
-                    workers.disconnect(&name).await;
-                    let _ = workers.connect(&name).await;
-                    break;
-                };
-                crate::log::info(
-                    "worker update applies when the worker is idle",
-                    &[("worker", &name), ("busy", &why)],
-                );
-                tokio::select! {
-                    () = quiet => {}
-                    () = link.mux.closed() => {}
-                }
-            }
-            workers
-                .awaiting
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&name);
-        });
     }
 
     /// A new connection to a worker whose installed update waited runs that binary: its record
@@ -372,16 +363,16 @@ impl Workers {
     }
 
     /// The last stored result.
-    fn last(&self, name: &str) -> Outcome {
+    fn last(&self, name: &str) -> Update {
         self.records()
             .get(name)
             .and_then(|r| r.update.clone())
-            .map_or_else(
-                || Outcome::Failed {
+            .unwrap_or_else(|| Update {
+                at_ms: now_ms(),
+                outcome: Outcome::Failed {
                     reason: "no update was recorded".into(),
                 },
-                |u| u.outcome,
-            )
+            })
     }
 
     /// Stores `outcome` as `name`'s last update.
@@ -390,13 +381,8 @@ impl Workers {
             at_ms: now_ms(),
             outcome,
         };
-        let record = {
-            let mut records = self.records();
-            let record = records.entry(name.to_string()).or_default();
-            record.update = Some(update.clone());
-            record.clone()
-        };
-        self.store_record(name, &record).await;
+        self.records().entry(name.to_string()).or_default().update = Some(update.clone());
+        self.store_record(name).await;
         update
     }
 }
@@ -501,9 +487,100 @@ mod tests {
 
     #[cfg(unix)]
     use super::super::tests::served_with;
+    use super::super::tests::{test_table, unanswered};
     use super::*;
     #[cfg(unix)]
     use crate::worker::Hello;
+
+    async fn installed(workers: &Workers, link: &Arc<Link>) -> Update {
+        workers.links().insert("box".into(), Arc::clone(link));
+        workers
+            .keep(
+                "box",
+                Outcome::Pending {
+                    from: "0.2.8".into(),
+                    to: release::VERSION.into(),
+                },
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_waiting_update_wakes_on_cancellation_and_keeps_the_replacement() {
+        use std::task::{Context, Waker};
+
+        let workers = test_table();
+        let (link, _peer) = unanswered();
+        let pending = installed(&workers, &link).await;
+        let (tx, rx) = watch::channel(None);
+        let request = link.begin().unwrap();
+        let applying = workers.apply(&link, &tx);
+        tokio::pin!(applying);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(applying.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(rx.borrow().as_ref(), Some(&pending));
+        assert!(!link.mux.is_closed());
+
+        // Before the original operation ends a new connection is already serving work.
+        let (mut next, _other) = unanswered();
+        Arc::get_mut(&mut next).unwrap().hello.version = release::VERSION.into();
+        workers.links().insert("box".into(), Arc::clone(&next));
+        let _active = next.begin().unwrap();
+        drop(request);
+        let result = tokio::time::timeout(Duration::from_secs(1), applying)
+            .await
+            .unwrap();
+        assert_eq!(
+            result,
+            Outcome::Updated {
+                from: "0.2.8".into(),
+                to: release::VERSION.into(),
+            }
+        );
+        assert!(Arc::ptr_eq(&workers.live("box").unwrap(), &next));
+        assert!(!next.mux.is_closed());
+        link.mux.close();
+        next.mux.close();
+    }
+
+    #[tokio::test]
+    async fn forced_close_does_not_let_a_waiting_update_reconnect() {
+        use std::task::{Context, Waker};
+
+        for shutdown in [false, true] {
+            let workers = test_table();
+            let (link, _peer) = unanswered();
+            let pending = installed(&workers, &link).await;
+            // Block an unintended reconnect before it could start a real SSH process.
+            let gate = Arc::new(tokio::sync::Mutex::new(()));
+            let _blocked = gate.lock().await;
+            workers
+                .gates
+                .lock()
+                .unwrap()
+                .insert("box".into(), Arc::clone(&gate));
+            let (tx, _rx) = watch::channel(None);
+            let _request = link.begin().unwrap();
+            let applying = workers.apply(&link, &tx);
+            tokio::pin!(applying);
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(applying.as_mut().poll(&mut cx).is_pending());
+            if shutdown {
+                workers.shutdown().await;
+            } else {
+                workers.disconnect("box").await;
+            }
+            assert!(link.mux.is_closed());
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(1), applying)
+                    .await
+                    .unwrap(),
+                pending.outcome
+            );
+            assert!(workers.live("box").is_none());
+            assert_eq!(workers.records().get("box").unwrap().state, State::Idle);
+        }
+    }
 
     /// A link to an in-process worker whose `hello` names `command` and a layout environment.
     #[cfg(unix)]

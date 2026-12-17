@@ -1,10 +1,11 @@
 use std::env;
-use std::io::{self, BufRead, BufReader, Write as _};
+use std::io::{self, BufRead, BufReader, Read as _, Write as _};
 use std::os::windows::process::CommandExt as _;
 use std::path::PathBuf;
-use std::process::{Command, ExitCode, Stdio};
-use std::sync::mpsc::Sender;
+use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Sender};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::status::Progress;
 
@@ -12,6 +13,8 @@ use winsafe::{self as win, co, prelude::*};
 
 #[path = "onboarding.rs"]
 mod onboarding;
+#[path = "output.rs"]
+mod output;
 #[path = "wizard.rs"]
 mod wizard;
 
@@ -30,10 +33,51 @@ const DRIVER: &str = "try {
 } catch {
     $message = [Text.Encoding]::UTF8.GetBytes($_.Exception.Message + [Environment]::NewLine)
     [Console]::OpenStandardError().Write($message, 0, $message.Length)
+    if ($_.Exception -is [TimeoutException]) { exit 124 }
     exit 1
 }";
 
 type Installation = Result<String, String>;
+
+// Allow the bootstrap's 30-minute budget plus PowerShell startup and cleanup.
+const INSTALL_LIMIT: Duration = Duration::from_mins(31);
+const POLL: Duration = Duration::from_millis(50);
+const TIMEOUT: &str = "Setup timed out. Work may still be running. Wait for it to finish, then reopen Setup to check the result. Do not delete CatalyData.\n시간이 초과됐어요. 작업이 끝난 뒤 설치 프로그램을 다시 열어 결과를 확인하세요. CatalyData는 지우지 마세요.";
+const MAX_OUTPUT: u64 = 1024 * 1024;
+
+fn wait_install(child: &mut Child, deadline: Instant) -> Result<ExitStatus, String> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.code() == Some(124) => return Err(TIMEOUT.into()),
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) if Instant::now() < deadline => thread::sleep(POLL),
+            _ => {
+                // Stop only our bootstrap. Never kill a release switching versions or a hub
+                // it started. The timeout screen offers no retry while that work may continue.
+                let _ = child.kill();
+                return Err(TIMEOUT.into());
+            }
+        }
+    }
+}
+
+fn read_output(
+    mut input: output::Text,
+    progress: Option<&Sender<Progress>>,
+) -> io::Result<Vec<u8>> {
+    let mut limited = (&mut input).take(MAX_OUTPUT);
+    let result = if let Some(progress) = progress {
+        capture_output(BufReader::new(&mut limited), progress)?
+    } else {
+        let mut bytes = Vec::new();
+        limited.read_to_end(&mut bytes)?;
+        bytes
+    };
+    if limited.limit() == 0 {
+        io::copy(&mut input, &mut io::sink())?;
+    }
+    Ok(result)
+}
 
 fn progress_payload(line: &[u8]) -> Option<Progress> {
     let text = str::from_utf8(line.strip_prefix(b"\x1eG ")?.strip_suffix(b"\n")?).ok()?;
@@ -61,6 +105,7 @@ fn capture_output(mut input: impl BufRead, progress: &Sender<Progress>) -> io::R
 }
 
 fn install(progress: Option<Sender<Progress>>, prepare_omp: bool) -> Installation {
+    let deadline = Instant::now() + INSTALL_LIMIT;
     let arguments =
         ARGUMENTS.ok_or("This Setup does not have a release tag. Download a released copy.")?;
     let update = if !FIXTURE && onboarding::installed_version().is_some() {
@@ -87,6 +132,11 @@ fn install(progress: Option<Sender<Progress>>, prepare_omp: bool) -> Installatio
         command.env_remove("CATALY_SETUP_PROGRESS");
         ""
     };
+    let (stdout, outputs) =
+        output::Output::start(move |input| read_output(input, progress.as_ref()))
+            .map_err(|err| format!("Cannot read installation progress: {err}"))?;
+    let (stderr, errors) = output::Output::start(|input| read_output(input, None))
+        .map_err(|err| format!("Cannot read installation errors: {err}"))?;
     let mut child = command
         .args([
             "-NoLogo",
@@ -99,66 +149,52 @@ fn install(progress: Option<Sender<Progress>>, prepare_omp: bool) -> Installatio
         .current_dir(&system)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(stdout)
+        .stderr(stderr)
         .spawn()
         .map_err(|err| format!("Cannot run Windows PowerShell: {err}"))?;
 
-    // Start the reader only after spawning PowerShell and before giving it the script.
-    // wait_with_output drains stderr concurrently (and both streams for /silent).
-    let reader = if let Some(progress) = progress {
-        let stdout = child.stdout.take().ok_or("Setup output is unavailable.")?;
-        Some(
-            thread::Builder::new()
-                .spawn(move || capture_output(BufReader::new(stdout), &progress))
-                .map_err(|err| {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    format!("Cannot start the install progress reader: {err}")
-                })?,
-        )
-    } else {
-        None
-    };
-
-    // Pass the unchanged script over a private pipe, not a temporary executable
-    // file or a command line whose length limits the bootstrap's size.
-    let sent = child
-        .stdin
-        .take()
-        .ok_or_else(|| std::io::Error::other("Windows PowerShell input pipe is missing"))
-        .and_then(|mut input| {
-            writeln!(
-                input,
-                "& {{\n{}\n}} {arguments}{update}{options}",
-                BOOTSTRAP.trim_start_matches('\u{feff}')
-            )
-        });
-    let reply = child
-        .wait_with_output()
-        .map_err(|err| format!("Cannot get the install result: {err}"))?;
-    let stdout = match reader {
-        Some(reader) => reader
-            .join()
-            .map_err(|_| "The install progress reader stopped unexpectedly.")?
-            .map_err(|err| format!("Cannot read the install output: {err}"))?,
-        None => reply.stdout,
-    };
+    // The driver cannot launch anything until its private input reaches EOF. Keep waiting
+    // on the process even if PowerShell never reads a script larger than the pipe buffer.
+    let (sent, result) = mpsc::channel();
+    let input = child.stdin.take();
+    thread::Builder::new()
+        .spawn(move || {
+            let write = input
+                .ok_or_else(|| io::Error::other("Windows PowerShell input pipe is missing"))
+                .and_then(|mut input| {
+                    writeln!(
+                        input,
+                        "& {{\n{}\n}} {arguments}{update}{options}",
+                        BOOTSTRAP.trim_start_matches('\u{feff}')
+                    )
+                });
+            let _ = sent.send(write);
+        })
+        .map_err(|err| {
+            let _ = child.kill();
+            format!("Cannot send the signed installer bootstrap: {err}")
+        })?;
+    let status = wait_install(&mut child, deadline)?;
+    let stdout = outputs.finish()?;
+    let stderr = errors.finish()?;
     let out = String::from_utf8(stdout)
         .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
-    if !reply.status.success() {
-        let error = String::from_utf8_lossy(&reply.stderr);
+    if !status.success() {
+        let error = String::from_utf8_lossy(&stderr);
         if error.trim().is_empty() && out.trim().is_empty() {
             return Err(format!(
-                "The signed installer returned {} without an explanation.",
-                reply.status
+                "The signed installer returned {status} without an explanation."
             ));
         }
         return Err(format!("{}\n{}", error.trim(), out.trim())
             .trim()
             .to_owned());
     }
-    sent.map_err(|err| format!("Cannot send the signed installer bootstrap: {err}"))?;
+    result
+        .recv_timeout(Duration::from_secs(1))
+        .map_err(|_| "Cannot confirm the signed installer bootstrap was sent.")?
+        .map_err(|err| format!("Cannot send the signed installer bootstrap: {err}"))?;
     Ok(out)
 }
 
@@ -213,7 +249,6 @@ pub(super) fn run() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc;
 
     #[test]
     fn fragmented_progress_is_separate_from_installer_output() -> io::Result<()> {

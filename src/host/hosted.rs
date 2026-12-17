@@ -150,12 +150,10 @@ impl Control for Hosting {
 
     async fn answer_at(
         &self,
-        session_id: &str,
-        dialog_id: &str,
-        opened: Option<u64>,
+        opening: &super::DialogOpening,
         answer: &Value,
     ) -> Result<(), String> {
-        each!(self, s => s.answer_at(session_id, dialog_id, opened, answer).await)
+        each!(self, s => s.answer_at(opening, answer).await)
     }
 
     fn accept_model(&self) -> Result<(), String> {

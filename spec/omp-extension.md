@@ -182,14 +182,16 @@ logic can move to Rust, leaving the extension as a forwarder.
 11. For an accepted session, the extension forwards these OMP events, each with a per-connection sequence number
     and the session ID: session start, switch, branch, tree, shutdown; goal updated (raw status and objective);
     agent start and end (with OMP's "will continue" and "awaiting background work" flags); turn start and end;
-    message end (role, visible text only, stop reason, entry ID, timestamp); tool execution start and end (tool
+    message end (role, visible text only, stop reason, entry ID, timestamp, and for assistant
+    messages whether this is a final answer); tool execution start and end (tool
     name, call ID, working directory, error flag, background job ID and state); tool approval requested and
     resolved; plan review requested and resolved; and the background job snapshot when it differs from the last
     one sent (job IDs, start and end times, states only).
 12. Visible text forwarded with message end is limited to user and assistant text and displayed custom messages,
     truncated at 2 KiB with a truncation flag. Reasoning, tool inputs, tool results and hidden custom data are never
     forwarded, except the evidence fingerprints of EXT-16.
-13. Events of one connection are sent in OMP's order. While disconnected, the extension buffers at most 1,000
+13. Events of one connection are sent in OMP's order. Events arriving during the reconnect
+    handshake cannot overtake queued events. While disconnected, the extension buffers at most 1,000
     events or 1 MiB, whichever comes first; on overflow it drops the oldest and sends one "dropped N" event after
     reconnecting. The daemon then treats derived state (busy, approvals, goal) as unknown until the next snapshot.
 14. On reconnect the extension first sends a snapshot: role, session, goal, working or idle, open approvals,
@@ -211,8 +213,11 @@ logic can move to Rust, leaving the extension as a forwarder.
     daemon lists with its own wait (`op_timeout_ms`) gets that wait: `answer` waits for the messenger's post,
     up to 150 s; `omp.reset` waits up to 200 s for OMP and cleanup. The daemon records every call
     by its tool call ID for its run: the same call ID again gets the
-    first call's answer and runs nothing twice. A stop of the turn (OMP's abort signal) ends the wait at
-    once, so an interrupt is never held up by the daemon. On timeout, stop or disconnect the call may still
+    first call's answer and runs nothing twice. If a result is unreadable, report that the
+    call already ran rather than repeating it. When the daemon cannot retain a new call,
+    refuse it before execution. Work sessions cannot use up the lead's capacity.
+    A stop of the turn (OMP's abort signal) ends the wait at once, so an interrupt is never
+    held up by the daemon. On timeout, stop or disconnect the call may still
     be running or done in the daemon. When the definition names a `result_op` (the background-job tool's
     `call.result`), the error names the call ID and that op, which returns the call's own answer, waiting
     while it still runs; otherwise the error says to check what the call would change before repeating it.

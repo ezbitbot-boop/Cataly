@@ -4544,6 +4544,56 @@ fn a_remote_approval_press_reaches_omp_once() {
     assert!(hub.stop().success());
 }
 
+/// The owner denies locally while Discord holds an approval ACK. The next turn reuses
+/// `approval-1` with identical choices before that ACK arrives.
+#[test]
+fn a_reused_lead_approval_id_does_not_inherit_the_previous_press() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &["approve"], "remote_approvals = true\n");
+    hub.start();
+    ready(&hub);
+    let request = 800_000_000_000_000_435;
+    fake.say(FakeDiscord::message(CH, request, OWNER, "APPROVE first"));
+    let first = question(&fake);
+    let old = first["id"].as_str().unwrap();
+    let release = fake.press_held(OWNER, CH, old, &button(&first, 0));
+    assert_eq!(callback(&fake, 0).body["type"], 6);
+    let local = hub.cli(&["chat", "answer", "approval-1", r#"{"value":"Deny"}"#]);
+    assert!(local.status.success(), "{local:?}");
+    settled(&hub);
+    fake.say(FakeDiscord::message(
+        CH,
+        request + 1,
+        OWNER,
+        "APPROVE second",
+    ));
+    let second = fake.wait(WAIT, |f| {
+        f.bot_messages(CH)
+            .into_iter()
+            .find(|m| m["id"] != old && m["components"].as_array().is_some_and(|c| !c.is_empty()))
+    });
+    let current = second["id"].as_str().unwrap();
+    release.send(()).unwrap();
+    fake.wait(WAIT, |f| {
+        f.bot_messages(CH)
+            .into_iter()
+            .find(|m| m["id"] == old && m["components"] == json!([]))
+    });
+    fake.press(OWNER, CH, current, &button(&first, 0));
+    assert_eq!(callback(&fake, 1).body["type"], 4);
+    fake.press(OWNER, CH, current, &button(&second, 1));
+    assert_eq!(callback(&fake, 2).body["type"], 6);
+    lead_idle(&hub);
+    let replies = std::fs::read_to_string(hub.root.join("bin/omp-data/responses")).unwrap();
+    let responses: Vec<Value> = replies
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let denied = json!({"type":"extension_ui_response", "id":"approval-1", "value":"Deny"});
+    assert_eq!(responses, [denied.clone(), denied]);
+    assert!(hub.stop().success());
+}
+
 /// An approval press whose acknowledgement Discord applied but whose answer never came back does
 /// not count and leaves the buttons on the card, so the owner's next press approves.
 #[test]
@@ -5938,17 +5988,23 @@ fn a_call_the_bridge_stopped_waiting_for_is_read_back_by_its_id() {
     let (said, error) = lead.tool_as("toolu_lookup", &read_back);
     release.join().unwrap();
     assert!(!error && said.contains("posted as its reply"), "{said}");
+    // Move the receipt past the 256 most recent calls before either reading or repeating it.
+    let jobs = json!({ "op": "jobs" });
+    for _ in 0..300 {
+        let (listed, error) = lead.tool(&jobs);
+        assert!(!error, "{listed}");
+    }
+    let (said_twice, error) = lead.tool_as("toolu_lookup_2", &read_back);
+    assert_eq!((said_twice.as_str(), error), (said.as_str(), false));
     let (again, error) = lead.tool_as("toolu_slow", &answer);
     assert_eq!((again.as_str(), error), (said.as_str(), false));
-    let (said_twice, _) = lead.tool_as("toolu_lookup_2", &read_back);
-    assert_eq!(said_twice, said);
     assert_eq!(fake.creates().len(), 1, "{:?}", fake.creates());
     let (unknown, error) = lead.tool_as(
         "toolu_lookup_3",
         &json!({ "op": "call.result", "call": "toolu_never_sent" }),
     );
     assert!(
-        error && unknown.contains("no call toolu_never_sent reached Cataly"),
+        error && unknown.contains("no call toolu_never_sent is on record"),
         "{unknown}"
     );
     assert!(hub.stop().success());

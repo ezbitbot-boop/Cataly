@@ -1301,10 +1301,15 @@ fn said(entry: &Value, offset: u64) -> Option<Said> {
     })
 }
 
-/// The same content rules apply to the assistant in an RPC event and in the journal.
-pub(crate) fn has_final_text(message: &Value) -> bool {
+/// Live lane posts and transcript replies must agree on which assistant words are final.
+pub(crate) fn final_text(message: &Value) -> Option<String> {
+    let stop = message.get("stopReason").and_then(Value::as_str);
     let (text, tool_call) = message_content(message.get("content"));
-    !tool_call && !text.trim().is_empty()
+    is_final(stop, tool_call, &text).then_some(text)
+}
+
+fn is_final(stop: Option<&str>, tool_call: bool, text: &str) -> bool {
+    stop == Some("stop") && !tool_call && !text.trim().is_empty()
 }
 
 fn message_content(content: Option<&Value>) -> (String, bool) {
@@ -1950,10 +1955,7 @@ fn unresolved_error(entry: &Said, bounds: &AnswerBounds) -> bool {
 }
 
 fn final_message(message: &Said) -> bool {
-    !message.user
-        && message.stop.as_deref() == Some("stop")
-        && !message.tool_call
-        && !message.text.trim().is_empty()
+    !message.user && is_final(message.stop.as_deref(), message.tool_call, &message.text)
 }
 
 /// The line a request with `tag` (`[<relay> <room>/<message>]`) carries when it was handed for an
@@ -2490,6 +2492,26 @@ mod read_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_and_journal_answers_exclude_narration_and_unfinished_tools() {
+        use serde_json::json;
+
+        let commentary = json!({"type":"text","phase":"commentary","text":"still checking"});
+        let words = json!({"type":"text","text":"done"});
+        for (stop, content, expected) in [
+            ("stop", json!([commentary]), None),
+            ("toolUse", json!([words]), None),
+            ("error", json!([words]), None),
+            ("stop", json!([words, {"type":"toolCall"}]), None),
+            ("stop", json!([commentary, words]), Some("done")),
+        ] {
+            let message = json!({"role":"assistant","stopReason":stop,"content":content});
+            let row = said(&json!({"type":"message","message":message}), 0).unwrap();
+            assert_eq!(final_text(&message).as_deref(), expected);
+            assert_eq!(final_message(&row).then_some(row.text.as_str()), expected);
+        }
+    }
 
     #[test]
     fn a_move_trace_names_both_the_session_and_previous_file() {

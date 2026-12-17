@@ -19,13 +19,22 @@ mod ws;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
+use futures_util::SinkExt;
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tokio::time::timeout;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
-use crate::host::VoiceHost;
+use crate::host::{Io, VoiceHost};
 use crate::settings::{Provider, Transport};
+use crate::text::short;
 
 pub use gemini::{GEMINI_PATH, Gemini};
 pub use rtc::WebRtc;
@@ -37,6 +46,53 @@ const OUT_QUEUE: usize = 512;
 const IN_QUEUE: usize = 1024;
 /// Path of the GPT-Live session endpoint.
 pub const SESSIONS_PATH: &str = "/v1/live/sessions";
+/// WebSocket handshake deadline after the connection is open; Gemini gives a resumed connection
+/// the same until its `setupComplete`.
+const HANDSHAKE: Duration = Duration::from_secs(10);
+/// One WebSocket write may take this long.
+const WRITE: Duration = Duration::from_secs(5);
+/// Largest provider message over a WebSocket.
+const FRAME_MAX: usize = 16 * 1024 * 1024;
+
+/// A WebSocket transport's connection.
+type Socket = WebSocketStream<Box<dyn Io>>;
+
+/// Opens a WebSocket to `path` with the key in the `auth` header (name, value) and sends `first`,
+/// the message that starts the session; `what` names it in errors.
+async fn open_socket<H: VoiceHost>(
+    host: &H,
+    endpoint: &Endpoint,
+    path: &str,
+    (name, value): (&'static str, &str),
+    first: &Value,
+    what: &str,
+) -> Result<Socket, String> {
+    let io = host
+        .connect(endpoint.tls, &endpoint.host, endpoint.port)
+        .await?;
+    let scheme = if endpoint.tls { "wss" } else { "ws" };
+    let mut request = format!("{scheme}://{}:{}{path}", endpoint.host, endpoint.port)
+        .into_client_request()
+        .map_err(|e| format!("bad realtime URL: {e}"))?;
+    let value = HeaderValue::from_str(value)
+        .map_err(|_| "the key holds characters a header cannot carry".to_string())?;
+    request.headers_mut().insert(name, value);
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(FRAME_MAX))
+        .max_frame_size(Some(FRAME_MAX));
+    let (mut ws, _) = timeout(
+        HANDSHAKE,
+        tokio_tungstenite::client_async_with_config(request, io, Some(config)),
+    )
+    .await
+    .map_err(|_| "realtime handshake timed out".to_string())?
+    .map_err(|e| format!("realtime handshake failed: {}", short(&e.to_string())))?;
+    timeout(WRITE, ws.send(Message::text(first.to_string())))
+        .await
+        .map_err(|_| format!("{what} write timed out"))?
+        .map_err(|e| format!("{what} write failed: {e}"))?;
+    Ok(ws)
+}
 
 /// What the provider sent.
 #[derive(Debug, Clone)]

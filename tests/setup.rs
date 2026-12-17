@@ -185,7 +185,11 @@ fn first_run_at_a_terminal_then_a_second_run_changes_nothing() {
         ("Discord voice:", Box::new(|| Some("\n".into()))),
         (
             "Apply these changes? [Y/n]",
-            Box::new(|| Some("y\n".into())),
+            Box::new(|| {
+                // The owner enabled another limited intent while reviewing the plan.
+                fake.set_app_flags((1 << 23) | (1 << 13));
+                Some("y\n".into())
+            }),
         ),
     ];
     let (code, shown) = hub.pty(&["setup"], steps, RUN);
@@ -199,7 +203,7 @@ fn first_run_at_a_terminal_then_a_second_run_changes_nothing() {
         shown.contains("browser/computer use: on") && !shown.contains("needs your approval"),
         "eval is on by default, under the owner's own OMP approvals:\n{shown}"
     );
-    assert_eq!(fake.app_flags(), (1 << 23) | (1 << 19));
+    assert_eq!(fake.app_flags(), (1 << 23) | (1 << 13) | (1 << 19));
     assert!(
         shown.contains("permissions=2252126234463312"),
         "the invite link:\n{shown}"
@@ -265,6 +269,195 @@ fn first_run_at_a_terminal_then_a_second_run_changes_nothing() {
     assert_eq!(fake.calls("PATCH", "/users/@me").len(), patches);
     assert_eq!(fake.calls("PATCH", "/applications/@me").len(), app_patches);
     assert_eq!(service(&hub).1, log);
+}
+
+#[test]
+fn declining_setup_discards_the_typed_token_and_leaves_discord_and_folders_alone() {
+    let (hub, fake) = sandbox(false);
+    fake.join(GUILD, "home");
+    fake.set_app_flags(0);
+    let before = read(&hub.config_path());
+    let steps: Vec<Step<'_>> = vec![
+        (
+            "Bot token (not shown):",
+            Box::new(|| Some(format!("{TOKEN}\n"))),
+        ),
+        ("Apply these changes?", Box::new(|| Some("n\n".into()))),
+    ];
+    let args = [
+        "setup",
+        "--voice",
+        "off",
+        "--backup",
+        "off",
+        "--service",
+        "off",
+    ];
+    let (code, shown) = hub.pty(&args, steps, RUN);
+    assert_eq!(code, Some(0), "{shown}");
+    assert!(!shown.contains(TOKEN));
+    assert!(shown.contains("Message Content intent"), "{shown}");
+    assert!(!shown.contains("token saved"));
+    assert!(
+        shown.contains("The bot token you typed was not saved"),
+        "{shown}"
+    );
+    assert_eq!(read(&hub.config_path()), before);
+    assert_eq!(mode(&config_dir(&hub)), 0o775);
+    assert!(!config_dir(&hub).join("secrets").exists());
+    assert!(!hub.state().exists());
+    assert!(fake.seen().iter().all(|call| call.method == "GET"));
+    assert_eq!(fake.app_flags(), 0);
+}
+
+#[test]
+fn a_concurrent_token_create_or_replacement_stops_before_discord_writes() {
+    for replacing in [false, true] {
+        let (hub, fake) = sandbox(false);
+        fake.join(GUILD, "home");
+        fake.set_app_flags(0);
+        let before = read(&hub.config_path());
+        let secrets = config_dir(&hub).join("secrets");
+        std::fs::create_dir(&secrets).unwrap();
+        let token = secrets.join("discord-token");
+        if replacing {
+            hub.private_file("config/cataly/secrets/discord-token", "refused-old-token");
+        }
+        let concurrent = hub.private_file("other-token", "concurrently-saved-token");
+        let steps: Vec<Step<'_>> = vec![
+            (
+                "Bot token (not shown):",
+                Box::new(|| Some(format!("{TOKEN}\n"))),
+            ),
+            (
+                "Apply these changes?",
+                Box::new(|| {
+                    std::fs::rename(&concurrent, &token).unwrap();
+                    Some("y\n".into())
+                }),
+            ),
+        ];
+        let (code, shown) = hub.pty(&["setup", "--voice", "off"], steps, RUN);
+        assert_eq!(code, Some(1), "{shown}");
+        assert!(shown.contains("changed meanwhile"), "{shown}");
+        for secret in [TOKEN, "refused-old-token", "concurrently-saved-token"] {
+            assert!(!shown.contains(secret));
+        }
+        assert_eq!(read(&token), "concurrently-saved-token");
+        assert_eq!(read(&hub.config_path()), before);
+        assert!(fake.seen().iter().all(|call| call.method == "GET"));
+    }
+}
+
+#[test]
+fn replacing_only_a_refused_token_still_needs_approval() {
+    let (hub, fake) = sandbox(false);
+    fake.join(GUILD, "home");
+    let secrets = config_dir(&hub).join("secrets");
+    std::fs::create_dir(&secrets).unwrap();
+    let token = hub.private_file("config/cataly/secrets/discord-token", TOKEN);
+    let flags = ["--backup", "off", "--service", "off", "--yes"];
+    let (ok, _, stderr) = json_run(&hub, &flags);
+    assert!(ok, "{stderr}");
+    let before = read(&hub.config_path());
+    let replacement = "new-approved-token";
+    fake.set_token(replacement);
+    for answer in ["n\n", "y\n"] {
+        let steps: Vec<Step<'_>> = vec![
+            (
+                "Bot token (not shown):",
+                Box::new(|| Some(format!("{replacement}\n"))),
+            ),
+            ("Apply these changes?", Box::new(|| Some(answer.into()))),
+        ];
+        let (code, shown) = hub.pty(&["setup"], steps, RUN);
+        assert_eq!(code, Some(0), "{shown}");
+        assert!(shown.contains("Apply these changes?"), "{shown}");
+        assert!(!shown.contains(TOKEN) && !shown.contains(replacement));
+        let expected = if answer == "n\n" { TOKEN } else { replacement };
+        assert_eq!(read(&token).trim(), expected);
+        assert_eq!(mode(&token), 0o600);
+        assert_eq!(read(&hub.config_path()), before);
+    }
+}
+
+#[test]
+fn refused_intent_stops_scripts_and_waits_for_the_owner_at_a_terminal() {
+    let (hub, fake) = sandbox(false);
+    fake.join(GUILD, "home");
+    fake.set_app_flags(0);
+    fake.refuse_intent();
+    let token = hub.private_file("discord-token", TOKEN);
+    let flags = script(&token);
+    let before = read(&hub.config_path());
+    let (ok, report, stderr) = run_with(&hub, &flags, &["--yes"]);
+    assert!(!ok);
+    assert_eq!(report["discord"]["stage"], "intent");
+    assert_eq!(report["discord"]["message_content"], "off");
+    assert!(
+        report["discord"]["next"]
+            .as_str()
+            .unwrap()
+            .contains("Bot, Privileged Gateway Intents")
+    );
+    assert!(stderr.contains("Developer Portal"), "{stderr}");
+    assert_eq!(read(&hub.config_path()), before);
+    assert_eq!(creates(&fake), Vec::<String>::new());
+    assert_eq!(fake.calls("PATCH", "/applications/@me").len(), 1);
+
+    let mut args = vec!["setup", "--voice", "off"];
+    args.extend(flags.iter().map(String::as_str));
+    let steps: Vec<Step<'_>> = vec![
+        ("Apply these changes?", Box::new(|| Some("y\n".into()))),
+        (
+            "Press Enter once it is on:",
+            Box::new(|| {
+                fake.set_app_flags(1 << 18);
+                Some("\n".into())
+            }),
+        ),
+    ];
+    let (code, shown) = hub.pty(&args, steps, RUN);
+    assert_eq!(code, Some(0), "{shown}");
+    assert!(shown.contains("Privileged Gateway Intents"), "{shown}");
+    assert!(!shown.contains(TOKEN));
+    assert_eq!(creates(&fake), ["cataly", "cataly-ops", "cataly-work"]);
+}
+
+/// The approved token is published before Discord is asked; a refused intent keeps it for retry.
+#[test]
+fn an_approved_token_is_kept_when_the_intent_is_refused() {
+    let (hub, fake) = sandbox(false);
+    fake.join(GUILD, "home");
+    fake.set_app_flags(0);
+    fake.refuse_intent();
+    let mut steps: Vec<Step<'_>> = vec![
+        (
+            "Bot token (not shown):",
+            Box::new(|| Some(format!("{TOKEN}\n"))),
+        ),
+        ("Apply these changes?", Box::new(|| Some("y\n".into()))),
+    ];
+    for _ in 0..5 {
+        steps.push(("Press Enter once it is on:", Box::new(|| Some("\n".into()))));
+    }
+    let args = [
+        "setup",
+        "--voice",
+        "off",
+        "--backup",
+        "off",
+        "--service",
+        "off",
+    ];
+    let (code, shown) = hub.pty(&args, steps, RUN);
+    assert_eq!(code, Some(1), "{shown}");
+    assert!(shown.contains("token saved in"), "{shown}");
+    assert!(!shown.contains(TOKEN));
+    let token = config_dir(&hub).join("secrets/discord-token");
+    assert_eq!(read(&token).trim(), TOKEN);
+    assert_eq!(mode(&token), 0o600);
+    assert_eq!(creates(&fake), Vec::<String>::new());
 }
 
 // Owner-only folders and files whatever the umask; the loose config folder was tightened.
@@ -550,12 +743,17 @@ fn a_script_sets_up_with_yes_and_flags() {
         "off",
     ];
     // Without --yes a script gets the report and nothing changes.
+    fake.set_app_flags(0);
     let before = read(&hub.config_path());
     let (ok, preview, stderr) = json_run(&hub, &flags);
     assert!(ok, "{stderr}");
     assert_eq!(preview["applied"], false);
     assert_eq!(preview["action"], "update");
     assert_eq!(item(&preview, "channels")["change"], true);
+    assert_eq!(item(&preview, "intent")["change"], true);
+    assert_eq!(preview["discord"]["message_content"], "off");
+    assert!(fake.seen().iter().all(|call| call.method == "GET"));
+    assert_eq!(fake.app_flags(), 0);
     assert_eq!(read(&hub.config_path()), before);
     assert_eq!(creates(&fake), Vec::<String>::new());
 
@@ -573,6 +771,8 @@ fn a_script_sets_up_with_yes_and_flags() {
     let (ok, done, stderr) = json_run(&hub, &apply);
     assert!(ok, "{stderr}");
     assert_eq!(done["applied"], true);
+    assert_eq!(done["discord"]["message_content"], "switched on");
+    assert_eq!(fake.app_flags(), 1 << 19);
     assert_eq!(
         creates(&fake),
         ["cataly-ops", "cataly-work"],
@@ -606,6 +806,16 @@ fn a_script_sets_up_with_yes_and_flags() {
             .all(|i| i["change"] == false),
         "{again}"
     );
+
+    // A disabled intent by itself is still a pending change on a settled installation.
+    fake.set_app_flags(0);
+    let mut repair = flags.to_vec();
+    repair.push("--yes");
+    let (ok, repair, stderr) = json_run(&hub, &repair);
+    assert!(ok, "{stderr}");
+    assert_eq!(repair["action"], "keep");
+    assert_eq!(repair["applied"], true);
+    assert_eq!(fake.app_flags(), 1 << 19);
 }
 
 #[test]
@@ -768,6 +978,7 @@ fn steps_that_need_the_owner_stop_a_script() {
 
     let token = hub.private_file("discord-token", TOKEN);
     let file = ["--discord-token-file", token.to_str().unwrap(), "--yes"];
+    fake.set_app_flags(0);
     let (ok, report, stderr) = json_run(&hub, &file);
     assert!(!ok);
     assert_eq!(report["discord"]["stage"], "guild");
@@ -780,6 +991,7 @@ fn steps_that_need_the_owner_stop_a_script() {
     assert_eq!(report["discord"]["stage"], "guild");
     assert!(stderr.contains("--guild"), "{stderr}");
     assert_eq!(creates(&fake), Vec::<String>::new());
+    assert!(fake.calls("PATCH", "/applications/@me").is_empty());
 }
 
 /// The flags of a scripted run that settles Discord and leaves the backup and service alone.

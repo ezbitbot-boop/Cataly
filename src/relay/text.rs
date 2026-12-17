@@ -518,6 +518,17 @@ pub(crate) struct Checks {
     pub(crate) banned: Vec<char>,
 }
 
+/// Every relay checks the original words, then renders tables and splits at its own limit.
+pub(super) fn answer_parts(
+    text: &str,
+    checks: &Checks,
+    limit: usize,
+) -> Result<Vec<SplitPart>, String> {
+    let text = text.trim();
+    check(text, checks).map_err(|e| format!("refused by the outgoing text checks: {e}"))?;
+    split_parts(&render_tables(text), limit).ok_or_else(|| "empty answer".into())
+}
+
 /// Refuses text with an unfilled template field (`{name}`), a placeholder word or a banned
 /// character; the reason names what matched.
 pub(crate) fn check(text: &str, checks: &Checks) -> Result<(), String> {

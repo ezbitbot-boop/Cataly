@@ -146,8 +146,10 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
     posted in full; a progress call does not. The same text and kind again posts
     only what is missing, also after a restart, and a room that refuses the bot as such sends the
     follow-up to the request's room as its reply. Where the messenger enforces no nonce
-    (Telegram, Slack) an answer or follow-up whose send ended uncertain is never posted again, by
-    a round or by the same call: the call says to check the room. The bridge waits up to 150 s
+    (Telegram, Slack) a part whose send ended uncertain is never posted again, by a round or
+    by the same call: the call says to check the room. For the original answer, parts
+    with no uncertain attempt can still go out in order after a restart or a refusal.
+    They do not turn an uncertain answer into a confirmed one. The bridge waits up to 150 s
     for the call; the hub takes an answer back unposted when its messenger has not taken it within
     120 s. A request without a progress report that the lead never answers is let go by rule 22's
     window (both its hand-off and the lead's last work more than 30 minutes old); a later
@@ -264,7 +266,8 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
     the last 30 minutes is made then, both steps (adding the check mark again changes nothing).
     A terminal model error in a headless lane is not a successful answer: for each still-waiting
     owner message in its own thread consumed by that run, record the failure before adding
-    a warning and removing the hourglass. Never overwrite a newer settlement.
+    a warning and removing the hourglass. After a restart, try any warning not recorded as
+    tried, but only while that same failure still applies. Never overwrite a newer settlement.
 31. Sessions may add or remove the bot's own reaction with any emoji on a message in an allowed
     channel; emoji are URL-encoded in the reaction route. Adding a reaction to an owner request
     counts as its read mark.
@@ -455,10 +458,10 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
 
 77. A lane's question goes only to that lane's own bound Discord thread or channel, never to the
     lead's. A lane without a Discord binding asks locally only.
-    A card answer is bound to the work session and the exact opening of its question.
-    Reusing a dialog ID does not make an old card valid.
 78. The lead's question goes to the lead's configured home channel if exactly one is configured;
     discovered or followed channels are never defaults; with several candidates it stays local.
+    For both the lead and lanes, a card answer is bound to the session and the exact opening
+    of its question. Reusing a dialog ID does not make an old card valid.
 79. The owner may switch Discord questions off per session, or pin a session to a specific channel.
 80. No question is posted to a channel the daemon is not currently watching for the owner's answers.
 

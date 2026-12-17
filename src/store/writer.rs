@@ -29,7 +29,12 @@ pub(crate) type Reply<T> = oneshot::Sender<Result<T, StoreError>>;
 /// Every mutation the store accepts.
 pub(crate) enum Request {
     RegisterJob(JobRegistration, Reply<JobRow>),
-    PatchJob(String, JobPatch, Reply<Option<JobRow>>),
+    PatchJob(
+        String,
+        JobPatch,
+        Vec<NewEvent>,
+        Reply<(Vec<EventRecord>, Option<JobRow>)>,
+    ),
     RunStarted(RunStart, Reply<i64>),
     RunPid(i64, i64, Reply<()>),
     RunEnded(RunEnd, Reply<()>),
@@ -162,7 +167,15 @@ fn execute(tx: &Transaction<'_>, req: Request) -> rusqlite::Result<Finisher> {
             super::coord::write(t, &write, crate::sys::now_ms())
         }),
         Request::RegisterJob(reg, r) => step(tx, r, |t| register_job(t, &reg)),
-        Request::PatchJob(name, patch, r) => step(tx, r, |t| patch_job(t, &name, &patch)),
+        Request::PatchJob(name, patch, events, r) => step(tx, r, |t| {
+            let row = patch_job(t, &name, &patch)?;
+            let records = if row.is_some() {
+                append_events(t, events)?
+            } else {
+                Vec::new()
+            };
+            Ok((records, row))
+        }),
         Request::RunStarted(start, r) => step(tx, r, |t| run_started(t, &start)),
         Request::RunPid(run, pid, r) => step(tx, r, |t| {
             t.execute(
@@ -180,22 +193,7 @@ fn execute(tx: &Transaction<'_>, req: Request) -> rusqlite::Result<Finisher> {
             detail,
             reply,
         } => step(tx, reply, |t| {
-            t.execute(
-                "UPDATE event_deliveries SET \
-                 retry_done = retry_done OR (state = 'uncertain' AND ?3 = 'attempting') OR ?6, \
-                 attempted_ms = CASE WHEN ?3 = 'attempting' THEN COALESCE(attempted_ms, ?5) ELSE attempted_ms END, \
-                 state = ?3, detail = ?4, updated_ms = ?5 \
-                 WHERE event_id = ?1 AND destination = ?2",
-                params![
-                    event_id,
-                    destination,
-                    state.as_str(),
-                    detail,
-                    crate::sys::now_ms(),
-                    state == Delivery::UncertainFinal,
-                ],
-            )
-            .map(drop)
+            delivery(t, event_id, &destination, state, detail.as_deref())
         }),
         Request::DiscardDry(job, r) => step(tx, r, |t| {
             t.execute("DELETE FROM job_memory WHERE job = ?1 AND dry = 1", [job])
@@ -495,6 +493,56 @@ fn queue_released_outputs(tx: &Transaction<'_>, paths: Vec<String>) -> rusqlite:
     Ok(())
 }
 
+fn delivery(
+    tx: &Transaction<'_>,
+    event_id: i64,
+    destination: &str,
+    state: Delivery,
+    detail: Option<&str>,
+) -> rusqlite::Result<()> {
+    let now = crate::sys::now_ms();
+    match state {
+        // Compare the proof before consuming the only retry. Older `detail` fields contain
+        // plain reasons; they are not accepted as proof by the router.
+        Delivery::Attempting => tx
+            .execute(
+                "UPDATE event_deliveries SET state = 'attempting', retry_done = (state = 'uncertain'), \
+                 attempted_ms = COALESCE(attempted_ms, ?4), detail = ?3, updated_ms = ?4 \
+                 WHERE event_id = ?1 AND destination = ?2 AND retry_done = 0 \
+                 AND (state = 'waiting' OR (state = 'uncertain' AND \
+                     (detail = ?3 OR substr(detail, 1, instr(detail, char(10)) - 1) = ?3)))",
+                params![event_id, destination, detail, now],
+            )
+            .and_then(changed_one),
+        Delivery::Resolved => tx
+            .execute(
+                "UPDATE event_deliveries SET detail = ?3, updated_ms = ?4 \
+                 WHERE event_id = ?1 AND destination = ?2 AND state = 'attempting' \
+                 AND retry_done = 0 AND detail IS NULL",
+                params![event_id, destination, detail, now],
+            )
+            .and_then(changed_one),
+        // During the first uncertain attempt, keep the proof as the first line of the receipt.
+        // Settlement replaces it with the ordinary human-readable detail.
+        _ => tx
+            .execute(
+                "UPDATE event_deliveries SET state = ?3, retry_done = retry_done OR ?6, \
+                 detail = CASE WHEN ?3 = 'uncertain' AND NOT ?6 AND detail IS NOT NULL \
+                               THEN detail || char(10) || COALESCE(?4, '') ELSE ?4 END, \
+                 updated_ms = ?5 WHERE event_id = ?1 AND destination = ?2",
+                params![
+                    event_id,
+                    destination,
+                    state.as_str(),
+                    detail,
+                    now,
+                    state == Delivery::UncertainFinal,
+                ],
+            )
+            .map(drop),
+    }
+}
+
 fn recover(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<Recovery> {
     // The parameter alone cannot prove membership in the job_runs_open partial index.
     let mut stmt = tx.prepare(&format!(
@@ -519,7 +567,9 @@ fn recover(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<Recovery> {
     }
     let unapplied = select("finished")?;
     let uncertain_deliveries = tx.execute(
-        "UPDATE event_deliveries SET state = 'uncertain', detail = 'hub stopped during the attempt', \
+        "UPDATE event_deliveries SET state = 'uncertain', \
+         detail = CASE WHEN retry_done = 0 THEN COALESCE(detail, 'hub stopped during the attempt') \
+                       ELSE 'hub stopped during the replay' END, \
          updated_ms = ?1 WHERE state = 'attempting'",
         [now],
     )?;

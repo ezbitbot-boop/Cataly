@@ -17,7 +17,7 @@
 use std::io::BufRead as _;
 #[cfg(windows)]
 use std::io::IsTerminal as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -636,6 +636,13 @@ fn check_expect(p: &Parsed, path: &Path, before: &Snapshot) -> Result<(), Failur
     Ok(())
 }
 
+fn discord_failure((report, next): discord::Stop, as_json: bool) -> Failure {
+    if as_json {
+        out::json(&json!({ "discord": report }));
+    }
+    Failure::Refused(next)
+}
+
 /// Returns false when the owner declined a pending change.
 pub(super) fn run_setup(
     p: &Parsed,
@@ -658,7 +665,10 @@ pub(super) fn run_setup(
     // already serves this owner. Normal CLI setup still respects a non-Discord configuration.
     let wizard = out::wizard_active();
     let use_discord = wizard || uses_discord(p, &current)?;
-    let tightened = own_folders(paths)?;
+    let config_dir = paths.config_file.parent().unwrap_or(Path::new("/"));
+    let secrets = config_dir.join("secrets");
+    let folders = [config_dir, &secrets, &paths.state_dir];
+    let folder_item = folder_plan(&folders)?;
     let creating = before.bytes.is_none();
     let original = text;
     let text = managed(p, original.clone(), creating)?;
@@ -678,15 +688,10 @@ pub(super) fn run_setup(
         text
     };
     let discord = if use_discord {
-        match block_on(discord::discover(paths, &planned, term, as_json, &flags)) {
-            Ok(d) => Some(d),
-            Err((report, next)) => {
-                if as_json {
-                    out::json(&json!({ "discord": report }));
-                }
-                return Err(Failure::Refused(next));
-            }
-        }
+        Some(
+            block_on(discord::discover(paths, &planned, term, as_json, &flags))
+                .map_err(|stop| discord_failure(stop, as_json))?,
+        )
     } else {
         None
     };
@@ -694,7 +699,7 @@ pub(super) fn run_setup(
     if let Some(what) = edited {
         decided.items.insert(0, Item::new("config", what, true));
     }
-    if let Some(item) = tightened_folders(&tightened) {
+    if let Some(item) = folder_item {
         decided.items.push(item);
     }
     let pending = decided.items.iter().any(|i| i.change);
@@ -703,18 +708,34 @@ pub(super) fn run_setup(
     }
     let go = pending && (p.flag("--yes") || term.is_some_and(|t| t.yes("Apply these changes?")));
     let mut notes = Vec::new();
-    let mut written = before.bytes.clone().unwrap_or_default();
     if go {
-        written = apply(paths, &before, &planned, &mut decided, &mut notes)?.into_bytes();
+        file::check_unchanged(&paths.config_file, &before).map_err(Failure::Refused)?;
+        for dir in folders {
+            crate::sys::fs::claim_private_dir(dir).map_err(|e| Failure::Refused(e.to_string()))?;
+        }
+        apply(
+            paths,
+            &before,
+            &planned,
+            &mut decided,
+            &mut notes,
+            term,
+            as_json,
+        )?;
     } else if pending && !as_json {
         out::line(if wizard {
             "Settings were not applied."
         } else {
             "Nothing changed. Run `cataly setup --yes` to apply it."
         });
+        if decided.discord.as_ref().is_some_and(|d| d.save_token) {
+            out::line(
+                "The bot token you typed was not saved. Keep it to paste again when you retry.",
+            );
+        }
     }
     if as_json {
-        out::json(&report(paths, &before, &written, go, &decided, &notes));
+        out::json(&report(paths, &before, go, &decided, &notes));
     } else {
         for n in &notes {
             out::line(n);
@@ -734,41 +755,27 @@ fn edited_settings(p: &Parsed, creating: bool) -> String {
     format!("{} as given", given.join(", "))
 }
 
-fn tightened_folders(folders: &[PathBuf]) -> Option<Item> {
-    if folders.is_empty() {
-        return None;
+/// Check ownership before discovery, but leave even directory creation for Apply.
+fn folder_plan(folders: &[&Path]) -> Result<Option<Item>, Failure> {
+    let mut changes = Vec::new();
+    for dir in folders {
+        if crate::sys::fs::needs_private_dir(dir).map_err(|e| Failure::Refused(e.to_string()))? {
+            changes.push(dir.display().to_string());
+        }
+    }
+    if changes.is_empty() {
+        return Ok(None);
     }
     let protection = if cfg!(windows) {
         "owner-only"
     } else {
         "owner-only (0700)"
     };
-    let list: Vec<String> = folders
-        .iter()
-        .map(|dir| dir.display().to_string())
-        .collect();
-    Some(Item::new(
+    Ok(Some(Item::new(
         "folders",
-        format!("{} made {protection}", list.join(", ")),
-        false,
-    ))
-}
-
-/// Cataly's own folders: the config folder, its `secrets` and the state folder, made owner-only.
-/// Returns the ones that were open to group or others and were tightened.
-fn own_folders(paths: &Paths) -> Result<Vec<PathBuf>, Failure> {
-    let config_dir = paths.config_file.parent().unwrap_or(Path::new("/"));
-    let mut tightened = Vec::new();
-    for dir in [
-        config_dir.to_path_buf(),
-        config_dir.join("secrets"),
-        paths.state_dir.clone(),
-    ] {
-        if crate::sys::fs::claim_private_dir(&dir).map_err(|e| Failure::Refused(e.to_string()))? {
-            tightened.push(dir);
-        }
-    }
-    Ok(tightened)
+        format!("make {} {protection}", changes.join(", ")),
+        true,
+    )))
 }
 
 /// Discord is set up unless the owner uses only Telegram or Slack, where Discord-only flags
@@ -823,6 +830,16 @@ fn decide(
             ),
             owner_new,
         ));
+        if d.save_token {
+            items.push(Item::new("token", "Save the bot token owner-only.", true));
+        }
+        if d.needs_intent() {
+            items.push(Item::new(
+                "intent",
+                "Turn on the Message Content intent.",
+                true,
+            ));
+        }
         items.push(discord_channels(planned, d));
         let flag = switch(p, "--approvals")?;
         let set = in_file(&text, "discord", "remote_approvals");
@@ -934,7 +951,7 @@ fn lead(
     #[cfg(windows)]
     let omp = match wizard {
         Some(input) => super::windows_onboarding::prepare_omp(input, setting, omp)?,
-        None => omp,
+        None => omp.filter(|path| super::trusted_omp(path)),
     };
     if wizard.is_some() {
         if let Some(path) = &omp {
@@ -1223,7 +1240,16 @@ fn print_summary(paths: &Paths, items: &[Item], creating: bool, pending: bool) {
         for item in items {
             if matches!(
                 item.what,
-                "discord" | "channels" | "omp" | "Cataly" | "voice" | "voice cost" | "voice access"
+                "discord"
+                    | "token"
+                    | "intent"
+                    | "channels"
+                    | "omp"
+                    | "Cataly"
+                    | "voice"
+                    | "voice cost"
+                    | "voice access"
+                    | "folders"
             ) {
                 out::line(&item.value);
             }
@@ -1256,16 +1282,20 @@ fn print_summary(paths: &Paths, items: &[Item], creating: bool, pending: bool) {
 }
 
 /// Carries out what was decided, then records successful Discord setup and reloads a running hub.
-/// Returns the config text written.
 fn apply(
     paths: &Paths,
     before: &Snapshot,
     planned: &Config,
     decided: &mut Decided,
     notes: &mut Vec<String>,
-) -> Result<String, Failure> {
-    let mut text = decided.text.clone();
+    term: Option<&Terminal>,
+    as_json: bool,
+) -> Result<(), Failure> {
+    let mut text = std::mem::take(&mut decided.text);
+    let mut access_changed = false;
     if let Some(d) = &mut decided.discord {
+        access_changed = d.save_token || d.needs_intent();
+        block_on(d.apply_access(term, notes)).map_err(|stop| discord_failure(stop, as_json))?;
         let (lead, ops) = block_on(d.create_missing()).map_err(Failure::Refused)?;
         if let Err(e) = block_on(d.create_work(planned.hub.language)) {
             notes.push(format!(
@@ -1321,7 +1351,7 @@ fn apply(
     if decided.greeting {
         setup_completion::register(&paths.state_dir).map_err(Failure::Refused)?;
     }
-    if (changed || decided.greeting)
+    if (changed || access_changed || decided.greeting)
         && let Ok(mut hub) = super::client::Client::connect(&paths.socket)
     {
         match hub.call(method::CONFIG_RELOAD, json!({}), CALL_TIMEOUT) {
@@ -1331,23 +1361,19 @@ fn apply(
             )),
         }
     }
-    Ok(text)
+    decided.text = text;
+    Ok(())
 }
 
 /// The `--json` report.
 fn report(
     paths: &Paths,
     before: &Snapshot,
-    written: &[u8],
     applied: bool,
     decided: &Decided,
     notes: &[String],
 ) -> Value {
-    let text = if applied {
-        String::from_utf8_lossy(written).into_owned()
-    } else {
-        decided.text.clone()
-    };
+    let text = &decided.text;
     let after = config::sha256_hex(text.as_bytes());
     let action = if before.bytes.is_none() {
         "create"
@@ -1371,12 +1397,12 @@ fn report(
         "applied": applied,
         "before": before.digest(),
         "after": after,
-        "valid": config::parse(&text)
+        "valid": config::parse(text)
             .map_or_else(|e| Value::String(config::describe(&e)), |_| Value::Bool(true)),
         "summary": summary,
         "discord": decided.discord.as_ref().map(|d| d.found.report(None)),
         "backup": decided.home.as_ref().map(super::home::Home::report),
-        "sources": sources(paths, &text, hub.as_ref(), &after),
+        "sources": sources(paths, text, hub.as_ref(), &after),
         "notes": notes,
     })
 }

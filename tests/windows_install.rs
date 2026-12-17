@@ -3,6 +3,8 @@
 #![cfg(windows)]
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
+#[path = "windows_install/omp.rs"]
+mod omp;
 mod support;
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -136,6 +138,14 @@ impl Install {
         cmd.args(["install", "--no-path", "--from"])
             .arg(&self.signed);
         cmd
+    }
+
+    fn update(&self) -> Output {
+        Self::command_in(&self.dir, Path::new(BIN))
+            .args(["update", "--from"])
+            .arg(&self.signed)
+            .output()
+            .unwrap()
     }
 
     fn installed(&self, args: &[&str]) -> Output {
@@ -917,6 +927,7 @@ fn verify_chat_recovery(hub: &TestHub, runtime: &Path, wait: Duration) {
 fn closing_the_native_wizard_during_the_discord_invite_does_not_start_a_hub() {
     let fake = FakeDiscord::start();
     fake.set_token(TEST_BOT_TOKEN);
+    fake.set_app_flags(0);
     let hub = TestHub::new(&format!("[discord]\napi_base = \"{}\"\n", fake.base()));
     let runtime = install_for_wizard(&hub);
     let output = run_wizard(&hub, &runtime, WizardAction::StopAtInvite);
@@ -926,6 +937,14 @@ fn closing_the_native_wizard_during_the_discord_invite_does_not_start_a_hub() {
             .any(|line| line.starts_with("\x1eL https://discord.com/oauth2/"))
     );
     assert!(!output.iter().any(|line| line.starts_with("\x1eD ")));
+    assert!(
+        !hub.config_path()
+            .parent()
+            .unwrap()
+            .join("secrets/discord-token")
+            .exists()
+    );
+    assert!(fake.calls("PATCH", "/applications/@me").is_empty());
     assert!(
         hub.try_request(r#"{"v":1,"id":1,"method":"status"}"#)
             .is_none()
@@ -1028,10 +1047,12 @@ fn same_release_repairs_current_and_the_missing_bridge_without_resetting_owner_d
     let version = i.root().join("versions").join(V1);
     std::fs::copy(version.join("cataly.exe"), current.join("cataly.exe")).unwrap();
     std::fs::write(current.join("cataly.ts"), b"mine").unwrap();
+    std::fs::remove_file(version.join("cataly.ts")).unwrap();
     let refused = i.install().output().unwrap();
     assert_eq!(refused.status.code(), Some(6), "{}", text(&refused));
     assert!(text(&refused).contains("move only"));
     assert_eq!(std::fs::read(current.join("cataly.ts")).unwrap(), b"mine");
+    assert!(!version.join("cataly.ts").exists());
     assert!(!i.bridge().exists());
 
     std::fs::write(current.join("cataly.ts"), &i.extension).unwrap();
@@ -1039,6 +1060,10 @@ fn same_release_repairs_current_and_the_missing_bridge_without_resetting_owner_d
     assert!(repaired.status.success(), "{}", text(&repaired));
     assert_eq!(std::fs::read(&current).unwrap(), V1.as_bytes());
     assert_eq!(std::fs::read(i.bridge()).unwrap(), i.extension);
+    assert_eq!(
+        std::fs::read(version.join("cataly.ts")).unwrap(),
+        i.extension
+    );
     let saved = saved_current(&i);
     assert!(saved.join("cataly.exe").is_file());
     assert_eq!(std::fs::read(saved.join("cataly.ts")).unwrap(), i.extension);
@@ -1053,13 +1078,147 @@ fn same_release_repairs_current_and_the_missing_bridge_without_resetting_owner_d
 
     // With a healthy pointer the wizard instead runs the same signed release via -Update.
     std::fs::remove_file(i.bridge()).unwrap();
-    let updated = Install::command_in(&i.dir, Path::new(BIN))
-        .args(["update", "--from"])
-        .arg(&i.signed)
-        .output()
-        .unwrap();
+    let updated = i.update();
     assert!(updated.status.success(), "{}", text(&updated));
     assert_eq!(std::fs::read(i.bridge()).unwrap(), i.extension);
+}
+
+#[test]
+fn same_release_repairs_only_damaged_files_and_keeps_the_running_image() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let i = Install::new();
+    let installed = i.install().output().unwrap();
+    assert!(installed.status.success(), "{}", text(&installed));
+    let version = i.root().join("versions").join(V1);
+    let exe = version.join("cataly.exe");
+    let extension = version.join("cataly.ts");
+    let current = i.root().join("current");
+    let receipt = i.root().join(format!("records/{V1}.json"));
+    let before = std::fs::read(&receipt).unwrap();
+    let notes = version.join("notes");
+    std::fs::write(&notes, b"keep").unwrap();
+
+    // A live binary permits reads but need not allow deletion or replacement.
+    let running = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(3)
+        .open(&exe)
+        .unwrap();
+    std::fs::remove_file(&extension).unwrap();
+    let repaired = i.update();
+    assert!(repaired.status.success(), "{}", text(&repaired));
+    assert_eq!(std::fs::read(&extension).unwrap(), i.extension);
+    drop(running);
+
+    std::fs::remove_file(&exe).unwrap();
+    std::fs::write(&extension, b"truncated").unwrap();
+    let repaired = i.update();
+    assert!(repaired.status.success(), "{}", text(&repaired));
+    assert_eq!(std::fs::read(&extension).unwrap(), i.extension);
+    let report = i.installed(&["version", "--json"]);
+    assert!(report.status.success(), "{}", text(&report));
+
+    // A missing pointer must not be restored until both retained files are usable.
+    std::fs::remove_file(&current).unwrap();
+    std::fs::write(&exe, b"broken").unwrap();
+    let locked = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(3)
+        .open(&exe)
+        .unwrap();
+    let refused = i.install().output().unwrap();
+    assert_eq!(refused.status.code(), Some(6), "{}", text(&refused));
+    assert!(!current.exists());
+    assert_eq!(std::fs::read(&exe).unwrap(), b"broken");
+    drop(locked);
+    let repaired = i.install().output().unwrap();
+    assert!(repaired.status.success(), "{}", text(&repaired));
+    let report = i.installed(&["version", "--json"]);
+    assert!(report.status.success(), "{}", text(&report));
+    assert_eq!(std::fs::read(current).unwrap(), V1.as_bytes());
+    assert_eq!(std::fs::read(receipt).unwrap(), before);
+    assert_eq!(std::fs::read(notes).unwrap(), b"keep");
+    assert_eq!(std::fs::read(i.bridge()).unwrap(), i.extension);
+}
+
+#[test]
+fn same_release_refuses_links_and_conflicting_signed_payloads() {
+    let i = Install::new();
+    let installed = i.install().output().unwrap();
+    assert!(installed.status.success(), "{}", text(&installed));
+    let versions = i.root().join("versions");
+    let version = versions.join(V1);
+    let exe = version.join("cataly.exe");
+    let extension = version.join("cataly.ts");
+    let current = i.root().join("current");
+    let owner = i.dir.join("owner");
+    std::fs::write(&exe, b"not the release").unwrap();
+    std::fs::hard_link(&exe, &owner).unwrap();
+    std::fs::remove_file(&extension).unwrap();
+    let refused = i.update();
+    assert_eq!(refused.status.code(), Some(6), "{}", text(&refused));
+    assert!(!extension.exists());
+    assert_eq!(std::fs::read(&owner).unwrap(), b"not the release");
+    std::fs::remove_file(&owner).unwrap();
+
+    let saved = i.root().join("saved");
+    std::fs::rename(&version, &saved).unwrap();
+    let junction = Command::new("cmd.exe")
+        .args(["/D", "/C", "mklink", "/J", V1])
+        .arg(&saved)
+        .current_dir(&versions)
+        .output()
+        .unwrap();
+    assert!(junction.status.success(), "{junction:?}");
+    let refused = i.update();
+    assert_eq!(refused.status.code(), Some(6), "{}", text(&refused));
+    assert!(std::fs::read_link(&version).is_ok());
+    assert!(!saved.join("cataly.ts").exists());
+    std::fs::remove_dir(&version).unwrap();
+    std::fs::rename(&saved, &version).unwrap();
+
+    // Even a valid signature does not authorize substituting different bytes at this version.
+    std::fs::write(i.signed.join(format!("cataly-{V1}.ts")), b"other").unwrap();
+    sign_folder(&i.signed, SEED);
+    let refused = i.update();
+    assert_eq!(refused.status.code(), Some(6), "{}", text(&refused));
+    assert_eq!(std::fs::read(current).unwrap(), V1.as_bytes());
+    assert_eq!(std::fs::read(exe).unwrap(), b"not the release");
+    assert!(!extension.exists());
+    assert_eq!(std::fs::read(i.bridge()).unwrap(), i.extension);
+}
+
+#[test]
+fn same_release_repair_cannot_downgrade_a_newer_selection_even_without_the_pointer() {
+    let i = Install::new();
+    let installed = i.install().output().unwrap();
+    assert!(installed.status.success(), "{}", text(&installed));
+    let current = i.root().join("current");
+    let versions = i.root().join("versions");
+    let records = i.root().join("records");
+    let newer = support::release::bump(V1, 1);
+    let original = records.join(format!("{V1}.json"));
+    let receipt = records.join(format!("{newer}.json"));
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&original).unwrap()).unwrap();
+    record["version"] = newer.clone().into();
+    let bytes = serde_json::to_vec(&record).unwrap();
+    std::fs::rename(original, &receipt).unwrap();
+    std::fs::write(&receipt, &bytes).unwrap();
+    std::fs::rename(versions.join(V1), versions.join(&newer)).unwrap();
+    std::fs::write(&current, &newer).unwrap();
+
+    let refused = i.update();
+    assert_eq!(refused.status.code(), Some(6), "{}", text(&refused));
+    assert_eq!(std::fs::read(&current).unwrap(), newer.as_bytes());
+    std::fs::remove_file(&current).unwrap();
+    let refused = i.install().output().unwrap();
+    assert_eq!(refused.status.code(), Some(6), "{}", text(&refused));
+    assert!(!current.exists());
+    assert!(!versions.join(V1).exists());
+    assert!(versions.join(newer).join("cataly.exe").is_file());
+    assert_eq!(std::fs::read(receipt).unwrap(), bytes);
 }
 
 #[test]

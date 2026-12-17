@@ -218,27 +218,60 @@ impl<R: Runtime> Lanes<R> {
         };
         let claim = RelayWrite::FailedTurn {
             relay: crate::relay::discord::intake::NAME.into(),
-            room: room.clone(),
+            room,
             target: key.into(),
             handle,
             inputs,
         };
         match self.env.store.relay(claim).await {
             Ok(RelayDone::FailedMessages(messages)) if !messages.is_empty() => {
-                let threads = std::sync::Arc::clone(&self.env.threads);
-                crate::sys::spawn_detached(async move {
-                    for message in messages {
-                        if let Err(e) = threads.failed(&room, &message).await {
-                            log::warn("failed mark not set", &[("room", &room), ("error", &e)]);
-                        }
-                    }
-                });
+                // One consumer for both live and recovered claims. A lost wake is safe:
+                // the next Discord round reads the same durable markers.
+                self.answered.notify_one();
             }
             Err(e) => log::warn(
                 "failed requests not settled",
                 &[("lane", &key), ("error", &e)],
             ),
             Ok(_) => {}
+        }
+    }
+
+    /// The warning and receipt removal are idempotent. As with a done mark, record
+    /// the attempt only after both steps return, never changing the hand-off here.
+    pub(crate) async fn mark_failed(&self, room: String, message: String) {
+        use crate::relay::discord::intake::NAME;
+        use crate::store::relay::RelayWrite;
+
+        let current = self
+            .env
+            .store
+            .read({
+                let (room, message) = (room.clone(), message.clone());
+                move |r| r.failure_current(NAME, &room, &message)
+            })
+            .await;
+        match current {
+            Ok(true) => {
+                #[cfg(debug_assertions)]
+                crate::sys::fault::point("lane_before_failed_mark");
+                if let Err(e) = self.env.threads.failed(&room, &message).await {
+                    log::warn("failed mark not set", &[("room", &room), ("error", &e)]);
+                }
+            }
+            Ok(false) => {}
+            Err(e) => {
+                log::warn("failed mark not read", &[("error", &e)]);
+                return;
+            }
+        }
+        let tried = RelayWrite::FailedMarkTried {
+            relay: NAME.into(),
+            room,
+            message,
+        };
+        if let Err(e) = self.env.store.relay(tried).await {
+            log::warn("failed mark not recorded", &[("error", &e)]);
         }
     }
 

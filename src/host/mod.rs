@@ -22,6 +22,7 @@ pub(crate) mod voice;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use serde::Serialize;
@@ -251,6 +252,17 @@ impl Workflow {
     }
 }
 
+/// Largest delivered text, including its inbox envelope (HOST req. 50).
+const TEXT_MAX: usize = 256 * 1024;
+
+fn goal_block(goal: Option<&Goal>) -> Option<&'static str> {
+    match goal?.status {
+        dialogs::GoalStatus::Paused => Some("the goal is paused"),
+        dialogs::GoalStatus::Blocked => Some("the goal is blocked by its budget"),
+        _ => None,
+    }
+}
+
 /// One delivery into a session (HOST req. 49-53).
 #[derive(Clone, Debug)]
 pub(crate) struct Delivery {
@@ -262,6 +274,30 @@ pub(crate) struct Delivery {
     /// The caller read the state back ([`Control::refresh`]) after this delivery was asked for; the
     /// checks use that readback unless an event made it stale since (HOST req. 50).
     pub(crate) fresh: bool,
+}
+
+impl Delivery {
+    /// After the runtime's identity, state and goal checks, before framing or spilling text.
+    fn check(&self, status: Status, workflow: Option<Workflow>) -> Result<(), DeliverOutcome> {
+        if self.text.trim().is_empty() {
+            return Err(DeliverOutcome::NotReady(status, "the text is blank".into()));
+        }
+        if self.text.len() > TEXT_MAX {
+            return Err(DeliverOutcome::TooLarge("text over 256 KiB".into()));
+        }
+        let timing_ok = match self.timing {
+            Timing::Idle => status == Status::Idle,
+            Timing::Working => status == Status::Working,
+            Timing::Any => matches!(status, Status::Idle | Status::Working),
+        };
+        if !timing_ok || (workflow.is_some() && status != Status::Idle) {
+            return Err(DeliverOutcome::wrong_timing(status));
+        }
+        if self.steer && status == Status::Idle {
+            return Err(DeliverOutcome::Refused("no running turn to steer".into()));
+        }
+        Ok(())
+    }
 }
 
 /// The result of a delivery (HOST req. 54).
@@ -328,6 +364,17 @@ impl AssistantMessage {
     }
 }
 
+/// Message text in events (HOST req. 77), in UTF-16 units.
+const MESSAGE_CUT: usize = 1536;
+
+/// Mask the entire text so a clip cannot split a secret from its identifying marker.
+fn cut_message(text: &str) -> (String, bool) {
+    let clean = dialogs::clean(text);
+    let masked = crate::sys::secrets::mask(&clean);
+    let kept = dialogs::last_units(&masked, MESSAGE_CUT);
+    (kept.to_string(), kept.len() < masked.len())
+}
+
 /// Session events (HOST req. 77), numbered by a sequence that only increases.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -346,6 +393,9 @@ pub(crate) enum SessionEvent {
         role: String,
         text: String,
         truncated: bool,
+        /// Only final assistant text can be relayed as a turn's last words.
+        #[serde(skip)]
+        final_answer: bool,
         #[serde(skip)]
         assistant: Option<AssistantMessage>,
     },
@@ -493,10 +543,73 @@ pub(crate) struct Snapshot {
     pub(crate) fallback: Option<OnFallback>,
     pub(crate) dialogs: Vec<Dialog>,
     pub(crate) recent: RecentOutput,
-    /// Changes with every child start (HOST req. 78).
+    /// Changes with every child start or conversation switch (HOST req. 78).
     pub(crate) view: u64,
     pub(crate) stop: Option<StopRecord>,
     pub(crate) last_event: u64,
+}
+
+/// One namespace across both runtimes, including a switch away and back in the same child.
+fn next_view() -> u64 {
+    static VIEWS: AtomicU64 = AtomicU64::new(0);
+    VIEWS.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// The exact dialog selected before an asynchronous operation. Neither the OMP ID nor
+/// the session alone distinguishes a replacement, and event numbers restart in each child.
+#[derive(Debug, Clone)]
+pub(crate) struct DialogOpening {
+    view: u64,
+    session_id: String,
+    id: String,
+    opened: u64,
+}
+
+impl DialogOpening {
+    pub(crate) fn new(view: u64, session_id: &str, dialog: &Dialog) -> Self {
+        Self {
+            view,
+            session_id: session_id.into(),
+            id: dialog.id.clone(),
+            opened: dialog.opened,
+        }
+    }
+
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub(crate) fn pending<'a>(&self, snapshot: &'a Snapshot) -> Option<&'a Dialog> {
+        self.resolve(
+            snapshot.view,
+            snapshot.session_id.as_deref(),
+            &snapshot.dialogs,
+        )
+    }
+
+    fn resolve<'a>(
+        &self,
+        view: u64,
+        session: Option<&str>,
+        dialogs: &'a [Dialog],
+    ) -> Option<&'a Dialog> {
+        if view != self.view || session != Some(self.session_id.as_str()) {
+            return None;
+        }
+        dialogs
+            .iter()
+            .find(|d| d.opened == self.opened && d.id == self.id)
+    }
+}
+
+impl std::fmt::Display for DialogOpening {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}:{}:{}:{}",
+            self.view, self.opened, self.session_id, self.id
+        )
+    }
 }
 
 /// The fallback a session runs on instead of its requested model, as OMP reported it (DESIGN 6.1).
@@ -617,13 +730,7 @@ impl Snapshot {
     /// hold, fault, dialog, stop, or missing binding or readback) and no goal is paused or blocked
     /// by its budget (HOST req. 38, 50). A delivery to a session that takes none is refused.
     pub(crate) fn takes_input(&self) -> bool {
-        !self.input_blocked
-            && !self.goal.as_ref().is_some_and(|g| {
-                matches!(
-                    g.status,
-                    dialogs::GoalStatus::Paused | dialogs::GoalStatus::Blocked
-                )
-            })
+        !self.input_blocked && goal_block(self.goal.as_ref()).is_none()
     }
 }
 
@@ -798,14 +905,21 @@ pub(crate) trait Control: Send + Sync + 'static {
         dialog_id: &str,
         answer: &Value,
     ) -> impl Future<Output = Result<(), String>> + Send {
-        self.answer_at(session_id, dialog_id, None, answer)
+        let snapshot = self.snapshot();
+        async move {
+            let dialog = snapshot
+                .dialogs
+                .iter()
+                .find(|d| d.id == dialog_id)
+                .ok_or("no such pending dialog")?;
+            let opening = DialogOpening::new(snapshot.view, session_id, dialog);
+            self.answer_at(&opening, answer).await
+        }
     }
     /// For a previously selected dialog, check its opening again under the session lock.
     fn answer_at(
         &self,
-        session_id: &str,
-        dialog_id: &str,
-        opened: Option<u64>,
+        opening: &DialogOpening,
         answer: &Value,
     ) -> impl Future<Output = Result<(), String>> + Send;
     /// Accepts the observed model after a mismatch hold (HOST req. 27).

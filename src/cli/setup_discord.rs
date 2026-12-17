@@ -1,8 +1,8 @@
 //! The Discord part of `cataly setup`. Discord leaves three steps to the owner, because they need
 //! his own Discord login: making the application, copying its bot token, and adding the bot to a
 //! server through the invite link. Everything else runs here on the bot's token: the token is
-//! checked (`GET /users/@me`); the Message Content intent is read from the application and switched
-//! on (`PATCH /applications/@me` may set the intent flag of a bot in fewer than 100 servers); the
+//! checked (`GET /users/@me`); the Message Content intent is read from the application. Only on
+//! Apply is a typed token saved or a missing intent requested (`PATCH /applications/@me`); the
 //! invite link carries exactly the permissions Cataly uses; the servers the bot is in are read until
 //! it joins one; the lead's channel and the `cataly-ops` destination the config already names are
 //! kept by their IDs, whatever their names now, and made again only when Discord says the channel
@@ -17,7 +17,7 @@
 //! At a terminal the token is asked for without echo; a script saves it in the token file. A step
 //! that still needs the owner ends the run with exit status 1 and names that step.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -87,12 +87,14 @@ const JOIN_WAIT: Duration = Duration::from_mins(10);
 const WAIT_MAX: Duration = Duration::from_hours(1);
 /// Tries at one step before the run stops and asks for a new run.
 const TRIES: usize = 5;
+/// The hub's secret-file limit, including the final newline when setup saves a token.
+const TOKEN_MAX: u64 = 64 * 1024;
 
 /// What the run found, for the report.
 #[derive(Default)]
 pub(super) struct Found {
     stage: &'static str,
-    token_file: String,
+    token_file: PathBuf,
     bot: Option<Value>,
     application: Option<Snowflake>,
     message_content: Option<&'static str>,
@@ -107,11 +109,15 @@ pub(super) struct Found {
 }
 
 impl Found {
+    fn failure(&self, next: String) -> Stop {
+        (self.report(Some(&next)), next)
+    }
+
     pub(super) fn report(&self, next: Option<&str>) -> Value {
         json!({
             "stage": self.stage,
             "next": next,
-            "token_file": self.token_file,
+            "token_file": self.token_file.display().to_string(),
             "bot": self.bot,
             "application": self.application.map(|a| a.to_string()),
             "message_content": self.message_content,
@@ -173,6 +179,9 @@ impl Flags {
 /// Discord once every step that needs the owner is done: what the config gets.
 pub(super) struct Discord {
     rest: Rest,
+    /// Only the authenticated client holds a typed token. Neither it nor the snapshot is reported.
+    token_before: file::Snapshot,
+    pub(super) save_token: bool,
     pub(super) found: Found,
     pub(super) bot: String,
     /// The bot account as Discord reported it (its avatar and banner hashes among it).
@@ -226,46 +235,7 @@ pub(super) async fn discover(
         flags,
         found: Found::default(),
     };
-    match flow.steps().await {
-        Ok((
-            rest,
-            (app, me),
-            (guild, server),
-            Channels {
-                lead,
-                ops,
-                ops_set,
-                work,
-                category,
-                forum_beside_home,
-            },
-            (owner, owner_source),
-        )) => {
-            flow.found.stage = "ready";
-            Ok(Discord {
-                rest,
-                found: flow.found,
-                bot: me
-                    .get("username")
-                    .and_then(Value::as_str)
-                    .unwrap_or("?")
-                    .to_string(),
-                me,
-                app,
-                guild,
-                server,
-                lead,
-                ops,
-                ops_set,
-                work,
-                category,
-                forum_beside_home,
-                owner,
-                owner_source,
-            })
-        }
-        Err(next) => Err((flow.found.report(Some(&next)), next)),
-    }
+    flow.steps().await.map_err(|next| flow.found.failure(next))
 }
 
 /// What the channel step found.
@@ -283,23 +253,48 @@ struct Channels {
     forum_beside_home: bool,
 }
 
-type Steps = (
-    Rest,
-    // The application and the bot account.
-    (Value, Value),
-    (Snowflake, String),
-    Channels,
-    (Snowflake, &'static str),
-);
-
 impl Flow<'_> {
-    async fn steps(&mut self) -> Result<Steps, String> {
-        let rest = self.token().await?;
-        let (app, me) = self.intent(&rest).await?;
-        let server = self.server(&rest).await?;
-        let channels = self.channels(&rest, server.0).await?;
-        let owner = self.owner_id(&app)?;
-        Ok((rest, (app, me), server, channels, owner))
+    async fn steps(&mut self) -> Result<Discord, String> {
+        self.found.token_file =
+            crate::jobs::owner::health::token_path(self.config, &self.paths.config_file);
+        let token_before = file::snapshot_bounded(&self.found.token_file, TOKEN_MAX)
+            .map_err(|e| self.stop("token", format!("token file: {e}")))?;
+        let stored = token_before.bytes.as_deref().unwrap_or_default();
+        let (rest, me, save_token) = self.token(stored).await?;
+        let bot = me.get("username").and_then(Value::as_str).unwrap_or("?");
+        let id = me.get("id").and_then(Value::as_str).unwrap_or_default();
+        self.found.bot = Some(json!({ "id": id, "username": bot }));
+        let app = application(&rest)
+            .await
+            .map_err(|e| self.stop("intent", e))?;
+        self.found.application = app
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(Snowflake::parse);
+        self.found.message_content = Some(if intent_on(&app) { "on" } else { "off" });
+        let (guild, server) = self.server(&rest).await?;
+        let channels = self.channels(&rest, guild).await?;
+        let (owner, owner_source) = self.owner_id(&app)?;
+        self.found.stage = "ready";
+        Ok(Discord {
+            rest,
+            token_before,
+            save_token,
+            found: std::mem::take(&mut self.found),
+            bot: bot.to_string(),
+            me,
+            app,
+            guild,
+            server,
+            lead: channels.lead,
+            ops: channels.ops,
+            ops_set: channels.ops_set,
+            work: channels.work,
+            category: channels.category,
+            forum_beside_home: channels.forum_beside_home,
+            owner,
+            owner_source,
+        })
     }
 
     fn say(&self, line: &str) {
@@ -313,69 +308,58 @@ impl Flow<'_> {
         next
     }
 
-    /// A REST client on a token Discord accepts as a bot's.
-    async fn token(&mut self) -> Result<Rest, String> {
+    /// The authenticated client, the account Discord returned and whether to save its token.
+    async fn token(&mut self, stored: &[u8]) -> Result<(Rest, Value, bool), String> {
         let wizard = out::wizard_active();
-        let path = crate::jobs::owner::health::token_path(self.config, &self.paths.config_file);
-        self.found.token_file = path.display().to_string();
         let base = match &self.config.discord.api_base {
             Some(b) => b.clone(),
             None => Base::parse(API).map_err(|e| self.stop("token", e))?,
         };
-        let mut told = false;
-        for _ in 0..TRIES {
-            let stored = crate::sys::fs::read_private(&path, 64 * 1024);
-            let token = match stored {
-                Ok(Some(bytes)) => {
-                    let Ok(text) = String::from_utf8(bytes) else {
-                        let why = format!("{} is not text", path.display());
-                        return Err(self.stop("token", why));
-                    };
-                    text.trim().to_string()
-                }
-                Ok(None) => String::new(),
-                Err(e) => return Err(self.stop("token", format!("token file: {e}"))),
-            };
-            if !token.is_empty() {
-                match bot(&base, &token).await {
-                    Ok(rest) => return Ok(rest),
-                    Err((true, why)) => {
-                        let line = format!(
-                            "Discord refused the token in {} ({why}). In the Developer Portal: \
-                             Bot, Reset Token, then copy the new one.",
-                            path.display()
-                        );
-                        if self.term.is_none() {
-                            return Err(self.stop("token", line));
-                        }
-                        self.say(&line);
+        let path = self.found.token_file.clone();
+        let Ok(text) = std::str::from_utf8(stored) else {
+            return Err(self.stop("token", format!("{} is not text", path.display())));
+        };
+        let token = text.trim();
+        if token.is_empty() {
+            #[cfg(windows)]
+            if !self.as_json {
+                out::wizard_link(PORTAL);
+            }
+            for line in portal_steps(&path, self.term.is_some()) {
+                self.say(&line);
+            }
+        } else {
+            match bot(&base, token).await {
+                Ok((rest, me)) => return Ok((rest, me, false)),
+                Err((true, why)) => {
+                    let line = format!(
+                        "Discord refused the token in {} ({why}). In the Developer Portal: \
+                         Bot, Reset Token, then copy the new one.",
+                        path.display()
+                    );
+                    if self.term.is_none() {
+                        return Err(self.stop("token", line));
                     }
-                    Err((false, why)) => {
-                        return Err(self.stop("token", format!("cannot reach Discord: {why}")));
-                    }
-                }
-            } else if !told {
-                told = true;
-                #[cfg(windows)]
-                if !self.as_json {
-                    out::wizard_link(PORTAL);
-                }
-                for line in portal_steps(&path, self.term.is_some()) {
                     self.say(&line);
                 }
+                Err((false, why)) => {
+                    return Err(self.stop("token", format!("cannot reach Discord: {why}")));
+                }
             }
-            let Some(term) = self.term else {
-                let next = format!(
-                    "make the bot in the Developer Portal ({PORTAL}) and save its token in {} (chmod 600), then run cataly setup again",
-                    path.display()
-                );
-                return Err(self.stop("token", next));
-            };
-            let prompt = if wizard {
-                "Paste your Discord bot token:"
-            } else {
-                "Bot token (not shown):"
-            };
+        }
+        let Some(term) = self.term else {
+            let next = format!(
+                "make the bot in the Developer Portal ({PORTAL}) and save its token in {} (chmod 600), then run cataly setup again",
+                path.display()
+            );
+            return Err(self.stop("token", next));
+        };
+        let prompt = if wizard {
+            "Paste your Discord bot token:"
+        } else {
+            "Bot token (not shown):"
+        };
+        for _ in 0..TRIES {
             let Some(typed) = term.hidden(prompt) else {
                 let next = if wizard {
                     "No token was entered. Select Retry to paste your bot token.".to_string()
@@ -390,12 +374,12 @@ impl Flow<'_> {
             if typed.is_empty() {
                 continue;
             }
+            if u64::try_from(typed.len()).unwrap_or(u64::MAX) >= TOKEN_MAX {
+                self.say("That token is too long to save. Copy only the bot token.");
+                continue;
+            }
             match bot(&base, &typed).await {
-                Ok(rest) => {
-                    store_token(&path, &typed).map_err(|e| self.stop("token", e))?;
-                    self.say(&format!("token saved in {}", path.display()));
-                    return Ok(rest);
-                }
+                Ok((rest, me)) => return Ok((rest, me, true)),
                 Err((true, why)) => self.say(&format!("Discord refused that token ({why})")),
                 Err((false, why)) => {
                     return Err(self.stop("token", format!("cannot reach Discord: {why}")));
@@ -408,87 +392,6 @@ impl Flow<'_> {
             "no token Discord accepts yet; run cataly setup again"
         };
         Err(self.stop("token", next.into()))
-    }
-
-    /// The application, with its Message Content intent switched on, and the bot's account.
-    async fn intent(&mut self, rest: &Rest) -> Result<(Value, Value), String> {
-        let me = rest
-            .me()
-            .await
-            .map_err(|e| self.stop("token", format!("reading the bot: {e}")))?;
-        let bot_id = me.get("id").and_then(Value::as_str).unwrap_or_default();
-        let bot_name = me
-            .get("username")
-            .and_then(Value::as_str)
-            .unwrap_or("?")
-            .to_string();
-        self.found.bot = Some(json!({ "id": bot_id, "username": bot_name }));
-        let mut app = self.application(rest).await?;
-        if intent_on(&app) {
-            self.found.message_content = Some("on");
-            return Ok((app, me));
-        }
-        // Cataly cannot read the owner's messages without it: switch it on, no question.
-        let flags = app.get("flags").and_then(Value::as_u64).unwrap_or(0);
-        match rest
-            .set_application_flags((flags & LIMITED_INTENTS) | MESSAGE_CONTENT_LIMITED)
-            .await
-        {
-            Ok(_) => app = self.application(rest).await?,
-            Err(e) => self.say(&format!(
-                "Discord did not take the Message Content intent ({e})"
-            )),
-        }
-        if intent_on(&app) {
-            self.found.message_content = Some("switched on");
-            self.say("Message Content intent: switched on");
-            return Ok((app, me));
-        }
-        self.found.message_content = Some("off");
-        let place = format!(
-            "turn on the Message Content intent: Developer Portal ({PORTAL}), your application, Bot, \
-             Privileged Gateway Intents, Message Content Intent, Save Changes"
-        );
-        #[cfg(windows)]
-        if self.term.is_some() && !self.as_json {
-            out::wizard_link(PORTAL);
-        }
-        let wizard = out::wizard_active();
-        let prompt = if wizard {
-            "Select Continue after saving the change in Discord."
-        } else {
-            "Press Enter once it is on:"
-        };
-        for _ in 0..TRIES {
-            let Some(term) = self.term else { break };
-            self.say(&format!("Please {place}."));
-            if term.ask(prompt).is_none() {
-                break;
-            }
-            app = self.application(rest).await?;
-            if intent_on(&app) {
-                self.found.message_content = Some("on");
-                return Ok((app, me));
-            }
-        }
-        let retry = if wizard {
-            "then select Retry"
-        } else {
-            "then run cataly setup again"
-        };
-        Err(self.stop("intent", format!("{place}; {retry}")))
-    }
-
-    async fn application(&mut self, rest: &Rest) -> Result<Value, String> {
-        let app = rest
-            .application()
-            .await
-            .map_err(|e| self.stop("intent", format!("reading the application: {e}")))?;
-        self.found.application = app
-            .get("id")
-            .and_then(Value::as_str)
-            .and_then(Snowflake::parse);
-        Ok(app)
     }
 
     /// The invite link: the bot scope with Cataly's permissions.
@@ -910,6 +813,106 @@ fn beside(all: &[Value], kept: &[Snowflake]) -> Option<(Snowflake, String)> {
 }
 
 impl Discord {
+    pub(super) fn needs_intent(&self) -> bool {
+        !intent_on(&self.app)
+    }
+
+    /// Only after approval. The token file is settled first (published under its snapshot, or
+    /// rechecked), so a concurrent edit stops the run before Discord is changed. An approved
+    /// token stays saved when Discord then refuses the intent, ready for the owner's retry.
+    pub(super) async fn apply_access(
+        &mut self,
+        term: Option<&Terminal>,
+        notes: &mut Vec<String>,
+    ) -> Result<(), Stop> {
+        self.found.stage = "token";
+        let path = &self.found.token_file;
+        let saved = if self.save_token {
+            let bytes = format!("{}\n", self.rest.token());
+            file::publish(path, &self.token_before, bytes.as_bytes())
+                .map_err(|e| self.found.failure(e))?;
+            let line = format!("token saved in {}", path.display());
+            notes.push(line.clone());
+            Some(line)
+        } else {
+            file::check_unchanged(path, &self.token_before).map_err(|e| self.found.failure(e))?;
+            None
+        };
+        if self.needs_intent() {
+            self.found.stage = "intent";
+            self.enable_intent(term, notes).await.map_err(|e| {
+                self.found.failure(match saved {
+                    Some(line) => format!("{line}; {e}"),
+                    None => e,
+                })
+            })?;
+        }
+        self.found.stage = "ready";
+        Ok(())
+    }
+
+    async fn enable_intent(
+        &mut self,
+        term: Option<&Terminal>,
+        notes: &mut Vec<String>,
+    ) -> Result<(), String> {
+        // The invite and approval can take minutes. Preserve intents enabled in the meantime.
+        let app = application(&self.rest).await?;
+        if intent_on(&app) {
+            self.found.message_content = Some("on");
+            return Ok(());
+        }
+        let flags = app.get("flags").and_then(Value::as_u64).unwrap_or(0);
+        let result = self
+            .rest
+            .set_application_flags((flags & LIMITED_INTENTS) | MESSAGE_CONTENT_LIMITED)
+            .await;
+        if let Err(e) = result
+            && term.is_some()
+        {
+            out::line(&format!(
+                "Discord did not take the Message Content intent ({e})"
+            ));
+        }
+        if intent_on(&application(&self.rest).await?) {
+            self.found.message_content = Some("switched on");
+            notes.push("Message Content intent: switched on".into());
+            return Ok(());
+        }
+        let place = format!(
+            "turn on the Message Content intent: Developer Portal ({PORTAL}), your application, Bot, \
+             Privileged Gateway Intents, Message Content Intent, Save Changes"
+        );
+        #[cfg(windows)]
+        if term.is_some() {
+            out::wizard_link(PORTAL);
+        }
+        let wizard = out::wizard_active();
+        let prompt = if wizard {
+            "Select Continue after saving the change in Discord."
+        } else {
+            "Press Enter once it is on:"
+        };
+        if let Some(term) = term {
+            for _ in 0..TRIES {
+                out::line(&format!("Please {place}."));
+                if term.ask(prompt).is_none() {
+                    break;
+                }
+                if intent_on(&application(&self.rest).await?) {
+                    self.found.message_content = Some("on");
+                    return Ok(());
+                }
+            }
+        }
+        let retry = if wizard {
+            "then select Retry"
+        } else {
+            "then run cataly setup again"
+        };
+        Err(format!("{place}; {retry}"))
+    }
+
     /// Creates the channels that are missing, inside the category found for them (the `Cataly`
     /// one, made first when it is missing), after the owner's yes; `#cataly-ops` only when setup
     /// sets the `cataly-ops` destination. An existing channel is never moved, and no other channel
@@ -1645,34 +1648,26 @@ fn app_owner(app: &Value) -> Option<(Snowflake, String)> {
 
 /// A client for `token` once Discord accepted it as a bot's. The error says whether Discord
 /// refused the token (`true`) or could not be asked.
-async fn bot(base: &Base, token: &str) -> Result<Rest, (bool, String)> {
+async fn bot(base: &Base, token: &str) -> Result<(Rest, Value), (bool, String)> {
     let rest = Rest::new(base.clone(), token, None).map_err(|e| (true, e))?;
     match rest.me().await {
-        Ok(me) if me.get("bot").and_then(Value::as_bool) == Some(true) => Ok(rest),
+        Ok(me) if me.get("bot").and_then(Value::as_bool) == Some(true) => Ok((rest, me)),
         Ok(_) => Err((true, "it is not a bot's token".into())),
         Err(e) if e.status == Some(401) => Err((true, e.why)),
         Err(e) => Err((false, e.why)),
     }
 }
 
-/// Saves the token in its owner-only file, in an owner-only folder.
-fn store_token(path: &Path, token: &str) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        crate::sys::fs::ensure_private_dir(dir).map_err(|e| e.to_string())?;
-    }
-    let bytes = format!("{token}\n");
-    let written = if std::fs::symlink_metadata(path).is_ok() {
-        crate::sys::fs::write_atomic(path, bytes.as_bytes())
-    } else {
-        crate::sys::fs::create_atomic(path, bytes.as_bytes())
-    };
-    written.map_err(|e| e.to_string())
+async fn application(rest: &Rest) -> Result<Value, String> {
+    rest.application()
+        .await
+        .map_err(|e| format!("reading the application: {e}"))
 }
 
 /// The Developer Portal steps only the owner can take.
 fn portal_steps(path: &Path, at_terminal: bool) -> Vec<String> {
     let last = if at_terminal {
-        "Paste it below; setup checks it and saves it in".to_string()
+        "Paste it below; setup checks it now and saves it only on approval in".to_string()
     } else {
         "Save it, alone, in".to_string()
     };

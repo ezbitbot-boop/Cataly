@@ -16,9 +16,9 @@
 //!
 //! The state mutex is only ever held for synchronous updates, never across an await.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -35,7 +35,7 @@ use super::model::{
 };
 use super::{
     Control, DeliverOutcome, Delivery, EventPage, Role, Runtime, SessionEvent, Snapshot,
-    StartError, StartSpec, Started, StopRecord, Timing,
+    StartError, StartSpec, Started, StopRecord,
 };
 use crate::config::session::RuntimeKind;
 use crate::log;
@@ -70,9 +70,6 @@ const EXIT_GRACE: Duration = Duration::from_secs(5);
 const LOST_AFTER: Duration = Duration::from_secs(45);
 /// The bridge takes at most this much text per delivery; longer text goes to a file (EXT req. 25).
 const BRIDGE_TEXT_MAX: usize = 64 * 1024;
-/// Largest delivery (HOST req. 50).
-const TEXT_MAX: usize = 256 * 1024;
-const MESSAGE_CUT: usize = 1536;
 
 /// How the hub opens terminal sessions.
 #[derive(Clone)]
@@ -381,8 +378,6 @@ struct State {
     stopping: bool,
     stop: Option<StopRecord>,
     dialogs: Vec<Dialog>,
-    /// Dialog IDs that are mirrored forms, the only ones the hub may answer.
-    forms: HashSet<String>,
     ring: Ring,
     turn_started_ms: Option<i64>,
     /// When the bridge last reported a turn over.
@@ -404,6 +399,13 @@ struct ModelCommand<'a> {
     revision: u64,
     generation: u64,
     target: Option<ChangeTarget<'a>>,
+}
+
+#[derive(Clone, Copy)]
+enum CommandGuard<'a> {
+    Current,
+    Bound(ModelCommand<'a>),
+    Form(&'a super::DialogOpening),
 }
 
 impl State {
@@ -430,11 +432,24 @@ impl State {
             return false;
         }
         self.current = Some(current);
-        self.current_revision = self.current_revision.wrapping_add(1);
+        // A new view for each conversation, also after a switch back (HOST req. 78).
+        self.current_revision = super::next_view();
         self.model = None;
         self.upstream = None;
         self.thinking = None;
         true
+    }
+
+    fn form(&self, opening: &super::DialogOpening) -> Result<&Dialog, String> {
+        let dialog = opening
+            .resolve(self.current_revision, self.current_id(), &self.dialogs)
+            .ok_or("no such dialog")?;
+        if dialog.kind != DialogKind::Ask {
+            return Err(
+                "a dialog in a terminal session belongs to the person at the terminal".into(),
+            );
+        }
+        Ok(dialog)
     }
 
     fn check_model_session(&self, command: ModelCommand<'_>) -> Result<(), String> {
@@ -458,9 +473,6 @@ impl State {
 /// ended (HOST req. 62). Nothing is asked once it is gone.
 const SETTLE_TICK: Duration = Duration::from_secs(2);
 
-/// The view token: changes with every start (HOST req. 78).
-static VIEWS: AtomicU64 = AtomicU64::new(0);
-
 /// The hub's side of one terminal session: the bridge feeds it, [`Session`] reads and drives it.
 pub(crate) struct Port {
     handle: String,
@@ -468,7 +480,6 @@ pub(crate) struct Port {
     cwd: String,
     started_ms: i64,
     requested_model: String,
-    view: u64,
     spill: PathBuf,
     agent_start: Latency,
     /// A link silent this long marks the session lost (45 s; shorter in tests).
@@ -526,7 +537,6 @@ impl Port {
             cwd: spec.cwd.display().to_string(),
             started_ms: now,
             requested_model: spec.model.clone(),
-            view: VIEWS.fetch_add(1, Ordering::Relaxed) + 1,
             spill,
             agent_start,
             lost_after,
@@ -621,7 +631,7 @@ impl Port {
             fallback: None,
             dialogs: st.dialogs.clone(),
             recent: st.ring.recent(),
-            view: self.view,
+            view: st.current_revision,
             stop: st.stop.clone(),
             last_event: st.log.last(),
         };
@@ -685,7 +695,6 @@ impl Port {
         };
         st.stop = Some(record.clone());
         st.dialogs.clear();
-        st.forms.clear();
         st.wire = None;
         for (_, waiter) in st.pending.drain() {
             drop(waiter);
@@ -1009,7 +1018,6 @@ impl Port {
     fn close_dialog(&self, st: &mut State, id: &str) {
         let before = st.dialogs.len();
         st.dialogs.retain(|d| d.id != id);
-        st.forms.remove(id);
         if st.dialogs.len() != before {
             self.emit(st, SessionEvent::DialogClosed { id: id.to_string() });
         }
@@ -1018,11 +1026,13 @@ impl Port {
     fn message(&self, st: &mut State, params: &Value) {
         let role = text_of(params, "role").unwrap_or_default().to_string();
         let raw = text_of(params, "text").unwrap_or_default();
-        // Masked whole first, so a clip never splits a secret from the marker that identifies it.
-        let clean = crate::sys::secrets::mask(&dialogs::clean(raw)).into_owned();
-        let kept = dialogs::last_units(&clean, MESSAGE_CUT).to_string();
-        let truncated = kept.len() < clean.len()
-            || params.get("truncated").and_then(Value::as_bool) == Some(true);
+        let (kept, clipped) = super::cut_message(raw);
+        let truncated = clipped || params.get("truncated").and_then(Value::as_bool) == Some(true);
+        // Older bridges did not distinguish narration from a final answer.
+        let final_answer = role == "assistant"
+            && params
+                .get("final_answer")
+                .is_none_or(|v| v.as_bool() == Some(true));
         if role == "assistant" && !kept.trim().is_empty() {
             st.ring.push(Entry {
                 kind: EntryKind::Assistant,
@@ -1035,6 +1045,7 @@ impl Port {
                 role,
                 text: kept,
                 truncated,
+                final_answer,
                 assistant: None,
             },
         );
@@ -1055,7 +1066,10 @@ impl Port {
             .collect();
         let mut st = self.lock();
         st.last_rx = Some(Instant::now());
-        if questions.is_empty() || st.stop.is_some() {
+        if questions.is_empty()
+            || st.stop.is_some()
+            || text_of(params, "session").is_some_and(|id| st.current_id() != Some(id))
+        {
             return json!({ "mirrored": false });
         }
         let dialog = Dialog {
@@ -1071,7 +1085,6 @@ impl Port {
         };
         st.dialogs.retain(|d| d.id != call);
         st.dialogs.push(dialog.clone());
-        st.forms.insert(call.to_string());
         self.emit(&mut st, SessionEvent::DialogOpened { dialog });
         self.publish(&mut st);
         json!({ "mirrored": true })
@@ -1079,7 +1092,7 @@ impl Port {
 
     /// Sends one numbered command and waits for its reply; `Err` when nothing came back.
     async fn command(&self, op: &str, fields: Value) -> Result<Value, String> {
-        self.command_for(op, fields, None).await
+        self.command_for(op, fields, CommandGuard::Current).await
     }
 
     /// Reads the bridge's state again: its idle, the model, thinking and goal it reports, and
@@ -1139,12 +1152,12 @@ impl Port {
         &self,
         op: &str,
         mut fields: Value,
-        model: Option<ModelCommand<'_>>,
+        guard: CommandGuard<'_>,
     ) -> Result<Value, String> {
         let (tx, rx) = oneshot::channel();
         let (wire, n) = {
             let mut st = self.lock();
-            if let Some(model) = model {
+            if let CommandGuard::Bound(model) = guard {
                 st.check_model_session(model)?;
             }
             let Some(wire) = st.wire.as_ref().map(|w| w.tx.clone()) else {
@@ -1156,7 +1169,7 @@ impl Port {
             if let Some(map) = fields.as_object_mut() {
                 map.insert("n".into(), json!(n));
                 map.insert("op".into(), json!(op));
-                if let Some(model) = model {
+                if let CommandGuard::Bound(model) = guard {
                     let (id, file) = model.current;
                     map.insert("session".into(), json!(id));
                     map.insert("file".into(), json!(file));
@@ -1170,13 +1183,22 @@ impl Port {
         let sent = timeout(COMMAND_WAIT, async {
             let permit = wire.reserve().await.map_err(|_| send_error.to_string())?;
             // The bridge queue can fill while the selected conversation or authority changes.
-            if let Some(model) = model {
-                self.lock().check_model_session(model)?;
-                if let Some(target) = model.target {
-                    target.authorize()?;
+            let response = Response::item(0, json!({ "cmd": fields }));
+            match guard {
+                CommandGuard::Current => permit.send(response),
+                CommandGuard::Bound(model) => {
+                    self.lock().check_model_session(model)?;
+                    if let Some(target) = model.target {
+                        target.authorize()?;
+                    }
+                    permit.send(response);
+                }
+                CommandGuard::Form(opening) => {
+                    let st = self.lock();
+                    st.form(opening)?;
+                    permit.send(response);
                 }
             }
-            permit.send(Response::item(0, json!({ "cmd": fields })));
             Ok(())
         })
         .await
@@ -1388,51 +1410,22 @@ impl Control for Session {
             Err(why) => return DeliverOutcome::NotReady(snapshot.status, why),
         };
         let status = snapshot.status;
-        let why = if snapshot.input_blocked {
-            Some("input is blocked".to_string())
-        } else if snapshot.session_id.as_deref() != Some(d.expected_session.as_str()) {
-            Some(format!(
-                "the session is not the expected {}",
-                d.expected_session
-            ))
-        } else if d.text.trim().is_empty() {
-            Some("the text is blank".into())
-        } else {
-            None
-        };
-        if let Some(why) = why {
-            return DeliverOutcome::NotReady(status, why);
+        if snapshot.input_blocked {
+            return DeliverOutcome::NotReady(status, "input is blocked".into());
         }
-        match snapshot.goal.as_ref().map(|goal| goal.status) {
-            Some(GoalStatus::Paused) => {
-                return DeliverOutcome::NotReady(status, "the goal is paused".into());
-            }
-            Some(GoalStatus::Blocked) => {
-                return DeliverOutcome::NotReady(
-                    status,
-                    "the goal is blocked by its budget".into(),
-                );
-            }
-            None
-            | Some(
-                GoalStatus::None | GoalStatus::Active | GoalStatus::Complete | GoalStatus::Dropped,
-            ) => {}
+        if snapshot.session_id.as_deref() != Some(d.expected_session.as_str()) {
+            return DeliverOutcome::NotReady(
+                status,
+                format!("the session is not the expected {}", d.expected_session),
+            );
         }
-        if d.text.len() > TEXT_MAX {
-            return DeliverOutcome::TooLarge("text over 256 KiB".into());
+        if let Some(why) = super::goal_block(snapshot.goal.as_ref()) {
+            return DeliverOutcome::NotReady(status, why.into());
         }
-        let timing_ok = match d.timing {
-            Timing::Idle => status == Status::Idle,
-            Timing::Working => status == Status::Working,
-            Timing::Any => matches!(status, Status::Idle | Status::Working),
-        };
-        if !timing_ok {
-            return DeliverOutcome::wrong_timing(status);
+        if let Err(outcome) = d.check(status, None) {
+            return outcome;
         }
         let idle = status == Status::Idle;
-        if d.steer && idle {
-            return DeliverOutcome::Refused("no running turn to steer".into());
-        }
         let id =
             super::inbox::delivery_id(&d.text).map_or_else(|| super::random_hex(8), str::to_string);
         let text = match self.port.fit(d.text, &id) {
@@ -1575,7 +1568,7 @@ impl Control for Session {
         };
         let reply = self
             .port
-            .command_for("model", fields, Some(command))
+            .command_for("model", fields, CommandGuard::Bound(command))
             .await?;
         if let Some(r) = Self::refused(&reply) {
             return Err(r);
@@ -1670,7 +1663,7 @@ impl Control for Session {
         let (current, revision, generation) = {
             let st = self.port.lock();
             let current = st.current.as_ref().ok_or("the Tern session is not bound")?;
-            if self.port.view != target.view
+            if st.current_revision != target.view
                 || Some(current.0.as_str()) != target.session_id.as_deref()
                 || Some(current.1.as_str()) != target.session_file.as_deref()
                 || Port::status_of(&st) != (Status::Idle, false)
@@ -1691,7 +1684,7 @@ impl Control for Session {
         };
         let reply = self
             .port
-            .command_for("resume_paused_goal", json!({}), Some(bound))
+            .command_for("resume_paused_goal", json!({}), CommandGuard::Bound(bound))
             .await?;
         if let Some(reason) = Self::refused(&reply) {
             return Err(reason);
@@ -1706,42 +1699,32 @@ impl Control for Session {
 
     async fn answer_at(
         &self,
-        session_id: &str,
-        dialog_id: &str,
-        opened: Option<u64>,
+        opening: &super::DialogOpening,
         answer: &Value,
     ) -> Result<(), String> {
-        let dialog = {
+        let _busy = self.begin()?;
+        let frame = {
             let st = self.port.lock();
-            if st.current.as_ref().map(|(id, _)| id.as_str()) != Some(session_id) {
-                return Err("not the current session".into());
-            }
-            if !st.forms.contains(dialog_id) {
-                return Err(
-                    "a dialog in a terminal session belongs to the person at the terminal".into(),
-                );
-            }
-            st.dialogs
-                .iter()
-                .find(|d| d.id == dialog_id && opened.is_none_or(|n| d.opened == n))
-                .cloned()
-                .ok_or("no such dialog")?
+            dialogs::answer_frame(st.form(opening)?, answer)
+                .ok_or("not a valid answer to this form")?
         };
-        let frame =
-            dialogs::answer_frame(&dialog, answer).ok_or("not a valid answer to this form")?;
         let reply = self
             .port
-            .command(
+            .command_for(
                 "form",
-                json!({ "call": dialog_id, "answer": frame.to_map() }),
+                json!({ "call": opening.id, "answer": frame.to_map() }),
+                CommandGuard::Form(opening),
             )
             .await?;
         if let Some(r) = Self::refused(&reply) {
             return Err(r);
         }
+        // The bridge may already have closed this form and opened another under the same ID.
         let mut st = self.port.lock();
-        self.port.close_dialog(&mut st, dialog_id);
-        self.port.publish(&mut st);
+        if st.form(opening).is_ok() {
+            self.port.close_dialog(&mut st, opening.id());
+            self.port.publish(&mut st);
+        }
         Ok(())
     }
 

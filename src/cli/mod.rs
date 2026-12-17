@@ -17,6 +17,9 @@ mod windows_download;
 mod windows_onboarding;
 mod worker;
 
+#[cfg(windows)]
+pub(crate) use windows_onboarding::prerequisite::trusted_omp;
+
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::path::Path;

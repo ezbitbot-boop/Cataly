@@ -160,6 +160,19 @@ pub(crate) fn definition(name: &str) -> Value {
     })
 }
 
+/// Names shared by the lead's stream watches and timers.
+pub(super) fn watch_name(input: &Value) -> Result<&str, String> {
+    p::NAME
+        .text(input)
+        .filter(|name| {
+            name.len() <= 64
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        })
+        .ok_or_else(|| "name: 1 to 64 letters, digits, '-', '_' or '.'".into())
+}
+
 /// `work.workers`: one line per configured worker, for placement from evidence (design 2.6).
 fn workers(views: &[crate::worker::link::View]) -> String {
     if views.is_empty() {
@@ -296,11 +309,24 @@ pub(crate) async fn call(hub: &Arc<Hub>, input: &Value) -> Result<String, String
 /// gives its own answer unchanged, an error included; a running one is waited for a while.
 async fn call_result(hub: &Hub, input: &Value) -> Result<String, String> {
     let call = p::CALL.need(input, 256, true)?;
-    let Some(seen) = hub.links.calls().lookup(&Caller::Lead, call) else {
+    let seen = hub
+        .links
+        .calls()
+        .lookup(&Caller::Lead, call)
+        .await
+        .map_err(|why| {
+            format!(
+                "call {call} reached Cataly, but its answer could not be read back ({why}). Check \
+             what it would have changed (work.status for a work session) before repeating it. \
+             Never repeat a reset spend; list balances and report uncertainty"
+            )
+        })?;
+    let Some(seen) = seen else {
         return Err(format!(
-            "no call {call} reached Cataly since it started at {}: it never arrived, or it came \
-             before that start. Check what it would have changed (work.status for a work \
-             session). Never repeat a reset spend; list balances and report uncertainty",
+            "no call {call} is on record since Cataly started at {}: it never arrived, it came \
+             before that start, or it was refused for lack of room and ran nothing. Check what \
+             it would have changed (work.status for a work session). Never repeat a reset \
+             spend; list balances and report uncertainty",
             crate::jobs::instant_text(hub.started_ms)
         ));
     };

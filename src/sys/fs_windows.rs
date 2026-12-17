@@ -524,11 +524,23 @@ pub(crate) fn create_private_dir(path: &Path) -> Result<(), FsError> {
     private_result(path, create())
 }
 
+/// Preview the same owner and DACL checks as a claim, without creating or tightening anything.
+pub(crate) fn needs_private_dir(path: &Path) -> Result<bool, FsError> {
+    claim_directory(path, false)
+}
+
 /// Tightens only an existing real directory already owned by the token user.
 pub(crate) fn claim_private_dir(path: &Path) -> Result<bool, FsError> {
+    claim_directory(path, true)
+}
+
+fn claim_directory(path: &Path, apply: bool) -> Result<bool, FsError> {
     let claim = || {
         let path = local_path(path)?;
-        let mut pins = pin_directories(&path, true)?;
+        let mut pins = match pin_directories(&path, apply) {
+            Err(e) if !apply && e.kind() == io::ErrorKind::NotFound => return Ok(true),
+            result => result?,
+        };
         let file = directory(&path, READ_CONTROL | FILE_READ_ATTRIBUTES, FILE_SHARE_READ)?;
         let descriptor = GetSecurityInfo(
             &file,
@@ -538,6 +550,9 @@ pub(crate) fn claim_private_dir(path: &Path) -> Result<bool, FsError> {
         require_owner(&descriptor)?;
         if check_access(&descriptor, Access::Private).is_ok() {
             return Ok(false);
+        }
+        if !apply {
+            return Ok(true);
         }
         drop(file);
         drop(pins.pop());

@@ -21,9 +21,9 @@ pub(crate) use windows::local_path as windows_local_path;
 pub(crate) use windows::{
     canonical_private_directory, check_owner_handle, check_private_dir, check_private_handle,
     check_transcript_handle, claim_private_dir, create_private, create_private_dir,
-    ensure_private_dir, lock_file, open_append_private, open_checked_private, open_checked_sidecar,
-    open_workspace_file, owner_sid, pin_private_storage, pin_workspace_dir, set_owner_only,
-    windows_no_reparse, windows_transcript_path, workspace_stream,
+    ensure_private_dir, lock_file, needs_private_dir, open_append_private, open_checked_private,
+    open_checked_sidecar, open_workspace_file, owner_sid, pin_private_storage, pin_workspace_dir,
+    set_owner_only, windows_no_reparse, windows_transcript_path, workspace_stream,
 };
 
 /// A file-system operation failed or found a file that is not safely the owner's.
@@ -91,6 +91,23 @@ pub(crate) fn ensure_private_dir(path: &Path) -> Result<(), FsError> {
     check_private_dir(path)
 }
 
+/// Whether setup would need to create or tighten one of Cataly's own directories.
+#[cfg(unix)]
+pub(crate) fn needs_private_dir(path: &Path) -> Result<bool, FsError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() && meta.uid() == super::own_uid() => Ok(meta.mode() & 0o077 != 0),
+        Ok(meta) => {
+            check_owner_only(path, &meta)?;
+            Err(FsError::NotPrivate {
+                path: path.to_path_buf(),
+                reason: "not a directory",
+            })
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(FsError::io(path, e)),
+    }
+}
+
 /// [`ensure_private_dir`] for a folder that is Cataly's own by name (its config, secrets and state
 /// folders): an existing one that is the owner's real directory but open to group or others (an
 /// earlier run under a loose umask made it so) is tightened to 0700 instead of refused. Returns
@@ -98,11 +115,7 @@ pub(crate) fn ensure_private_dir(path: &Path) -> Result<(), FsError> {
 #[cfg(unix)]
 pub(crate) fn claim_private_dir(path: &Path) -> Result<bool, FsError> {
     create_private_dirs(path)?;
-    let meta = fs::symlink_metadata(path).map_err(|e| FsError::io(path, e))?;
-    let tighten = meta.is_dir()
-        && !meta.file_type().is_symlink()
-        && meta.uid() == super::own_uid()
-        && meta.mode() & 0o077 != 0;
+    let tighten = needs_private_dir(path)?;
     if tighten {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))
             .map_err(|e| FsError::io(path, e))?;
@@ -190,11 +203,13 @@ fn check_owner_only(path: &Path, meta: &fs::Metadata) -> Result<(), FsError> {
     Ok(())
 }
 
+/// Validate and inspect the same open file that will supply the bytes. Opening a FIFO
+/// must not block before we can reject it as a non-regular file.
 #[cfg(unix)]
-fn open_checked_private(path: &Path) -> Result<Option<(File, u64)>, FsError> {
+pub(crate) fn private_reader(path: &Path) -> Result<Option<(File, fs::Metadata)>, FsError> {
     let file = match OpenOptions::new()
         .read(true)
-        .custom_flags(nofollow())
+        .custom_flags(nofollow() | rustix::fs::OFlags::NONBLOCK.bits().cast_signed())
         .open(path)
     {
         Ok(file) => file,
@@ -212,21 +227,23 @@ fn open_checked_private(path: &Path) -> Result<Option<(File, u64)>, FsError> {
     };
     let meta = file.metadata().map_err(|e| FsError::io(path, e))?;
     check_private_file(path, &meta)?;
-    Ok(Some((file, meta.len())))
+    Ok(Some((file, meta)))
+}
+
+#[cfg(windows)]
+pub(crate) fn private_reader(path: &Path) -> Result<Option<(File, fs::Metadata)>, FsError> {
+    open_checked_private(path)?
+        .map(|file| {
+            let meta = file.metadata().map_err(|e| FsError::io(path, e))?;
+            Ok((file, meta))
+        })
+        .transpose()
 }
 
 /// Reads an owner-only file of at most `limit` bytes. A missing file is `Ok(None)`.
 pub(crate) fn read_private(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, FsError> {
-    let opened = open_checked_private(path)?;
-    #[cfg(windows)]
-    let opened = opened
-        .map(|file| {
-            let len = file.metadata().map_err(|e| FsError::io(path, e))?.len();
-            Ok::<_, FsError>((file, len))
-        })
-        .transpose()?;
-    opened
-        .map(|(file, len)| read_bounded(path, file, len, limit))
+    private_reader(path)?
+        .map(|(file, meta)| read_bounded(path, file, meta.len(), limit))
         .transpose()
 }
 

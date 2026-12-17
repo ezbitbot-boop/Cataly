@@ -78,14 +78,9 @@ impl Credentials {
     /// `account_sid` with `api_key` and `api_secret`.
     pub(crate) fn read(path: &Path) -> Result<Self, String> {
         let text = crate::relay::intake::read_secret(path)?;
-        let value = |key: &str| {
-            text.lines().find_map(|l| {
-                let (k, v) = l.split_once('=')?;
-                (k.trim() == key).then(|| v.trim())
-            })
-        };
-        let account =
-            value("account_sid").ok_or(format!("{}: no account_sid line", path.display()))?;
+        let value = |key| super::credential_field(&text, key);
+        let account = value("account_sid")
+            .ok_or_else(|| format!("{}: no account_sid line", path.display()))?;
         let api = value("api_key").zip(value("api_secret"));
         Self::new(account, value("auth_token"), api).map_err(|e| format!("{}: {e}", path.display()))
     }

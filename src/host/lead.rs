@@ -103,6 +103,8 @@ pub(crate) struct View {
     pub(crate) phase: Phase,
     pub(crate) reason: Option<String>,
     pub(crate) session: Option<Snapshot>,
+    /// Includes the persisted block while no live session can report it.
+    pub(crate) quota_blocked: bool,
     /// Pending entries that start a turn (urgent or the owner's).
     pub(crate) waiting: usize,
     /// Pending quiet notes; by design they wait for the next wake.
@@ -2379,14 +2381,15 @@ impl<R: Runtime> Lead<R> {
                 Ok((
                     reads.lead_target(pin.as_deref())?,
                     reads.startup_episode(LEAD)?,
+                    phase != Phase::Live && reads.meta(QUOTA_KEY)?.is_some_and(|q| !q.is_empty()),
                 ))
             })
             .await;
-        let (anchor, recovery) = match metadata {
-            Ok((selected, recovery)) => (anchor_view(selected), recovery),
+        let (anchor, recovery, kept_quota) = match metadata {
+            Ok((selected, recovery, quota)) => (anchor_view(selected), recovery, quota),
             Err(error) => {
                 reason = Some(format!("identity/recovery status unavailable: {error}"));
-                (None, None)
+                (None, None, false)
             }
         };
         let notice = (phase == Phase::Held).then(|| {
@@ -2401,10 +2404,14 @@ impl<R: Runtime> Lead<R> {
                 .filter(|(l, _)| l.state == "pending" && l.wakes == wakes)
                 .count()
         };
+        let current = self.current();
+        let session = current.as_ref().map(|s| (*s.snapshot()).clone());
         let mut view = View {
             phase,
             reason,
-            session: self.current().map(|s| (*s.snapshot()).clone()),
+            quota_blocked: kept_quota
+                || session.as_ref().is_some_and(|s| s.quota_blocked.is_some()),
+            session,
             waiting: pending(true),
             notes: pending(false),
             sent: count("sent"),
@@ -2415,7 +2422,7 @@ impl<R: Runtime> Lead<R> {
             attempt: self.attempt().clone(),
             recovering,
             notice,
-            model_check: self.current().and_then(|s| s.model_check()),
+            model_check: current.and_then(|s| s.model_check()),
             startup: Vec::new(),
         };
         view.startup = view.startup_lines(now_ms(), language);
@@ -2636,6 +2643,7 @@ mod tests {
             phase: Phase::Held,
             reason: None,
             session: None,
+            quota_blocked: false,
             waiting: 0,
             notes: 0,
             sent: 0,

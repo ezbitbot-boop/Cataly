@@ -22,7 +22,7 @@ use super::{Rest, Snowflake, nonce, rooms};
 use crate::config::Language;
 use crate::host::dialogs::DialogKind;
 use crate::host::dialogs::Question;
-use crate::host::{Dialog, Runtime};
+use crate::host::{Control, Dialog, DialogOpening, Runtime};
 use crate::lanes::LaneDialog;
 use crate::log;
 use crate::relay::Inbound;
@@ -129,8 +129,8 @@ struct Card {
     draft: Vec<panel::Val>,
     /// Further messages of a card that one message cannot hold.
     extra: Vec<Snowflake>,
-    /// The exact work session and opening this card may answer.
-    lane: Option<LaneDialog>,
+    /// Proofs have their own identity. Every OMP card binds to one opening.
+    target: Option<Target>,
 }
 
 impl Card {
@@ -147,17 +147,26 @@ impl Card {
     }
 }
 
+#[derive(Debug, Clone)]
+enum Target {
+    Lead(DialogOpening),
+    Lane(LaneDialog),
+}
+
 /// Registry keys are separate from the IDs OMP accepts. Different children can ask the same
 /// question under the same ID, even before an earlier press has been acknowledged.
 struct Pending {
     key: String,
     dialog: Dialog,
-    lane: Option<LaneDialog>,
+    target: Target,
 }
 
 impl Pending {
     fn lane_key(&self) -> Option<&str> {
-        self.lane.as_ref().map(|lane| lane.key.as_str())
+        match &self.target {
+            Target::Lead(_) => None,
+            Target::Lane(lane) => Some(&lane.key),
+        }
     }
 }
 
@@ -864,16 +873,19 @@ impl<T: Runtime> Intake<T> {
 
     /// Keeps the cards in step with the lead's dialogs, work-session dialogs and submitted proofs.
     pub(super) async fn sync_cards(self: &Arc<Self>) {
-        let snapshot = self.lead.snapshot();
-        let mut pending: Vec<_> = snapshot
-            .iter()
-            .flat_map(|s| &s.dialogs)
-            .map(|dialog| Pending {
-                key: format!("lead:{}", dialog.id),
-                dialog: dialog.clone(),
-                lane: None,
-            })
-            .collect();
+        let mut pending = Vec::new();
+        if let Some(snapshot) = self.lead.snapshot()
+            && let Some(session) = &snapshot.session_id
+        {
+            for dialog in &snapshot.dialogs {
+                let opening = DialogOpening::new(snapshot.view, session, dialog);
+                pending.push(Pending {
+                    key: format!("lead:{opening}"),
+                    dialog: dialog.clone(),
+                    target: Target::Lead(opening),
+                });
+            }
+        }
         for (lane, dialog) in self.lanes.card_dialogs().await {
             if !dialog.asks_eval()
                 && !lane
@@ -885,7 +897,7 @@ impl<T: Runtime> Intake<T> {
             pending.push(Pending {
                 key: lane.card_key(),
                 dialog,
-                lane: Some(lane),
+                target: Target::Lane(lane),
             });
         }
         let live: HashSet<_> = pending.iter().map(|p| p.key.as_str()).collect();
@@ -928,30 +940,29 @@ impl<T: Runtime> Intake<T> {
         self.sync_proofs().await;
     }
 
-    /// The open dialog a card answers: the lead's, or a lane's.
-    fn live_dialog(&self, card: &Card) -> Option<Dialog> {
-        match &card.lane {
-            None => {
-                let id = card.dialog.strip_prefix("lead:")?;
-                self.lead
-                    .snapshot()?
-                    .dialogs
-                    .iter()
-                    .find(|d| d.id == id)
-                    .cloned()
-            }
-            Some(lane) => self.lanes.pending_dialog(lane),
+    /// Read only the opening that produced the card, never a replacement under the same ID.
+    fn live_dialog<V>(&self, target: &Target, read: impl FnOnce(&Dialog) -> V) -> Option<V> {
+        match target {
+            Target::Lead(opening) => opening.pending(self.lead.snapshot()?.as_ref()).map(read),
+            Target::Lane(lane) => self.lanes.pending_dialog(lane, read),
         }
     }
 
-    /// Answers a card's dialog as the owner.
+    fn current_card(&self, card: &Card) -> bool {
+        card.target
+            .as_ref()
+            .is_none_or(|target| self.live_dialog(target, |_| ()).is_some())
+    }
+
+    fn choice(&self, card: &Card, index: usize) -> Option<Value> {
+        self.live_dialog(card.target.as_ref()?, |d| answer_of(card, d, index))?
+    }
+
+    /// The runtime rechecks the selected opening under its session lock.
     async fn answer_live(&self, card: &Card, answer: &Value) -> Result<(), String> {
-        match &card.lane {
-            None => {
-                let id = card.dialog.strip_prefix("lead:").ok_or("not a question")?;
-                self.lead.answer(id, answer).await
-            }
-            Some(lane) => {
+        match card.target.as_ref().ok_or("not a question")? {
+            Target::Lead(opening) => self.lead.live()?.answer_at(opening, answer).await,
+            Target::Lane(lane) => {
                 if card.kind != Kind::Approval && !self.watches_command_room(card.channel, true) {
                     return Err("the work thread is no longer watched".into());
                 }
@@ -1115,9 +1126,9 @@ impl<T: Runtime> Intake<T> {
         if !self.cards.lock().skipped.insert(pending.key.clone()) {
             return;
         }
-        let room = match &pending.lane {
-            Some(lane) => lane.thread.map(|thread| (thread, None)),
-            None => self
+        let room = match &pending.target {
+            Target::Lane(lane) => lane.thread.map(|thread| (thread, None)),
+            Target::Lead(_) => self
                 .route(true)
                 .await
                 .or_else(|| self.settings().home().map(|c| (c, None))),
@@ -1146,10 +1157,10 @@ impl<T: Runtime> Intake<T> {
     /// `cataly work answer`; no failure here may answer it or an unrelated lead dialog.
     async fn cannot_post(&self, pending: &Pending, why: &str) {
         if pending.dialog.kind == DialogKind::Approval {
-            if pending.lane.is_none() {
-                self.deny(&pending.dialog, why).await;
+            if let Target::Lead(opening) = &pending.target {
+                self.deny(opening, why).await;
             }
-        } else if pending.lane.is_some() {
+        } else if matches!(pending.target, Target::Lane(_)) {
             return self.stay_local(pending).await;
         }
         self.cards.lock().skipped.insert(pending.key.clone());
@@ -1159,8 +1170,8 @@ impl<T: Runtime> Intake<T> {
     /// channel when a lane has no thread.
     async fn card_route(&self, pending: &Pending) -> Option<(Snowflake, Option<Snowflake>)> {
         let approval = pending.dialog.kind == DialogKind::Approval;
-        match &pending.lane {
-            Some(lane) => {
+        match &pending.target {
+            Target::Lane(lane) => {
                 let channel = match lane.thread {
                     Some(thread) => thread,
                     None if approval => self.settings().home()?,
@@ -1168,7 +1179,7 @@ impl<T: Runtime> Intake<T> {
                 };
                 Some((channel, None))
             }
-            None => self.route(approval).await,
+            Target::Lead(_) => self.route(approval).await,
         }
     }
 
@@ -1176,14 +1187,15 @@ impl<T: Runtime> Intake<T> {
     async fn post_card(self: &Arc<Self>, pending: &Pending) {
         let lang = self.language;
         let approvals = self.settings().remote_approvals.then_some(lang);
-        if let Some(lane) = &pending.lane {
-            if pending.dialog.asks_eval() && approvals.is_none() {
-                self.cards.lock().skipped.insert(pending.key.clone());
-                return;
-            }
-            if self.lanes.pending_dialog(lane).is_none() {
-                return;
-            }
+        if matches!(pending.target, Target::Lane(_))
+            && pending.dialog.asks_eval()
+            && approvals.is_none()
+        {
+            self.cards.lock().skipped.insert(pending.key.clone());
+            return;
+        }
+        if self.live_dialog(&pending.target, |_| ()).is_none() {
+            return;
         }
         let Some((kind, head, choices, recommended)) =
             card_of(&pending.dialog, lang, approvals, pending.lane_key())
@@ -1257,7 +1269,7 @@ impl<T: Runtime> Intake<T> {
             draft: items.as_deref().map_or_default(panel::draft),
             items,
             extra: Vec::new(),
-            lane: pending.lane.clone(),
+            target: Some(pending.target.clone()),
         };
         if !self.publish_card(card, components).await {
             return self
@@ -1315,13 +1327,13 @@ impl<T: Runtime> Intake<T> {
         }
     }
 
-    async fn deny(&self, dialog: &Dialog, why: &str) {
+    async fn deny(&self, opening: &DialogOpening, why: &str) {
         log::warn("remote approval denied", &[("reason", &why)]);
-        if let Err(e) = self
-            .lead
-            .answer(&dialog.id, &json!({ "value": "Deny" }))
-            .await
-        {
+        let result = match self.lead.live() {
+            Ok(session) => session.answer_at(opening, &json!({"value": "Deny"})).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = result {
             log::warn("approval not denied", &[("error", &e)]);
         }
     }
@@ -1357,11 +1369,7 @@ impl<T: Runtime> Intake<T> {
             active.discord.owners() == self.owners
                 && active.discord.form_default_after == Some(quiet)
         };
-        let Some(live) = self.live_dialog(&card).filter(|_| enabled) else {
-            self.cards.reopen(dialog);
-            return;
-        };
-        let Some(answer) = answer_of(&card, &live, index) else {
+        let Some(answer) = self.choice(&card, index).filter(|_| enabled) else {
             self.cards.reopen(dialog);
             return;
         };
@@ -1459,7 +1467,7 @@ impl<T: Runtime> Intake<T> {
         if !press.by_owner(self.application, &self.owners) || press.channel != card.channel {
             return self.refuse(&press, words.owner_only).await;
         }
-        if card.lane.is_some() && self.live_dialog(&card).is_none() {
+        if !self.current_card(&card) {
             return self.refuse(&press, words.closed).await;
         }
         let Some(action) = press
@@ -1508,6 +1516,7 @@ impl<T: Runtime> Intake<T> {
         changes: Option<Vec<(usize, panel::Val)>>,
     ) -> bool {
         let result = self.rest.callback(press, json!({"type": 6})).await;
+        let current_card = self.current_card(card);
         // A delayed answer must not outlive the intake or grant a former owner permission.
         let authorized = {
             let active = self.jobs.ctx().config.borrow();
@@ -1522,7 +1531,7 @@ impl<T: Runtime> Intake<T> {
             if current.message != card.message || current.state != State::Taking {
                 return false;
             }
-            if result.is_ok() && authorized {
+            if result.is_ok() && authorized && current_card {
                 // Commit an entire draft edit while we still hold the reservation. A final
                 // answer instead keeps it until submission closes the card.
                 if let Some(changes) = changes {
@@ -1542,10 +1551,7 @@ impl<T: Runtime> Intake<T> {
             // A replay of an already acknowledged interaction says nothing about the first
             // press's outcome. Do not contradict its result.
             // A local answer can also have closed the OMP dialog during the wait.
-            if authorized
-                && error.code != Some(40060)
-                && (matches!(card.kind, Kind::Proof { .. }) || self.live_dialog(card).is_some())
-            {
+            if authorized && error.code != Some(40060) && current_card {
                 let seed = format!("unconfirmed:{}:{}", self.bot, press.id);
                 self.question_notice(
                     card.channel,
@@ -1561,8 +1567,7 @@ impl<T: Runtime> Intake<T> {
 
     /// Submits choice `index` of a taken card and closes the card.
     async fn submit(&self, card: Card, index: usize, done: String) {
-        let live = self.live_dialog(&card);
-        if let Some(answer) = live.as_ref().and_then(|d| answer_of(&card, d, index)) {
+        if let Some(answer) = self.choice(&card, index) {
             self.submit_value(card, answer, done).await;
         } else {
             self.cards.remove(&card.dialog);
@@ -1573,7 +1578,7 @@ impl<T: Runtime> Intake<T> {
 
     /// Submits an answer of a taken card and closes the card.
     async fn submit_value(&self, card: Card, answer: Value, done: String) {
-        let outcome = if self.live_dialog(&card).is_some() {
+        let outcome = if self.current_card(&card) {
             self.answer_live(&card, &answer).await
         } else {
             Err("the question was already answered".into())
@@ -1914,7 +1919,7 @@ mod tests {
             draft: items.as_deref().map_or_default(panel::draft),
             items,
             extra: Vec::new(),
-            lane: None,
+            target: None,
         }
     }
 

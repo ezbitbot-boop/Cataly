@@ -122,6 +122,8 @@ struct State {
     /// the bot is in, and the bot's avatar and banner hashes with the data each was set from.
     token: Option<String>,
     app_flags: u64,
+    /// Discord error code when changing the intent requires Developer Portal approval.
+    intent_error: Option<u64>,
     /// The application's interactions endpoint URL; set, buttons do not come over the Gateway.
     interactions_url: Option<String>,
     guilds: Vec<Value>,
@@ -578,6 +580,10 @@ impl FakeDiscord {
         self.state.lock().unwrap().app_flags = flags;
     }
 
+    pub fn refuse_intent(&self) {
+        self.state.lock().unwrap().intent_error = Some(50013);
+    }
+
     /// Gives the application an interactions endpoint URL, so presses would not reach the Gateway.
     pub fn set_interactions_url(&self, url: &str) {
         self.state.lock().unwrap().interactions_url = Some(url.into());
@@ -954,6 +960,9 @@ fn setup_route(
         ("PATCH", ["applications", "@me"]) => {
             // Only the limited intent flags may be changed by a bot.
             if let Some(asked) = body["flags"].as_u64() {
+                if let Some(code) = s.intent_error {
+                    return Some(reply(403, &json!({ "code": code })));
+                }
                 let limited = (1 << 13) | (1 << 15) | (1 << 19);
                 s.app_flags = (s.app_flags & !limited) | (asked & limited);
             }

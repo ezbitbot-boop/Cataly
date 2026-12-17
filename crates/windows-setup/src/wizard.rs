@@ -1,16 +1,19 @@
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::mpsc::TryRecvError;
-use std::thread::{self, JoinHandle};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread;
+use std::time::Duration;
 
 use winsafe::{self as win, co, gui, prelude::*};
 
-use super::onboarding::{Completion, Event, Guide, Mode, Session};
+use super::onboarding::{
+    Completion, DIAGNOSE_LIMIT, Event, Guide, Mode, RECOVER_LIMIT, STOP_LIMIT, Session,
+};
 use crate::status::{Action, Report};
 
 #[path = "monitor.rs"]
 mod monitor;
-use super::{ARGUMENTS, FIXTURE, Installation, TITLE, install};
+use super::{ARGUMENTS, FIXTURE, INSTALL_LIMIT, Installation, TIMEOUT, TITLE, install};
 use crate::choices::{Menu, PAGE_SIZE, chat_menu, page_range};
 use monitor::Monitor;
 
@@ -96,6 +99,34 @@ fn newer_setup(installed: &str, arguments: &str) -> bool {
 }
 
 #[test]
+fn every_waiting_stage_has_an_outer_bound_and_timeouts_offer_no_retry() {
+    for stage in [
+        Stage::Checking { recover: false },
+        Stage::Checking { recover: true },
+        Stage::Installing,
+        Stage::Stopping,
+    ] {
+        assert!(stage.limit().is_some());
+    }
+    // Waiting for a person is never a timeout.
+    for stage in [
+        Stage::Connecting,
+        Stage::PlainPrompt,
+        Stage::Apply,
+        Stage::TimedOut,
+    ] {
+        assert!(stage.limit().is_none());
+    }
+    assert!(Stage::Installing.limit() > Some(INSTALL_LIMIT));
+    assert!(Stage::TimedOut == Stage::after_install_error(TIMEOUT, true));
+    let held = "OMP preparation failed with status 6: Select a compatible OMP";
+    assert!(Stage::Connect == Stage::after_install_error(held, true));
+    assert!(Stage::InstallFailed == Stage::after_install_error(held, false));
+    let other = "OMP preparation failed with status 1: Select a compatible OMP";
+    assert!(Stage::InstallFailed == Stage::after_install_error(other, true));
+}
+
+#[test]
 fn offers_an_update_only_for_a_newer_release() {
     assert!(newer_setup("0.2.9", "-Tag 'v0.2.19'"));
     assert!(!newer_setup("0.2.19", "-Tag 'v0.2.19'"));
@@ -110,6 +141,7 @@ enum Stage {
     Install,
     Installing,
     InstallFailed,
+    TimedOut,
     Connect,
     Connecting,
     Choice,
@@ -125,8 +157,38 @@ enum Stage {
 }
 
 impl Stage {
-    fn failure_text(self) -> (&'static str, &'static str) {
-        match self {
+    // Also bound time spent opening the installed files, spawning, and draining output.
+    // The worker normally reports its own deadline first.
+    fn limit(self) -> Option<Duration> {
+        let budget = match self {
+            Self::Checking { recover: false } => DIAGNOSE_LIMIT,
+            Self::Checking { recover: true } => RECOVER_LIMIT,
+            Self::Installing => INSTALL_LIMIT,
+            Self::Stopping => STOP_LIMIT,
+            _ => return None,
+        };
+        Some(budget + STOP_LIMIT)
+    }
+
+    fn after_install_error(error: &str, existing: bool) -> Self {
+        if error == TIMEOUT {
+            Self::TimedOut
+        } else if existing && error.starts_with("OMP preparation failed with status 6:") {
+            Self::Connect
+        } else {
+            Self::InstallFailed
+        }
+    }
+
+    fn failure_text(self) -> (&'static str, &'static str, &'static str, &'static str) {
+        let (heading, hint) = match self {
+            Self::TimedOut => (
+                tr("Setup timed out", "설정 시간이 초과됐어요"),
+                tr(
+                    "Work may still be running. Wait for it to finish, then reopen Setup\nto check the result. Do not delete CatalyData.",
+                    "아직 작업이 진행 중일 수 있어요. 작업이 끝난 뒤 이 프로그램을 다시 열어\n결과를 확인하세요. CatalyData는 지우지 마세요.",
+                ),
+            ),
             Self::InstallFailed => (
                 tr("Installation stopped", "설치를 마치지 못했어요"),
                 tr(
@@ -148,7 +210,13 @@ impl Stage {
                     "Cataly는 설치된 상태예요. 아래 원인을 확인한 뒤 다시 시도하세요.",
                 ),
             ),
-        }
+        };
+        let action = if self == Self::TimedOut {
+            ""
+        } else {
+            tr("&Retry", "다시 시도")
+        };
+        (heading, hint, action, tr("Close", "닫기"))
     }
 
     fn can_connect(self) -> bool {
@@ -184,7 +252,7 @@ struct Wizard {
     close: gui::Button,
     action: gui::Button,
     stage: Stage,
-    installer: Option<JoinHandle<Installation>>,
+    installer: Option<Receiver<Installation>>,
     installed: Option<Installation>,
     session: Option<Session>,
     log: String,
@@ -346,12 +414,11 @@ impl Wizard {
                 "",
                 "",
             ),
-            Stage::InstallFailed | Stage::ConnectFailed | Stage::Unconfirmed => {
-                let (heading, hint) = stage.failure_text();
-                (heading, hint, tr("&Retry", "다시 시도"), close)
+            Stage::TimedOut | Stage::InstallFailed | Stage::ConnectFailed | Stage::Unconfirmed => {
+                stage.failure_text()
             }
             Stage::Connect => (
-                tr("Cataly is installed", "설치가 끝났어요"),
+                tr("Cataly is installed", "Cataly가 설치되어 있어요"),
                 tr(
                     "Choose Connect Discord to set up your AI and Discord bot.\nYou can also return later by opening Setup again.",
                     "‘Discord 연결’을 누르면 AI 계정부터 고를 수 있어요.\n나중에 연결하려면 이 설치 프로그램을 다시 열어 주세요.",
@@ -436,7 +503,11 @@ impl Wizard {
     fn screen(&mut self, stage: Stage) -> win::AnyResult<()> {
         let (heading, status, action, close) = self.labels(stage);
         let current = match stage {
-            Stage::Install | Stage::Installing | Stage::InstallFailed | Stage::Checking { .. } => 0,
+            Stage::Install
+            | Stage::Installing
+            | Stage::InstallFailed
+            | Stage::TimedOut
+            | Stage::Checking { .. } => 0,
             Stage::Finish | Stage::Unconfirmed | Stage::Report(_) => 2,
             _ => 1,
         };
@@ -518,7 +589,7 @@ impl Wizard {
         ] {
             show(hwnd, false);
         }
-        show(self.sign_in.hwnd(), stage == Stage::Connect);
+        show(self.sign_in.hwnd(), stage.can_connect());
         for radio in self.choices.iter() {
             show(radio.hwnd(), false);
         }
@@ -567,7 +638,7 @@ impl Wizard {
                 Action::Install => self.offer_install()?,
                 Action::Recover => self.check(true)?,
                 Action::Recheck => self.check(false)?,
-                Action::Configure => self.connect()?,
+                Action::Configure => self.offer_connection()?,
             },
             Stage::Connect | Stage::ConnectFailed | Stage::Unconfirmed => self.connect()?,
             Stage::Choice => {
@@ -589,7 +660,11 @@ impl Wizard {
             Stage::Acknowledge => self.send_answer(String::new())?,
             Stage::CodexRequired => self.send_answer("retry".into())?,
             Stage::Finish => return Ok(true),
-            Stage::Installing | Stage::Connecting | Stage::Checking { .. } | Stage::Stopping => {}
+            Stage::Installing
+            | Stage::Connecting
+            | Stage::Checking { .. }
+            | Stage::Stopping
+            | Stage::TimedOut => {}
         }
         Ok(false)
     }
@@ -600,11 +675,14 @@ impl Wizard {
         let prepare = !FIXTURE && self.monitor.prepare.is_checked();
         self.monitor.prepared = prepare;
         self.monitor.completed = false;
-        let (sender, receiver) = std::sync::mpsc::channel();
-        match thread::Builder::new().spawn(move || install(Some(sender), prepare)) {
-            Ok(worker) => {
+        let (sender, receiver) = mpsc::channel();
+        let (finish, result) = mpsc::channel();
+        match thread::Builder::new().spawn(move || {
+            let _ = finish.send(install(Some(sender), prepare));
+        }) {
+            Ok(_) => {
                 self.monitor.updates = Some(receiver);
-                self.installer = Some(worker);
+                self.installer = Some(result);
                 self.screen(Stage::Installing)?;
             }
             Err(err) => {
@@ -636,13 +714,45 @@ impl Wizard {
                 self.log.clear();
                 self.append_log(error);
                 self.redraw_log()?;
-                Stage::InstallFailed
+                Stage::after_install_error(error, self.monitor.version.is_some())
             }
         };
+        let select_omp = stage == Stage::Connect && result.is_err();
         self.installed = Some(result);
         self.screen(stage)?;
-        self.action.hwnd().SetFocus();
+        if select_omp {
+            self.sign_in.set_check(false);
+            surface::set(
+                &self.heading,
+                tr(
+                    "Choose a compatible OMP first",
+                    "먼저 호환되는 OMP를 선택하세요",
+                ),
+            )?;
+            surface::set(
+                &self.status,
+                tr(
+                    "Connect Discord and apply your OMP choice to the installed version.\nThen reopen Setup to retry the update.",
+                    "Discord 연결에서 설치된 버전에 쓸 OMP를 선택해 저장하세요.\n그런 다음 설치 프로그램을 다시 열어 업데이트하세요.",
+                ),
+            )?;
+        }
+        if stage == Stage::TimedOut {
+            self.close.hwnd().SetFocus();
+        } else {
+            self.action.hwnd().SetFocus();
+        }
         Ok(false)
+    }
+
+    fn offer_connection(&mut self) -> win::AnyResult<()> {
+        if matches!(self.stage, Stage::Report(_)) {
+            // No flag leaves an existing registration alone. Never request one silently.
+            self.sign_in.set_check(false);
+            self.screen(Stage::Connect)?;
+            self.sign_in.hwnd().SetFocus();
+        }
+        Ok(())
     }
 
     fn connect(&mut self) -> win::AnyResult<()> {
@@ -1142,6 +1252,9 @@ impl Wizard {
     }
 
     fn end_session(&mut self, result: Result<(), String>) -> win::AnyResult<bool> {
+        if matches!(&result, Err(error) if error == TIMEOUT) {
+            return self.timed_out();
+        }
         match self.stage {
             Stage::Stopping => {
                 self.session = None;
@@ -1153,6 +1266,17 @@ impl Wizard {
         Ok(false)
     }
 
+    fn timed_out(&mut self) -> win::AnyResult<bool> {
+        self.session = None;
+        self.installer = None;
+        self.monitor.updates = None;
+        self.guide = None;
+        self.installed = Some(Err(TIMEOUT.into()));
+        self.screen(Stage::TimedOut)?;
+        self.close.hwnd().SetFocus();
+        Ok(false)
+    }
+
     fn tick(&mut self) -> win::AnyResult<bool> {
         if let Some(updates) = &self.monitor.updates {
             let latest = updates.try_iter().last();
@@ -1161,15 +1285,27 @@ impl Wizard {
             }
         }
         self.refresh_time()?;
-        if self.installer.as_ref().is_some_and(JoinHandle::is_finished)
-            && let Some(worker) = self.installer.take()
-        {
-            return self.complete_install(
-                worker
-                    .join()
-                    .unwrap_or_else(|_| Err("The signed installer stopped unexpectedly.".into())),
-            );
+        if let Some(installer) = &self.installer {
+            match installer.try_recv() {
+                Ok(result) => {
+                    self.installer = None;
+                    return self.complete_install(result);
+                }
+                Err(TryRecvError::Disconnected) => return self.timed_out(),
+                Err(TryRecvError::Empty) => {}
+            }
         }
+        if self
+            .stage
+            .limit()
+            .is_some_and(|limit| self.monitor.since.elapsed() >= limit)
+        {
+            return self.timed_out();
+        }
+        self.drain_session()
+    }
+
+    fn drain_session(&mut self) -> win::AnyResult<bool> {
         let mut changed = false;
         for _ in 0..64 {
             let Some(session) = &self.session else { break };
@@ -1519,9 +1655,10 @@ pub(super) fn run() -> win::AnyResult<Option<Installation>> {
     });
     let result = window.run_main(None);
     let mut wizard = wizard.borrow_mut();
-    if let Some(worker) = wizard.installer.take() {
-        // Do not return partway through the signed install on a window error.
-        let _ = worker.join();
+    if let Some(installer) = wizard.installer.take() {
+        // Respect the original deadline even if the window fails late in activation.
+        let remaining = INSTALL_LIMIT.saturating_sub(wizard.monitor.since.elapsed());
+        let _ = installer.recv_timeout(remaining);
     }
     if let Some(session) = wizard.session.take() {
         session.stop_and_wait();

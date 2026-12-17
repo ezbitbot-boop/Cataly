@@ -1,6 +1,8 @@
 //! Event destinations record an attempt before sending. An uncertain delivery gets at most one
 //! replay while receiver deduplication is known to apply; otherwise it remains visible and the
 //! router continues with other destinations. Local commands are never replayed after uncertainty.
+//! Only a direct Discord post has proof: its bot, endpoint, nonce and resolved channel must still
+//! match. A missing or legacy receipt, including an ops-panel handoff, never authorizes a replay.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -10,11 +12,11 @@ use std::time::Duration;
 use futures_util::future::Either;
 use tokio::time::timeout;
 
-use crate::config::Destination;
+use crate::config::{Config, Destination};
 use crate::log;
-use crate::relay::discord::{ChannelRef, Sent};
+use crate::relay::discord::{self, ChannelRef, Rest, Sent, Snowflake};
 use crate::relay::text::{DISCORD_LIMIT, utf16_len};
-use crate::store::{Delivery, EventRecord};
+use crate::store::{Delivery, DeliveryAttempt, EventRecord};
 use crate::sys::ErrorClass;
 use crate::sys::command::{self, KILL_GRACE, Output, Spec};
 
@@ -26,6 +28,8 @@ const DESTINATION_OUTPUT_CAP: u64 = 64 * 1024;
 /// One messenger delivery, all parts and retries included (WS req. 64).
 const DISCORD_DEADLINE: Duration = Duration::from_secs(30);
 const PAGE: u32 = 256;
+// Change the proof version if event rendering or the per-part nonce protocol changes.
+const PROOF_VERSION: &str = "discord-event-v1:";
 
 pub(super) async fn router(ctx: Arc<Ctx>) -> Result<(), JobsError> {
     let mut shutdown = ctx.shutdown.clone();
@@ -47,38 +51,39 @@ async fn deliver_waiting(ctx: &Arc<Ctx>) -> Result<(), JobsError> {
         return Ok(());
     }
     let full_page = waiting.len() == PAGE as usize;
-    let config = ctx.config();
     let mut shutdown = ctx.shutdown.clone();
     let mut waiting = waiting.into_iter().peekable();
     let mut cached: Option<(i64, Option<Arc<EventRecord>>)> = None;
     while let Some(pending) = waiting.next() {
         let event_id = pending.event_id;
-        let destination = pending.destination;
         if cached.as_ref().is_some_and(|(id, _)| *id != event_id) {
             cached = None;
         }
-        let Some(dest) = config.destination(&destination) else {
-            let detail = Some("destination no longer configured".to_string());
-            ctx.store
-                .delivery(event_id, destination, Delivery::Failed, detail)
-                .await?;
-            continue;
+        let slot = tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|stopped| *stopped) => return Ok(()),
+            slot = Arc::clone(&ctx.destination_slots).acquire_owned() => slot,
         };
-        if pending.uncertain {
-            let duplicate_safe = matches!(dest, Destination::Discord { .. })
-                && crate::relay::discord::replay_window(pending.attempted_ms).is_some();
-            if !crate::sys::retry_once(pending.retry_done, duplicate_safe) {
+        let Ok(slot) = slot else {
+            return Ok(());
+        };
+        // Take one snapshot after any slot wait. Neither a reload nor a token-file change
+        // between the durable claim and the task starting may redirect the send.
+        let config = ctx.config();
+        let (target, proof) = match target(ctx, &config, &pending) {
+            Ok(plan) => plan,
+            Err(why) => {
+                let state = if pending.uncertain {
+                    Delivery::UncertainFinal
+                } else {
+                    Delivery::Failed
+                };
                 ctx.store
-                    .delivery(
-                        event_id,
-                        destination,
-                        Delivery::UncertainFinal,
-                        Some("outcome uncertain; no safe replay; other deliveries continue".into()),
-                    )
+                    .delivery(event_id, pending.destination, state, Some(why))
                     .await?;
                 continue;
             }
-        }
+        };
         // Waiting deliveries are ordered by event ID. Share a record only when another
         // destination for it remains in this page; singleton records move straight into the task.
         let event = if let Some((_, event)) = &cached {
@@ -96,16 +101,9 @@ async fn deliver_waiting(ctx: &Arc<Ctx>) -> Result<(), JobsError> {
         let Some(event) = event else {
             continue;
         };
-        let slot = tokio::select! {
-            biased;
-            _ = shutdown.wait_for(|stopped| *stopped) => return Ok(()),
-            slot = Arc::clone(&ctx.destination_slots).acquire_owned() => slot,
-        };
-        let Ok(slot) = slot else {
-            return Ok(());
-        };
+        let destination = pending.destination;
         ctx.store
-            .delivery(event_id, destination.clone(), Delivery::Attempting, None)
+            .delivery(event_id, destination.clone(), Delivery::Attempting, proof)
             .await?;
         let task_ctx = Arc::clone(ctx);
         crate::sys::spawn_detached(async move {
@@ -114,7 +112,7 @@ async fn deliver_waiting(ctx: &Arc<Ctx>) -> Result<(), JobsError> {
                 Either::Left(event) => event,
                 Either::Right(event) => event.as_ref(),
             };
-            let send = attempt(&task_ctx, &destination, &dest, event);
+            let send = attempt(&task_ctx, &config, &destination, target, event);
             tokio::pin!(send);
             let (state, detail) = if pending.uncertain {
                 replay_delivery(pending.attempted_ms, send).await
@@ -140,6 +138,101 @@ async fn deliver_waiting(ctx: &Arc<Ctx>) -> Result<(), JobsError> {
         ctx.route_wake.notify_one();
     }
     Ok(())
+}
+
+/// The actual effect, not just a destination name. Only a direct Discord post can have a proof.
+enum Target {
+    Panel,
+    Command(Vec<String>),
+    Telegram(i64, Option<i64>),
+    Slack(String, Option<String>),
+    Discord(DiscordPost),
+}
+
+struct DiscordPost {
+    rest: Arc<Rest>,
+    seed: String,
+    channel: ChannelRef,
+    /// For a name, the ID bound before the original POST. Re-resolve and compare before replay.
+    receiver: Option<Snowflake>,
+}
+
+impl DiscordPost {
+    /// Bind the resolved receiver and nonce seed to this client without storing the credential
+    /// or even a reusable token hash. Rotation conservatively invalidates the proof.
+    fn proof(&self, config: &Config, id: Snowflake) -> String {
+        use ring::hmac;
+        let settings = &config.discord;
+        let key = hmac::Key::new(hmac::HMAC_SHA256, self.rest.token().as_bytes());
+        let mut scope = format!("{PROOF_VERSION}{}:{id}:", discord::nonce(&self.seed, 0));
+        if let Some(guild) = settings.guild {
+            let _ = write!(scope, "{guild}");
+        }
+        scope.push(':');
+        if let Some(base) = &settings.api_base {
+            let scheme = if base.is_tls() { "https" } else { "http" };
+            let _ = write!(scope, "{scheme}://{}{}", base.authority(), base.path());
+        } else {
+            scope.push_str(discord::API);
+        }
+        if let ChannelRef::Name(name) = &self.channel {
+            let _ = write!(scope, "\n{name}");
+        }
+        let tag = hmac::sign(&key, scope.as_bytes());
+        format!("{PROOF_VERSION}{id}:{}", crate::sys::hex(tag.as_ref()))
+    }
+}
+
+fn target(
+    ctx: &Ctx,
+    config: &Config,
+    pending: &DeliveryAttempt,
+) -> Result<(Target, Option<String>), String> {
+    let name = &pending.destination;
+    let dest = config.destination(name);
+    let panel = config.ops.destination.as_ref() == Some(name);
+    let proof = pending
+        .proof
+        .as_deref()
+        .and_then(|detail| detail.lines().next())
+        .filter(|proof| proof.starts_with(PROOF_VERSION));
+    if pending.uncertain {
+        let eligible = !panel
+            && matches!(dest, Some(Destination::Discord { .. }))
+            && proof.is_some()
+            && discord::replay_window(pending.attempted_ms).is_some();
+        if !crate::sys::retry_once(pending.retry_done, eligible) {
+            return Err("outcome uncertain; no safe replay; other deliveries continue".into());
+        }
+    }
+    let target = match dest {
+        None => return Err("destination no longer configured".into()),
+        Some(_) if panel => Target::Panel,
+        Some(Destination::Command { argv }) => Target::Command(argv),
+        Some(Destination::Telegram { chat, topic }) => Target::Telegram(chat, topic),
+        Some(Destination::Slack { channel, thread }) => Target::Slack(channel, thread),
+        Some(Destination::Discord { channel }) => {
+            let receiver = match &channel {
+                ChannelRef::Id(id) => Some(*id),
+                ChannelRef::Name(_) => proof
+                    .and_then(|p| p.strip_prefix(PROOF_VERSION))
+                    .and_then(|p| p.split_once(':'))
+                    .and_then(|(id, _)| Snowflake::parse(id)),
+            };
+            let post = DiscordPost {
+                rest: ctx.discord(config)?,
+                seed: format!("event:{}:{name}", pending.event_id),
+                channel,
+                receiver,
+            };
+            let verified = receiver.map(|id| post.proof(config, id));
+            if pending.uncertain && verified.as_deref() != proof {
+                return Err("outcome uncertain; Discord receiver not verified".into());
+            }
+            return Ok((Target::Discord(post), verified));
+        }
+    };
+    Ok((target, None))
 }
 
 /// A refused repeat says nothing about whether the original send succeeded.
@@ -168,22 +261,25 @@ struct Undelivered {
 /// the ops room go to its panel, which words them and decides on an alert.
 async fn attempt(
     ctx: &Ctx,
+    config: &Config,
     name: &str,
-    dest: &Destination,
+    target: Target,
     event: &EventRecord,
 ) -> (Delivery, Option<String>) {
-    if ctx.config().ops.destination.as_deref() == Some(name) {
-        ctx.ops.take(event.clone());
-        return (Delivery::Sent, Some("to the ops panel".into()));
-    }
-    let result = match dest {
-        Destination::Command { argv } => run_command(argv, event).await.map(|()| None),
-        Destination::Discord { channel } => post_discord(ctx, name, channel, event).await.map(Some),
-        Destination::Telegram { chat, topic } => {
-            post_telegram(ctx, *chat, *topic, event).await.map(Some)
+    let result = match target {
+        Target::Panel => {
+            ctx.ops.take(event.clone());
+            return (Delivery::Sent, Some("to the ops panel".into()));
         }
-        Destination::Slack { channel, thread } => {
-            post_slack(ctx, channel, thread.as_deref(), event)
+        Target::Command(argv) => run_command(&argv, event).await.map(|()| None),
+        Target::Discord(post) => post_discord(ctx, config, name, &post, event)
+            .await
+            .map(Some),
+        Target::Telegram(chat, topic) => post_telegram(ctx, config, chat, topic, event)
+            .await
+            .map(Some),
+        Target::Slack(channel, thread) => {
+            post_slack(ctx, config, &channel, thread.as_deref(), event)
                 .await
                 .map(Some)
         }
@@ -223,26 +319,52 @@ fn post_text(event: &EventRecord) -> String {
 /// the event and destination, so a retry after an uncertain answer cannot duplicate the post.
 async fn post_discord(
     ctx: &Ctx,
+    config: &Config,
     name: &str,
-    channel: &ChannelRef,
+    post: &DiscordPost,
     event: &EventRecord,
 ) -> Result<String, Undelivered> {
-    let config = ctx.config();
-    let rest = ctx.discord(&config).map_err(|detail| Undelivered {
-        class: ErrorClass::Rejected,
-        detail,
-    })?;
     let text = post_text(event);
-    let seed = format!("event:{}:{name}", event.id);
-    let posted = timeout(
-        DISCORD_DEADLINE,
-        rest.post(channel, &text, &seed, &config.outgoing),
-    )
+    let posted = timeout(DISCORD_DEADLINE, async {
+        let refused = |detail| Undelivered {
+            class: ErrorClass::Rejected,
+            detail,
+        };
+        let id = post.rest.resolve(&post.channel).await.map_err(refused)?;
+        let receiver = if let Some(original) = post.receiver {
+            if id != original {
+                return Err(refused("outcome uncertain; Discord channel changed".into()));
+            }
+            original
+        } else {
+            // Name lookup is a read. Keep it inside the worker's deadline, not on the router.
+            // A crash before binding the ID leaves no proof and cannot authorize a replay.
+            ctx.store
+                .delivery(
+                    event.id,
+                    name.into(),
+                    Delivery::Resolved,
+                    Some(post.proof(config, id)),
+                )
+                .await
+                .map_err(|e| refused(e.to_string()))?;
+            id
+        };
+        Ok(post
+            .rest
+            .post(
+                &ChannelRef::Id(receiver),
+                &text,
+                &post.seed,
+                &config.outgoing,
+            )
+            .await)
+    })
     .await
     .map_err(|_| Undelivered {
         class: ErrorClass::InDoubt,
         detail: "no answer within the 30 s delivery deadline".into(),
-    })?;
+    })??;
     let ids: Vec<String> = posted.ids.iter().map(ToString::to_string).collect();
     match posted.outcome {
         Sent::Confirmed => Ok(format!("message {}", ids.join(" "))),
@@ -261,17 +383,17 @@ async fn post_discord(
 /// topic only (TELE req. 31). Telegram enforces no nonce, so an uncertain part is never repeated.
 async fn post_telegram(
     ctx: &Ctx,
+    config: &Config,
     chat: i64,
     topic: Option<i64>,
     event: &EventRecord,
 ) -> Result<String, Undelivered> {
     use crate::relay::telegram::{self, Api, Scope};
-    let config = ctx.config();
     let refused = |detail: String| Undelivered {
         class: ErrorClass::Rejected,
         detail,
     };
-    let api = Api::from_config(&config, &ctx.config_file).map_err(refused)?;
+    let api = Api::from_config(config, &ctx.config_file).map_err(refused)?;
     let scope = Scope::of(&config.telegram)
         .ok_or_else(|| refused("set [telegram] owner before posting to Telegram".into()))?;
     let text = post_text(event);
@@ -300,13 +422,13 @@ async fn post_telegram(
 /// One Slack post within the delivery deadline; the thread it starts or joins is remembered.
 async fn post_slack(
     ctx: &Ctx,
+    config: &Config,
     channel: &str,
     thread: Option<&str>,
     event: &EventRecord,
 ) -> Result<String, Undelivered> {
     use crate::relay::slack::{self, Api};
-    let config = ctx.config();
-    let api = Api::from_config(&config, &ctx.config_file).map_err(|detail| Undelivered {
+    let api = Api::from_config(config, &ctx.config_file).map_err(|detail| Undelivered {
         class: ErrorClass::Rejected,
         detail,
     })?;
@@ -383,6 +505,9 @@ async fn run_command(argv: &[String], event: &EventRecord) -> Result<(), Undeliv
         detail: crate::sys::secrets::mask(&detail).into_owned(),
     })
 }
+
+#[cfg(test)]
+mod replay_tests;
 
 #[cfg(test)]
 mod tests {
@@ -472,7 +597,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retry_decisions_survive_recovery_and_commands_are_not_replayed() {
+    async fn interrupted_commands_are_not_replayed() {
         let (ctx, _stop, _dir) = ctx_with(
             "[destinations.sink]\nkind = \"command\"\nargv = [\"false\"]\n",
             "route-retry-recovery",
@@ -497,34 +622,6 @@ mod tests {
                 .await
                 .unwrap()
                 .is_empty()
-        );
-
-        let records = ctx
-            .stream
-            .append(vec![event("j", "run.done", &["sink"])])
-            .await
-            .unwrap();
-        let id = records[0].id;
-        ctx.store
-            .delivery(id, "sink".into(), Delivery::Attempting, None)
-            .await
-            .unwrap();
-        ctx.store.recover(0).await.unwrap();
-        let before = ctx.store.read(|r| r.waiting_deliveries(10)).await.unwrap();
-        assert!(before[0].uncertain && !before[0].retry_done);
-        assert!(before[0].attempted_ms.is_some());
-        ctx.store
-            .delivery(id, "sink".into(), Delivery::Attempting, None)
-            .await
-            .unwrap();
-        ctx.store.recover(0).await.unwrap();
-        assert!(
-            ctx.store
-                .read(|r| r.waiting_deliveries(10))
-                .await
-                .unwrap()
-                .is_empty(),
-            "a crash during the one replay cannot schedule a third attempt"
         );
     }
 

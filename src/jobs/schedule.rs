@@ -3,7 +3,7 @@
 //! wall-clock jump is noticed within a minute; due times are wall-clock instants.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,12 +16,13 @@ use crate::sys::now_ms;
 
 use super::cron::Cron;
 use super::event::{Emit, EventKind, Severity, build};
-use super::{Command, Ctx, JobsError, duration_ms, log_failure};
+use super::{Command, Ctx, JobsError, RunClaim, duration_ms, log_failure};
 
 /// An occurrence this late or later is skipped, never replayed.
 pub(super) const LATE_MS: i64 = 60_000;
 /// The reason a late occurrence is skipped.
 pub(super) const LATE: &str = "60 s or more late";
+const OVERLAP: &str = "previous run unfinished";
 /// Most skipped occurrences counted per evaluation.
 const SKIP_COUNT_MAX: u64 = 1000;
 /// Longest single sleep.
@@ -31,19 +32,24 @@ const MAX_SLEEP: Duration = Duration::from_secs(60);
 const HEAP_SLACK: usize = 16;
 
 /// What a cron evaluation decided.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct CronDue {
-    pub(super) run: Option<i64>,
-    pub(super) late: u64,
-    pub(super) overlap: u64,
-    pub(super) next: Option<i64>,
+struct CronDue<T> {
+    run: Option<T>,
+    late: u64,
+    overlap: u64,
+    next: Option<i64>,
 }
 
-/// Walks every occurrence from `due` up to `now`: one less than 60 s late runs unless the previous run
-/// is unfinished (then it is skipped as an overlap); 60 s or more late is skipped; at most 1,000 are
-/// counted, after which the walk jumps to the first occurrence less than 60 s late, so the one due
-/// now still runs.
-pub(super) fn cron_due(cron: &Cron, tz: &TimeZone, due: i64, now: i64, busy: bool) -> CronDue {
+/// Walks occurrences from `due` up to `now`. The first less than 60 s late must claim execution;
+/// a failed claim (or a subsequent timely occurrence) counts as overlap. After counting 1,000 skips,
+/// jump over the remaining late occurrences so a timely one can still claim execution.
+fn cron_due<T>(
+    cron: &Cron,
+    tz: &TimeZone,
+    due: i64,
+    now: i64,
+    try_run: impl FnOnce(i64) -> Option<T>,
+) -> CronDue<T> {
+    let mut try_run = Some(try_run);
     let mut out = CronDue {
         run: None,
         late: 0,
@@ -56,19 +62,17 @@ pub(super) fn cron_due(cron: &Cron, tz: &TimeZone, due: i64, now: i64, busy: boo
             .and_then(|t| cron.next_after(tz, t))
             .map(Timestamp::as_millisecond)
     };
-    let capped = |out: &CronDue| out.late + out.overlap >= SKIP_COUNT_MAX;
+    let capped = |out: &CronDue<T>| out.late + out.overlap >= SKIP_COUNT_MAX;
     // A stored due time that is not an occurrence (computed under an older rule) moves to the first
     // occurrence at or after it.
     let mut occurrence = next_after(due.saturating_sub(1));
     while let Some(at) = occurrence.filter(|at| *at <= now) {
         if now - at >= LATE_MS {
             out.late += 1;
-        } else if busy || out.run.is_some() {
-            if !capped(&out) {
-                out.overlap += 1;
-            }
-        } else {
-            out.run = Some(at);
+        } else if let Some(run) = try_run.take().and_then(|claim| claim(at)) {
+            out.run = Some(run);
+        } else if !capped(&out) {
+            out.overlap += 1;
         }
         // Past the cap, only occurrences less than 60 s late are left to look at.
         occurrence = if capped(&out) {
@@ -111,6 +115,8 @@ struct Slot {
 #[derive(Default)]
 struct Sched {
     slots: HashMap<String, Slot>,
+    /// A one-shot claim reserves its name until the run finishes, even across remove/re-add.
+    pending_once: HashSet<String>,
     heap: BinaryHeap<Reverse<(i64, u64, String)>>,
     generation: u64,
 }
@@ -173,8 +179,9 @@ impl Sched {
                     && row.trigger == slot.row.trigger
             })
         });
-        // A refresh or reload must not queue the same occurrence again while awaiting its finish.
-        if in_flight.is_some() {
+        // A refresh or reload must not queue a claimed occurrence again while it still owns the
+        // durable due time. A changed one-shot also cannot rearm the name while it is being consumed.
+        if in_flight.is_some() || self.pending_once.contains(name) {
             row.next_due_ms = None;
         }
         self.generation += 1;
@@ -249,6 +256,10 @@ impl Sched {
     async fn command(&mut self, ctx: &Ctx, command: Command) -> Result<(), JobsError> {
         match command {
             Command::Refresh(name) => self.refresh(ctx, &name).await,
+            Command::OnceFinished(name) => {
+                self.pending_once.remove(&name);
+                Ok(())
+            }
             Command::Finished {
                 name,
                 scheduled_ms,
@@ -308,67 +319,77 @@ impl Sched {
         now: i64,
     ) -> Result<(), JobsError> {
         let name = job.name.as_str();
-        let busy = ctx.is_running(name);
-        let (run_at, next, skips, consume) = match &job.trigger {
+        let consume = matches!(job.trigger, Trigger::Once { .. });
+        let interval = job.trigger.every().is_some();
+        let try_run = |at| ctx.claim(job).map(|claim| (at, claim));
+        let mut skips = Vec::new();
+        let (run, next) = match &job.trigger {
             Trigger::Cron { cron, zone, .. } => {
-                let d = cron_due(cron, zone, due, now, busy);
-                let mut skips = Vec::new();
+                let d = cron_due(cron, zone, due, now, try_run);
                 if d.late > 0 {
                     skips.push((d.late, LATE));
                 }
                 if d.overlap > 0 {
-                    skips.push((d.overlap, "previous run unfinished"));
+                    skips.push((d.overlap, OVERLAP));
                 }
-                (d.run, d.next, skips, false)
+                (d.run, d.next)
             }
-            Trigger::Once { .. } if now - due >= LATE_MS => (None, None, vec![(1, LATE)], true),
-            Trigger::Once { .. } => (Some(due), None, Vec::new(), true),
-            Trigger::Probe { every, .. } | Trigger::Every { every } if busy => (
-                None,
-                Some(now.saturating_add(duration_ms(*every))),
-                vec![(1, "previous run unfinished")],
-                false,
-            ),
-            // The next probe or tick is scheduled when this one finishes.
-            Trigger::Probe { .. } | Trigger::Every { .. } => (Some(due), None, Vec::new(), false),
+            Trigger::Once { .. } if now - due >= LATE_MS => {
+                skips.push((1, LATE));
+                (None, None)
+            }
+            Trigger::Once { .. } => {
+                let run = try_run(due);
+                if run.is_none() {
+                    skips.push((1, OVERLAP));
+                }
+                (run, None)
+            }
+            Trigger::Probe { every, .. } | Trigger::Every { every } => {
+                if let Some(run) = try_run(due) {
+                    (Some(run), None)
+                } else {
+                    skips.push((1, OVERLAP));
+                    (None, Some(now.saturating_add(duration_ms(*every))))
+                }
+            }
         };
-        let probe = job.trigger.every().is_some();
-        if run_at.is_some() && (consume || probe) {
-            // Nothing is written here. A one-shot is consumed in the same transaction that records its
-            // run, before the child starts; a probe keeps its stored due time until it finishes, so a
-            // crash mid-run probes again at the next start.
+
+        if (consume || interval)
+            && let Some((scheduled, claim)) = run
+        {
+            // Until the run starts (once) or finishes (interval), keep its due time durable
+            // for restart but do not requeue it on a refresh or reload.
+            if consume {
+                self.pending_once.insert(name.to_string());
+            }
             if let Some(slot) = self.slots.get_mut(name) {
-                slot.row.consumed |= consume;
-                slot.row.held |= consume;
                 slot.row.next_due_ms = None;
+                slot.in_flight = interval.then_some(scheduled);
             }
-        } else {
-            let patch = JobPatch {
-                next_due_ms: Some(next),
-                consumed: consume.then_some(true),
-                held: consume.then_some(true),
-                ..JobPatch::default()
-            };
-            if let (_, Some(row)) = record_skips(ctx, job, &skips, now, patch).await? {
-                self.put(name, Arc::clone(job), row);
-            }
+            start_run(claim, scheduled, consume);
+            return Ok(());
         }
-        if let Some(scheduled) = run_at {
-            let started = start_run(ctx, job, scheduled, consume);
-            if started
-                && probe
-                && let Some(slot) = self.slots.get_mut(name)
-            {
-                slot.in_flight = Some(scheduled);
-            }
+
+        // An admitted cron run keeps its claim while this commit advances the schedule.
+        let patch = JobPatch {
+            next_due_ms: Some(next),
+            consumed: consume.then_some(true),
+            held: consume.then_some(true),
+            ..JobPatch::default()
+        };
+        if let (_, Some(row)) = record_skips(ctx, job, &skips, now, patch).await? {
+            self.put(name, Arc::clone(job), row);
+        }
+        if let Some((scheduled, claim)) = run {
+            start_run(claim, scheduled, false);
         }
         Ok(())
     }
 }
 
-/// Records what one evaluation of `job` decided (WS req. 56-57): a `run.skipped` event per reason,
-/// then `patch` counting the skipped occurrences. Also used for a timed run that turned late while
-/// it waited for a command slot.
+/// Commits a `run.skipped` event per reason with the corresponding schedule and skip count
+/// (WS req. 56-57). Also used when a timed run turns late waiting for a command slot.
 pub(super) async fn record_skips(
     ctx: &Ctx,
     job: &Job,
@@ -377,75 +398,76 @@ pub(super) async fn record_skips(
     patch: JobPatch,
 ) -> Result<(Vec<EventRecord>, Option<JobRow>), JobsError> {
     let name = job.name.as_str();
-    let events = if skips.is_empty() {
-        Vec::new()
-    } else {
-        let events = skips
-            .iter()
-            .map(|(count, reason)| {
-                let emit = Emit::new(EventKind::RunSkipped, Severity::Info, false, name)
-                    .with("job", name)
-                    .with("count", count)
-                    .with("reason", reason);
-                build(
-                    name,
-                    emit,
-                    &job.templates,
-                    job.dry_run,
-                    &job.destinations,
-                    now,
-                )
-            })
-            .collect();
-        ctx.stream.append(events).await?
-    };
+    let events = skips
+        .iter()
+        .map(|(count, reason)| {
+            let emit = Emit::new(EventKind::RunSkipped, Severity::Info, false, name)
+                .with("job", name)
+                .with("count", count)
+                .with("reason", reason);
+            build(
+                name,
+                emit,
+                &job.templates,
+                job.dry_run,
+                &job.destinations,
+                now,
+            )
+        })
+        .collect();
     let skipped: u64 = skips.iter().map(|(n, _)| n).sum();
     let patch = JobPatch {
         add_skipped: i64::try_from(skipped).unwrap_or(i64::MAX),
         ..patch
     };
-    let row = ctx.store.patch_job(name.to_string(), patch).await?;
+    let (events, row) = ctx
+        .store
+        .patch_job_with_events(name.to_string(), patch, events)
+        .await?;
+    if !events.is_empty() {
+        ctx.stream.wake_after_commit();
+    }
     Ok((events, row))
 }
 
-/// Starts a run task if it can claim the job; the registry keeps runs from overlapping.
-fn start_run(ctx: &Arc<Ctx>, job: &Arc<Job>, scheduled_ms: i64, consume: bool) -> bool {
-    if !ctx.claim(&job.name) {
-        return false;
-    }
-    let ctx = Arc::clone(ctx);
-    let job = Arc::clone(job);
+/// Transfers an already admitted occurrence to its run task.
+fn start_run(claim: RunClaim, scheduled_ms: i64, consume: bool) {
     crate::sys::spawn_detached(async move {
-        let dry = job.dry_run;
-        let probe = job.trigger.every().is_some();
-        let result = super::perform(&ctx, &job, Some(scheduled_ms), dry, consume).await;
+        let RunClaim { ctx, job } = &claim;
+        let result = super::perform(ctx, job, Some(scheduled_ms), job.dry_run, consume).await;
         let committed = result.is_ok() && matches!(job.work, Work::Owner(_));
         if let Err(e) = result {
             log_failure("job run failed", &job.name, &e);
         }
-        ctx.release(&job.name);
-        if probe {
-            let finished = if committed {
-                Command::Refresh(job.name.clone())
-            } else {
-                Command::Finished {
-                    name: job.name.clone(),
-                    scheduled_ms,
-                    finished_ms: now_ms(),
-                }
-            };
-            let _ = ctx.commands_tx.send(finished).await;
-        }
+        let finished = if consume {
+            Command::OnceFinished(job.name.clone())
+        } else if job.trigger.every().is_none() {
+            return;
+        } else if committed {
+            Command::Refresh(job.name.clone())
+        } else {
+            Command::Finished {
+                name: job.name.clone(),
+                scheduled_ms,
+                finished_ms: now_ms(),
+            }
+        };
+        let commands = ctx.commands_tx.clone();
+        drop(claim);
+        let _ = commands.send(finished).await;
     });
-    true
 }
 
 #[cfg(test)]
 mod tests {
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+
     use super::*;
     use crate::config::file::toml_string;
+    use crate::jobs::COMMAND_SLOTS;
     use crate::jobs::cron::parse;
-    use crate::jobs::tests::ctx_with;
+    use crate::jobs::tests::{ctx_in, ctx_with, jobs_of};
 
     #[cfg(unix)]
     const SUCCESS: &[&str] = &["true"];
@@ -504,9 +526,9 @@ mod tests {
             assert_eq!(row.skipped, 0);
 
             // A manual run does not own the scheduled occurrence, so its overlap still counts.
-            assert!(ctx.claim("p"));
+            let manual = ctx.claim(&config.jobs["p"]).unwrap();
             sched.fire_due(&ctx, next).await.unwrap();
-            ctx.release("p");
+            drop(manual);
             let row = ctx.store.read(|r| r.job("p")).await.unwrap().unwrap();
             assert_eq!(row.next_due_ms, Some(next + 3_600_000));
             assert_eq!(row.skipped, 1);
@@ -541,7 +563,6 @@ mod tests {
     /// A completed owner command is rechecked only if its single commit did not happen.
     #[tokio::test]
     async fn owner_commit_is_the_crash_boundary() {
-        use crate::jobs::tests::ctx_in;
         #[cfg(unix)]
         use std::os::unix::process::ExitStatusExt;
         let config = |dir: &std::path::Path| {
@@ -662,23 +683,23 @@ mod tests {
         let c = parse("* * * * *").unwrap();
         let utc = TimeZone::UTC;
         let due = ms("2026-01-01T10:00:00Z");
-        let d = cron_due(&c, &utc, due, due + 59_999, false);
+        let d = cron_due(&c, &utc, due, due + 59_999, Some);
         assert_eq!(
             (d.run, d.late, d.overlap, d.next),
             (Some(due), 0, 0, Some(due + 60_000))
         );
-        let d = cron_due(&c, &utc, due, due + 60_000, false);
+        let d = cron_due(&c, &utc, due, due + 60_000, Some);
         assert_eq!(
             (d.run, d.late),
             (Some(due + 60_000), 1),
             "the 10:00 is skipped, 10:01 is on time"
         );
-        let d = cron_due(&c, &utc, due, due + 3 * 3_600_000 + 30_000, false);
+        let d = cron_due(&c, &utc, due, due + 3 * 3_600_000 + 30_000, Some);
         assert_eq!((d.late, d.run.is_some()), (180, true));
-        let d = cron_due(&c, &utc, due, due + 10_000, true);
+        let d = cron_due(&c, &utc, due, due + 10_000, |_| None::<i64>);
         assert_eq!((d.run, d.overlap), (None, 1), "runs never overlap");
         // 30 days down: past the 1,000 counted, the 10:00 that is due now still runs.
-        let d = cron_due(&c, &utc, due, due + 30 * 86_400_000, false);
+        let d = cron_due(&c, &utc, due, due + 30 * 86_400_000, Some);
         assert_eq!(
             (d.late, d.run),
             (SKIP_COUNT_MAX, Some(due + 30 * 86_400_000))
@@ -686,7 +707,7 @@ mod tests {
         assert!(d.next.unwrap() > due + 30 * 86_400_000);
         // Just past the cap: 1,000 late ones are counted, and the one 30 s late runs.
         let now = due + 1000 * 60_000 + 30_000;
-        let d = cron_due(&c, &utc, due, now, false);
+        let d = cron_due(&c, &utc, due, now, Some);
         assert_eq!(
             (d.run, d.late, d.overlap, d.next),
             (
@@ -696,7 +717,7 @@ mod tests {
                 Some(due + 1001 * 60_000)
             )
         );
-        let d = cron_due(&c, &utc, due, now, true);
+        let d = cron_due(&c, &utc, due, now, |_| None::<i64>);
         assert_eq!(
             (d.run, d.late + d.overlap),
             (None, SKIP_COUNT_MAX),
@@ -710,7 +731,7 @@ mod tests {
         let c = parse("0 0 */2 * *").unwrap();
         let utc = TimeZone::UTC;
         let stale = ms("2026-01-02T00:00:00Z");
-        let d = cron_due(&c, &utc, stale, stale + 10_000, false);
+        let d = cron_due(&c, &utc, stale, stale + 10_000, Some);
         assert_eq!(
             (d.run, d.late, d.overlap, d.next),
             (None, 0, 0, Some(ms("2026-01-03T00:00:00Z")))
@@ -726,6 +747,141 @@ mod tests {
             39_000,
             "a clock stepped back keeps the scheduled time"
         );
+    }
+
+    #[tokio::test]
+    async fn one_shot_overlapping_manual_run_is_consumed() {
+        let (store, _writer, dir) = crate::store::tests::open_temp("sched-once-overlap");
+        #[cfg(unix)]
+        let cmd = command(
+            &dir,
+            &["sh", "-c", "until [ -f release ]; do sleep 0.02; done"],
+        );
+        #[cfg(windows)]
+        let cmd = command(
+            &dir,
+            &[
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "while (!(Test-Path -LiteralPath release)) { Start-Sleep -Milliseconds 20 }",
+            ],
+        );
+        let at = Timestamp::from_millisecond(now_ms() + 60_000).unwrap();
+        let cfg = format!("[jobs.o]\nkind = \"once\"\nat = \"{at}\"\n{cmd}");
+        let (ctx, _stop) = ctx_in(store, &dir, &cfg);
+        let jobs = jobs_of(&ctx);
+        let config = ctx.config();
+        let mut sched = Sched::default();
+        sched.reconcile(&ctx, &config, None).await.unwrap();
+
+        // Leave one slot for the manual run. The child cannot finish until the test opens its gate.
+        let slots = ctx
+            .command_slots
+            .acquire_many(u32::try_from(COMMAND_SLOTS - 1).unwrap())
+            .await
+            .unwrap();
+        let manual = jobs.run_once("o");
+        tokio::pin!(manual);
+        assert!(
+            poll_fn(|cx| Poll::Ready(manual.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        assert!(ctx.is_running("o"));
+        assert_eq!(ctx.command_slots.available_permits(), 0);
+        let due = sched.slots["o"].row.next_due_ms.unwrap();
+        sched.fire_due(&ctx, due).await.unwrap();
+
+        let (row, events) = ctx
+            .store
+            .read(|r| Ok((r.job("o")?.unwrap(), r.events_after(0, 10)?)))
+            .await
+            .unwrap();
+        assert!(row.consumed && row.held);
+        assert_eq!((row.next_due_ms, row.skipped), (None, 1));
+        let [skipped] = events.as_slice() else {
+            panic!("expected a single skip, got {events:?}");
+        };
+        assert_eq!((skipped.kind.as_str(), skipped.at_ms), ("run.skipped", due));
+        assert!(skipped.text.contains("previous run unfinished"));
+
+        std::fs::write(dir.join("release"), b"").unwrap();
+        manual.await.unwrap();
+        drop(slots);
+        let mut reloaded = Sched::default();
+        reloaded.reconcile(&ctx, &config, None).await.unwrap();
+        reloaded.fire_due(&ctx, due).await.unwrap();
+        assert!(matches!(
+            jobs.resume("o", false).await,
+            Err(JobsError::Refused(_))
+        ));
+        let (row, run, events) = ctx
+            .store
+            .read(|r| {
+                Ok((
+                    r.job("o")?.unwrap(),
+                    r.last_run("o")?.unwrap(),
+                    r.events_after(0, 10)?,
+                ))
+            })
+            .await
+            .unwrap();
+        assert!(row.consumed && row.held);
+        assert_eq!((row.next_due_ms, row.skipped), (None, 1));
+        assert!(run.dry, "only the manual run should have executed");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == "run.skipped")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn claimed_one_shot_is_not_requeued_while_waiting_for_a_slot() {
+        let cmd = command(&std::env::current_dir().unwrap(), SUCCESS);
+        let at = Timestamp::from_millisecond(now_ms() + 60_000).unwrap();
+        let cfg = format!("[jobs.o]\nkind = \"once\"\nat = \"{at}\"\n{cmd}");
+        let (ctx, _stop, _dir) = ctx_with(&cfg, "sched-once-pending");
+        let config = ctx.config();
+        let mut sched = Sched::default();
+        sched.reconcile(&ctx, &config, None).await.unwrap();
+        let slots = ctx
+            .command_slots
+            .acquire_many(u32::try_from(COMMAND_SLOTS).unwrap())
+            .await
+            .unwrap();
+
+        let due = sched.slots["o"].row.next_due_ms.unwrap();
+        sched.fire_due(&ctx, due).await.unwrap();
+        sched.refresh(&ctx, "o").await.unwrap();
+        sched.fire_due(&ctx, due).await.unwrap();
+        let empty = crate::config::parse("").unwrap();
+        sched.reconcile(&ctx, &empty, None).await.unwrap();
+        sched.reconcile(&ctx, &config, None).await.unwrap();
+        sched.fire_due(&ctx, due).await.unwrap();
+        let row = ctx.store.read(|r| r.job("o")).await.unwrap().unwrap();
+        assert!(!row.consumed && !row.held);
+        assert_eq!((row.next_due_ms, row.skipped), (Some(due), 0));
+
+        drop(slots);
+        let finished =
+            tokio::time::timeout(Duration::from_secs(5), ctx.commands.lock().await.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        sched.command(&ctx, finished).await.unwrap();
+        let (row, run) = ctx
+            .store
+            .read(|r| Ok((r.job("o")?.unwrap(), r.last_run("o")?.unwrap())))
+            .await
+            .unwrap();
+        assert!(row.consumed && row.held);
+        assert_eq!((row.next_due_ms, row.skipped), (None, 0));
+        assert_eq!((run.dry, run.scheduled_ms), (false, due));
     }
 
     #[tokio::test]

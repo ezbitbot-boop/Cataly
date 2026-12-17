@@ -367,6 +367,15 @@ pub(crate) struct Record {
     pub(crate) role: String,
 }
 
+impl Record {
+    fn files(&self) -> [(&'static str, &str, u64); 2] {
+        [
+            (BINARY, &self.binary_sha256, BINARY_MAX),
+            (EXTENSION, &self.extension_sha256, EXTENSION_MAX),
+        ]
+    }
+}
+
 /// Creates `dir` (and missing parents) with `mode` on the last component when absent.
 #[cfg(unix)]
 fn ensure_dir(dir: &Path, mode: u32) -> Result<(), String> {
@@ -595,17 +604,14 @@ fn read_head(path: &Path) -> Result<Vec<u8>, String> {
 /// Re-hashes a version's two files against its record (IR req. 15, 30).
 pub(crate) fn verify_files(layout: &Layout, record: &Record) -> Result<(), String> {
     let dir = layout.version_dir(&record.version);
-    for (name, want, cap) in [
-        (BINARY, &record.binary_sha256, BINARY_MAX),
-        (EXTENSION, &record.extension_sha256, EXTENSION_MAX),
-    ] {
+    for (name, want, cap) in record.files() {
         let path = dir.join(name);
         #[cfg(unix)]
         let got = release::sha256_file(&path, cap)?;
         #[cfg(windows)]
         let got = windows::hash_if_present(&path, cap)?
             .ok_or_else(|| format!("{} is missing", path.display()))?;
-        if &got != want {
+        if got != want {
             return Err(format!("{} does not match its record", path.display()));
         }
     }
@@ -638,7 +644,7 @@ pub(crate) fn check_links(layout: &Layout) -> Result<(), String> {
 
 #[cfg(windows)]
 pub(crate) use windows::{
-    check_install_links, check_links, create_links, preflight_extension, remove_all,
+    check_install_links, check_links, create_links, place, preflight_extension, remove_all,
     repair_current, sync_runtime,
 };
 
@@ -664,9 +670,10 @@ pub(crate) fn create_links(layout: &Layout) -> Result<(), String> {
 
 /// Moves a staged candidate into its version folder and makes it read-only (folder 0555, binary
 /// 0555, extension 0444). An existing folder of the same version is reused when its record matches.
+#[cfg(unix)]
 pub(crate) fn place(layout: &Layout, staged: Staged) -> Result<Record, String> {
-    let dest = layout.version_dir(&staged.record.version);
-    let record = staged.record.clone();
+    let record = &staged.record;
+    let dest = layout.version_dir(&record.version);
     if dest.exists() {
         match layout.record(&record.version) {
             Some(r)
@@ -678,35 +685,30 @@ pub(crate) fn place(layout: &Layout, staged: Staged) -> Result<Record, String> {
                 return Ok(r);
             }
             _ if layout.current_version().as_deref() == Some(record.version.as_str()) => {
-                staged.discard();
-                return Err(format!(
+                let error = format!(
                     "version {} is installed with other files; nothing changed",
                     record.version
-                ));
+                );
+                staged.discard();
+                return Err(error);
             }
             _ => make_writable_and_remove(&dest)?,
         }
     }
     ensure_dir(&layout.versions(), 0o700)?;
-    #[cfg(unix)]
-    {
-        fs::set_permissions(staged.dir.join(BINARY), fs::Permissions::from_mode(0o555))
-            .and_then(|()| {
-                fs::set_permissions(
-                    staged.dir.join(EXTENSION),
-                    fs::Permissions::from_mode(0o444),
-                )
-            })
-            .map_err(|e| e.to_string())?;
-        fs::rename(&staged.dir, &dest).map_err(|e| format!("{}: {e}", dest.display()))?;
-        fs::set_permissions(&dest, fs::Permissions::from_mode(0o555)).map_err(|e| e.to_string())?;
-        sync_dir(&layout.versions()).map_err(|e| e.to_string())?;
-    }
-    #[cfg(windows)]
-    atomicwrites::move_atomic(&staged.dir, &dest)
-        .map_err(|e| format!("{}: {e}", dest.display()))?;
-    layout.write_record(&record)?;
-    Ok(record)
+    fs::set_permissions(staged.dir.join(BINARY), fs::Permissions::from_mode(0o555))
+        .and_then(|()| {
+            fs::set_permissions(
+                staged.dir.join(EXTENSION),
+                fs::Permissions::from_mode(0o444),
+            )
+        })
+        .map_err(|e| e.to_string())?;
+    fs::rename(&staged.dir, &dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+    fs::set_permissions(&dest, fs::Permissions::from_mode(0o555)).map_err(|e| e.to_string())?;
+    sync_dir(&layout.versions()).map_err(|e| e.to_string())?;
+    layout.write_record(record)?;
+    Ok(staged.record)
 }
 
 /// The activation (IR req. 27): a new link with a temporary name renamed over `current`, then the

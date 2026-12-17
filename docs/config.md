@@ -138,11 +138,12 @@ asks only what Discord forces, then fills in defaults without asking:
 
 1. **Bot token.** In the [Developer Portal](https://discord.com/developers/applications): **New
    Application**, name it, **Create**; **Bot**, **Reset Token**, copy it. Setup asks for it without
-   showing it, checks it with Discord (`GET /users/@me`) and saves it in the token file
-   (`[discord] token_file`, default `secrets/discord-token`, mode `600`). A script saves it there
-   itself; the token is never read from the command line.
-2. **Message Content intent**: switched on through `PATCH /applications/@me` (Discord allows it for
-   a bot in fewer than 100 servers). If Discord does not take it, setup names the place: Developer
+   showing it and checks it with Discord (`GET /users/@me`). Only after you approve the summary
+   does setup save it in `[discord] token_file` (default `secrets/discord-token`, mode `600`).
+   A script puts it there itself; the token is never read from the command line.
+2. **Message Content intent**: setup checks it first. If off, setup asks Discord to enable it
+   only after approval (`PATCH /applications/@me`, for bots in fewer than 100 servers).
+   If Discord refuses, setup names the place: Developer
    Portal, your application, **Bot**, **Privileged Gateway Intents**, **Message Content Intent**.
 3. **Invite link**: `https://discord.com/oauth2/authorize?client_id=<application>&scope=bot&permissions=2252126234414160`,
    exactly the permissions Cataly uses (Manage Channels, View Channels, Send Messages, Read Message
@@ -174,10 +175,14 @@ only reports. A run on a configured machine shows what is set and changes nothin
 which avatar and banner it set in `discord-profile.json` in the state folder, so it can tell them
 from images you set yourself.
 
-On yes it creates the missing channels, sets the bot's images, prepares the home backup, writes the
-config file, enables the service, and asks a running hub to reload. It writes the config without
-touching anything else: comments, other keys and unknown keys stay, only the lines it manages
-change. It snapshots the file (identity and SHA-256), re-checks the snapshot just before an atomic
+On yes it saves the token first. If the token file changed while you reviewed the plan, setup
+stops before changing Discord. If Discord refuses the intent change, the approved token stays
+saved for your next attempt. Setup then creates the missing channels, sets the bot's images,
+prepares the home backup, writes the config file, enables the service, and asks a running hub
+to reload.
+
+Only the config lines setup manages change. Comments, other keys and unknown keys stay.
+Setup snapshots the file (identity and SHA-256), re-checks the snapshot just before an atomic
 replace (or a create that never overwrites), and reads the file back; your own edits made
 meanwhile are never clobbered. `--expect <hash>` refuses a file whose SHA-256 is no longer the one
 a `--json` report showed as `before`, for scripts that edit an existing file.

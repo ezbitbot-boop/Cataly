@@ -33,7 +33,7 @@ use super::model::{ChangeTarget, ModelState, Proof, Resolution, Selection};
 use super::startup::{Cleanup, STARTUP_BUDGET, StartupOutcome, StartupStage};
 use super::{
     Control, DeliverOutcome, Delivery, EventPage, OnFallback, Role, Runtime, SessionEvent,
-    Snapshot, StartError, StartSpec, Started, StopRecord, Timing, Workflow,
+    Snapshot, StartError, StartSpec, Started, StopRecord, Workflow,
 };
 use crate::config::session::RuntimeKind;
 use crate::log;
@@ -153,10 +153,6 @@ fn delivery_text(text: String, workflow: Option<Workflow>, managed: bool) -> Str
 /// The `source` of OMP's cost-gate notices: `level: "error"` when it refused a request at the cost
 /// cap, `level: "warning"` when spending passed the warning threshold (which refuses nothing).
 const COST_GATE: &str = "cost-gate";
-/// Message text in events (HOST req. 77).
-const MESSAGE_CUT: usize = 1536;
-/// Largest delivery (HOST req. 50).
-const TEXT_MAX: usize = 256 * 1024;
 /// Spend offers within this window fence the session at the limit (DESIGN 9.2, check 8).
 const SPEND_WINDOW_MS: i64 = 10 * 60 * 1000;
 const SPEND_LIMIT: usize = 3;
@@ -961,9 +957,6 @@ impl Remote {
     }
 }
 
-/// The view token: changes with every child start (HOST req. 78).
-static VIEWS: AtomicU64 = AtomicU64::new(0);
-
 struct Inner {
     handle: String,
     role: Role,
@@ -993,15 +986,6 @@ struct Inner {
 /// A headless session.
 pub(crate) struct Session {
     inner: Arc<Inner>,
-}
-
-/// A message's text as sessions pass it on: masked whole first, so a clip never splits a secret
-/// from the marker that identifies it, then its last [`MESSAGE_CUT`] units.
-fn cut(text: &str) -> (String, bool) {
-    let clean = dialogs::clean(text);
-    let masked = crate::sys::secrets::mask(&clean);
-    let kept = dialogs::last_units(&masked, MESSAGE_CUT);
-    (kept.to_string(), kept.len() < masked.len())
 }
 
 /// How OMP and providers word a usage limit.
@@ -1116,7 +1100,7 @@ impl Session {
             cwd: spec.cwd.display().to_string(),
             started_ms: now,
             requested_model: spec.model.clone(),
-            view: VIEWS.fetch_add(1, Ordering::Relaxed) + 1,
+            view: super::next_view(),
             pid,
             worker,
             rpc,
@@ -1355,19 +1339,8 @@ impl Session {
         if let Err(why) = checks {
             return DeliverOutcome::NotReady(status, why);
         }
-        if d.text.trim().is_empty() {
-            return DeliverOutcome::NotReady(status, "the text is blank".into());
-        }
-        if d.text.len() > TEXT_MAX {
-            return DeliverOutcome::TooLarge("text over 256 KiB".into());
-        }
-        let timing_ok = match d.timing {
-            Timing::Idle => status == Status::Idle,
-            Timing::Working => status == Status::Working,
-            Timing::Any => matches!(status, Status::Idle | Status::Working),
-        };
-        if !timing_ok || (workflow.is_some() && status != Status::Idle) {
-            return DeliverOutcome::wrong_timing(status);
+        if let Err(outcome) = d.check(status, workflow) {
+            return outcome;
         }
         let text = delivery_text(d.text, workflow, inner.settings.workflow_store.is_some());
         let idle = status == Status::Idle;
@@ -1384,9 +1357,6 @@ impl Session {
             }
         }
         let command = if d.steer {
-            if idle {
-                return DeliverOutcome::Refused("no running turn to steer".into());
-            }
             rpc::command("steer", &[("message", json!(text))])
         } else if idle {
             rpc::command(
@@ -2125,7 +2095,7 @@ impl Inner {
         }
         // A final answer already marks its own boundary in the journal. Only an
         // ambiguous end needs a journal scan and a durable outcome.
-        if message.stop == "stop" && crate::omp::transcript::has_final_text(last) {
+        if crate::omp::transcript::final_text(last).is_some() {
             return;
         }
         let pending = store.recording_turn(&file);
@@ -2322,20 +2292,31 @@ impl Inner {
             st.cost_capped = false;
             st.failure_told = None;
         }
-        let Some(text) = dialogs::message_text(message).filter(|t| !t.trim().is_empty()) else {
+        let final_text = if role == "assistant" {
+            crate::omp::transcript::final_text(message)
+        } else {
+            None
+        };
+        let final_answer = final_text.is_some();
+        let Some(text) = final_text
+            .or_else(|| dialogs::message_text(message))
+            .filter(|t| !t.trim().is_empty())
+        else {
             return;
         };
+        let (text, truncated) = super::cut_message(&text);
+        let entry = dialogs::entry_of(frame);
         let mut st = self.lock();
-        if let Some(entry) = dialogs::entry_of(frame) {
+        if let Some(entry) = entry {
             st.ring.push(entry);
         }
-        let (text, truncated) = cut(&text);
         self.emit(
             &mut st,
             SessionEvent::Message {
                 role: role.to_string(),
                 text,
                 truncated,
+                final_answer,
                 assistant: super::AssistantMessage::of(message),
             },
         );
@@ -2512,11 +2493,10 @@ fn ready_for(st: &State, expected: &str) -> Result<(), String> {
     if !st.dialogs.is_empty() {
         return Err("a dialog is pending".into());
     }
-    match st.latest.as_ref().map(|s| s.goal.status) {
-        Some(dialogs::GoalStatus::Paused) => Err("the goal is paused".into()),
-        Some(dialogs::GoalStatus::Blocked) => Err("the goal is blocked by its budget".into()),
-        _ => Ok(()),
+    if let Some(why) = super::goal_block(st.latest.as_ref().map(|s| &s.goal)) {
+        return Err(why.into());
     }
+    Ok(())
 }
 
 /// Applies every event in order. When OMP's output ends without a close request, the child is
@@ -2852,40 +2832,32 @@ impl Control for Session {
 
     async fn answer_at(
         &self,
-        session_id: &str,
-        dialog_id: &str,
-        opened: Option<u64>,
+        opening: &super::DialogOpening,
         answer: &Value,
     ) -> Result<(), String> {
         let _busy = self.begin()?;
         let inner = &self.inner;
         let frame = {
             let mut st = inner.lock();
-            if st.bound.as_ref().map(|(id, _)| id.as_str()) != Some(session_id) {
-                return Err("the answer names another session".into());
-            }
             if st.fault.is_some() {
                 return Err("the session is faulted".into());
             }
             if st.pending.is_some() {
                 return Err("model change pending; answers paused".into());
             }
-            let Some(dialog) = st
-                .dialogs
-                .iter()
-                .find(|d| d.id == dialog_id && opened.is_none_or(|n| d.opened == n))
-            else {
-                return Err("no such pending dialog".into());
-            };
+            let id = st.bound.as_ref().map(|(id, _)| id.as_str());
+            let dialog = opening
+                .resolve(inner.view, id, &st.dialogs)
+                .ok_or("no such pending dialog")?;
             let Some(frame) = dialogs::answer_frame(dialog, answer) else {
                 return Err("this answer is not allowed for the dialog".into());
             };
             // Removed before the write (HOST req. 48).
-            st.dialogs.retain(|d| d.id != dialog_id);
+            st.dialogs.retain(|d| d.id != opening.id);
             inner.emit(
                 &mut st,
                 SessionEvent::DialogClosed {
-                    id: dialog_id.to_string(),
+                    id: opening.id.clone(),
                 },
             );
             inner.publish(&mut st);
@@ -2980,6 +2952,7 @@ fn worker_env(token: &str, pins: Vec<(&'static str, String)>) -> Vec<(String, St
 mod tests {
     use super::*;
     use crate::host::testing::{Fake, spec};
+    use crate::host::{DialogOpening, MESSAGE_CUT, Timing, cut_message};
 
     /// A private key whose header falls before the clip still never reaches the kept words: the
     /// message is masked whole before its last units are kept.
@@ -2989,7 +2962,7 @@ mod tests {
         let (begin, end) = ("-----BEGIN ", "-----END ");
         let kind = "PRIVATE KEY-----";
         let text = format!("here:\n{begin}{kind}\n{body}\n{end}{kind}\ndone");
-        let (kept, truncated) = cut(&text);
+        let (kept, truncated) = cut_message(&text);
         assert!(!kept.contains("QUJD"), "{kept}");
         assert!(!truncated, "{kept}");
         assert_eq!(kept, "here:\n[masked]\ndone");
@@ -4056,32 +4029,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_final_words_are_relayable_but_other_messages_are_still_visible() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        let mut events = session.subscribe();
+        let commentary = json!({"type":"text", "phase":"commentary", "text":"working"});
+        let text = json!({"type":"text", "text":"done"});
+        for (role, content, expected, relay) in [
+            ("user", json!([text]), "done", false),
+            ("assistant", json!([commentary]), "working", false),
+            (
+                "assistant",
+                json!([text, {"type":"toolCall"}]),
+                "done",
+                false,
+            ),
+            ("assistant", json!([commentary, text]), "done", true),
+        ] {
+            session.inner.on_message(&json!({"type":"message_end",
+                "message":{"role":role, "stopReason":"stop", "content":content}}));
+            let (_, event) = events.try_recv().unwrap();
+            let SessionEvent::Message {
+                text, final_answer, ..
+            } = event
+            else {
+                panic!("{event:?}");
+            };
+            assert_eq!((text.as_str(), final_answer), (expected, relay));
+        }
+        let snapshot = session.snapshot();
+        let recent: Vec<_> = snapshot.recent.iter().map(|e| e.text.as_str()).collect();
+        assert!(
+            recent.ends_with(&["working", "done", "workingdone"]),
+            "{recent:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_selected_dialog_cannot_answer_an_identical_replacement() {
         let fake = Fake::start();
         let session = started(&fake).await;
         let question = json!({"type":"extension_ui_request", "id":"again", "method":"confirm"});
         fake.push(question.clone());
         let first = fake.wait_for(&session, |s| !s.dialogs.is_empty()).await;
-        let opening = first.dialogs[0].opened;
+        let id = fake.session_id();
+        let opening = DialogOpening::new(first.view, &id, &first.dialogs[0]);
         fake.push(question);
         let next = fake
             .wait_for(&session, |s| {
-                s.dialogs.first().is_some_and(|d| d.opened != opening)
+                s.dialogs
+                    .first()
+                    .is_some_and(|d| d.opened != opening.opened)
             })
             .await;
-        let id = fake.session_id();
         let answer = json!({"confirmed": true});
-        assert!(
-            session
-                .answer_at(&id, "again", Some(opening), &answer)
-                .await
-                .is_err()
-        );
+        assert!(session.answer_at(&opening, &answer).await.is_err());
         session
             .answer_at(
-                &id,
-                "again",
-                Some(next.dialogs[0].opened),
+                &DialogOpening::new(next.view, &id, &next.dialogs[0]),
                 &json!({"confirmed":false}),
             )
             .await

@@ -1207,20 +1207,14 @@ fn a_cost_capped_work_session_alerts_once_until_the_model_answers_again() {
     );
 }
 
-/// A work session whose run ends for good on a model error (a provider's content filter) has no
-/// last words to post. The owner's message in its thread that the run took in gets an urgent alert
-/// in the thread with OMP's error, its receipt mark becomes the failed mark and its hand-off is
-/// let go; a new message that fails again is told again.
-#[test]
-fn a_run_ending_on_a_model_error_settles_the_owners_message_as_failed() {
-    let fake = FakeDiscord::start();
+fn filtered_lane(fault: Option<&str>) -> (TestHub, FakeDiscord) {
     let (mut hub, work) = lane_hub("");
-    let token = hub.private_file("token", "fake-token");
-    fake.channel(CH, 0, None);
+    let fake = owner_room(&hub);
     fake.thread(THREAD, CH);
-    let config = std::fs::read_to_string(hub.config_path()).unwrap();
-    hub.write_config(&format!("{config}{}", fake.config(&token, OWNER, &[CH])));
     hub.fixture("omp", "fail", Some("FILTERED"));
+    if let Some(fault) = fault {
+        hub.env.push(("CATALY_FAULT".into(), PathBuf::from(fault)));
+    }
     start(&mut hub);
     open(
         &hub,
@@ -1230,6 +1224,56 @@ fn a_run_ending_on_a_model_error_settles_the_owners_message_as_failed() {
     hub.until(WAIT, || {
         (hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
     });
+    (hub, fake)
+}
+
+#[test]
+fn a_crash_after_a_model_error_recovers_the_pending_warning() {
+    let (mut hub, fake) = filtered_lane(Some("lane_before_failed_mark"));
+    let id = 700_000_000_000_000_022_u64;
+    let mark = |emoji: &str| format!("/channels/{THREAD}/messages/{id}/reactions/{emoji}/@me");
+    let warning = mark("%E2%9A%A0%EF%B8%8F");
+    fake.say(FakeDiscord::message(THREAD, id, OWNER, "FILTERED: recover"));
+    assert!(!hub.wait_exit(WAIT).success());
+    let db = recovery::db(&hub);
+    let answer = || {
+        db.query_row(
+            "SELECT answer FROM handoffs WHERE relay = 'discord' AND room = ?1 AND message = ?2",
+            rusqlite::params![THREAD, id.to_string()],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(answer(), "abandoned");
+    assert!(fake.calls("PUT", &warning).is_empty());
+    hub.env.retain(|(key, _)| key != "CATALY_FAULT");
+    start(&mut hub);
+    fake.wait(WAIT, |f| {
+        (!f.calls("DELETE", &mark("%E2%8F%B3")).is_empty()).then_some(())
+    });
+    hub.until(WAIT, || {
+        db.query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM read_marks WHERE relay = 'discord' \
+             AND room = '#failed:' || ?1 AND message = ?2)",
+            rusqlite::params![THREAD, id.to_string()],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap()
+        .then_some(())
+    });
+    assert!(hub.stop().success());
+    assert_eq!(answer(), "abandoned");
+    assert_eq!(fake.calls("PUT", &warning).len(), 1);
+    assert!(fake.calls("PUT", &mark("%E2%9C%85")).is_empty());
+}
+
+/// A work session whose run ends for good on a model error (a provider's content filter) has no
+/// last words to post. The owner's message in its thread that the run took in gets an urgent alert
+/// in the thread with OMP's error, its receipt mark becomes the failed mark and its hand-off is
+/// let go; a new message that fails again is told again.
+#[test]
+fn a_run_ending_on_a_model_error_settles_the_owners_message_as_failed() {
+    let (mut hub, fake) = filtered_lane(None);
     let id = 700_000_000_000_000_021_u64;
     let mark = |emoji: &str| format!("/messages/{id}/reactions/{emoji}/@me");
     let warning = mark("%E2%9A%A0%EF%B8%8F");
