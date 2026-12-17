@@ -122,7 +122,8 @@ impl Install {
     }
 
     fn root(&self) -> PathBuf {
-        self.dir.join("local/Cataly")
+        // cmd.exe treats a forward slash in an unquoted mklink argument as a switch.
+        self.dir.join("local").join("Cataly")
     }
 
     fn facade(&self) -> PathBuf {
@@ -1142,6 +1143,16 @@ fn same_release_repairs_only_damaged_files_and_keeps_the_running_image() {
     assert_eq!(std::fs::read(i.bridge()).unwrap(), i.extension);
 }
 
+fn make_junction(parent: &Path, name: &str, target: &Path) {
+    let junction = Command::new("cmd.exe")
+        .args(["/D", "/C", "mklink", "/J", name])
+        .arg(target)
+        .current_dir(parent)
+        .output()
+        .unwrap();
+    assert!(junction.status.success(), "{junction:?}");
+}
+
 #[test]
 fn same_release_refuses_links_and_conflicting_signed_payloads() {
     let i = Install::new();
@@ -1164,13 +1175,7 @@ fn same_release_refuses_links_and_conflicting_signed_payloads() {
 
     let saved = i.root().join("saved");
     std::fs::rename(&version, &saved).unwrap();
-    let junction = Command::new("cmd.exe")
-        .args(["/D", "/C", "mklink", "/J", V1])
-        .arg(&saved)
-        .current_dir(&versions)
-        .output()
-        .unwrap();
-    assert!(junction.status.success(), "{junction:?}");
+    make_junction(&versions, V1, &saved);
     let refused = i.update();
     assert_eq!(refused.status.code(), Some(6), "{}", text(&refused));
     assert!(std::fs::read_link(&version).is_ok());
@@ -1269,13 +1274,7 @@ fn windows_install_does_not_move_an_unrelated_current_folder_or_junction() {
     let target = i.dir.join("empty");
     std::fs::create_dir(&target).unwrap();
     std::fs::rename(&current, i.dir.join("saved")).unwrap();
-    let junction = Command::new("cmd.exe")
-        .args(["/D", "/C", "mklink", "/J", "current"])
-        .arg(&target)
-        .current_dir(i.root())
-        .output()
-        .unwrap();
-    assert!(junction.status.success(), "{junction:?}");
+    make_junction(&i.root(), "current", &target);
     let refused = i.install().output().unwrap();
     assert_eq!(refused.status.code(), Some(6), "{}", text(&refused));
     assert!(text(&refused).contains("reparse"), "{}", text(&refused));
