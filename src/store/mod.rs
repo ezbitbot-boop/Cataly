@@ -596,22 +596,29 @@ impl Store {
             .acquire_many_owned(permits)
             .await
             .map_err(|_| StoreError::Io("follower reader pool closed".into()))?;
-        self.read(move |reads| {
-            let _permit = permit;
-            f(reads)
-        })
-        .await
+        self.read_with_permit(Some(permit), f).await
     }
 
     /// Runs a read on a pooled read-only connection, off the async workers.
-    pub(crate) async fn read<T: Send + 'static>(
+    pub(crate) fn read<T: Send + 'static>(
         &self,
-        f: impl FnOnce(&Reads) -> Result<T, rusqlite::Error> + Send + 'static,
+        f: impl FnOnce(&Reads) -> rusqlite::Result<T> + Send + 'static,
+    ) -> impl Future<Output = Result<T, StoreError>> {
+        self.read_with_permit(None, f)
+    }
+
+    async fn read_with_permit<T: Send + 'static>(
+        &self,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        f: impl FnOnce(&Reads) -> rusqlite::Result<T> + Send + 'static,
     ) -> Result<T, StoreError> {
         let value = self
-            .read_erased(Box::new(move |reads| {
-                f(reads).map(|v| Box::new(v) as Box<dyn std::any::Any + Send>)
-            }))
+            .read_erased(
+                permit,
+                Box::new(move |reads| {
+                    f(reads).map(|v| Box::new(v) as Box<dyn std::any::Any + Send>)
+                }),
+            )
             .await?;
         value
             .downcast::<T>()
@@ -622,6 +629,7 @@ impl Store {
     /// The one copy of [`Store::read`]'s blocking-pool machinery, shared by every caller.
     async fn read_erased(
         &self,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
         f: ErasedRead,
     ) -> Result<Box<dyn std::any::Any + Send>, StoreError> {
         let pool = Arc::clone(&self.readers);
@@ -629,6 +637,8 @@ impl Store {
             let reads = pool.take()?;
             let result = f(&reads);
             pool.give(reads);
+            // The next subscriber must find the returned connection before it can run.
+            drop(permit);
             result.map_err(StoreError::from)
         })
         .await

@@ -627,7 +627,7 @@ async fn exchange<S>(
     base: &Base,
     req: &Request<'_>,
     cap: usize,
-    mut sink: Option<&mut ChunkSink<'_>>,
+    sink: Option<&mut ChunkSink<'_>>,
 ) -> Result<Response, Attempt>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -656,6 +656,18 @@ where
         .send_request(request)
         .await
         .map_err(|e| Attempt::Unknown(format!("request failed: {e}")))?;
+    read_response(response, cap, sink).await
+}
+
+async fn read_response<B>(
+    response: hyper::Response<B>,
+    cap: usize,
+    mut sink: Option<&mut ChunkSink<'_>>,
+) -> Result<Response, Attempt>
+where
+    B: hyper::body::Body<Data = Bytes> + Unpin,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     let (parts, body) = response.into_parts();
     let headers = parts.headers;
     let declared = headers
@@ -667,9 +679,8 @@ where
     }
     let mut body = Limited::new(body, cap);
     let unreadable = |_| Attempt::Unknown(format!("response body unreadable or over {cap} bytes"));
-    // Flatten ordinary responses once, at EOF. For large known bodies or many
-    // fragments, release frames as we go instead of keeping every frame plus a copy.
-    let large = declared.is_some_and(|n| n > 512 * 1024);
+    // Flatten small responses once at EOF. Bound retained frames by both count
+    // and bytes, including when the server sends no Content-Length.
     let mut pending = Vec::new();
     let mut joined = Vec::new();
     let mut len = 0;
@@ -685,7 +696,10 @@ where
         }
         len += data.len();
         if len > joined.capacity() {
-            if !large && joined.is_empty() && pending.len() < 512 {
+            if joined.is_empty()
+                && pending.len() < 512
+                && len.max(declared.unwrap_or_default()) <= 512 * 1024
+            {
                 pending.push(data);
                 continue;
             }
@@ -894,6 +908,26 @@ pub(crate) mod tests {
                 Err(Attempt::Unknown(why)) if why == "response body unreadable or over 602 bytes"
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn large_undeclared_response_releases_frames_before_eof() {
+        let first = Bytes::from(vec![b'a'; 512 * 1024]);
+        let second = Bytes::from(vec![b'b'; 512 * 1024]);
+        let frames = [first.clone(), second.clone(), Bytes::from_static(b"!")];
+        let frames = frames.into_iter().enumerate().map(|(i, data)| {
+            if i == 2 {
+                assert!(first.is_unique() && second.is_unique());
+            }
+            Ok::<_, std::convert::Infallible>(hyper::body::Frame::data(data))
+        });
+        let stream = futures_util::stream::iter(frames);
+        let response = hyper::Response::new(http_body_util::StreamBody::new(stream));
+        let end = first.len() + second.len();
+        let response = read_response(response, end + 1, None).await.unwrap();
+        assert_eq!(&response.body[..first.len()], first.as_ref());
+        assert_eq!(&response.body[first.len()..end], second.as_ref());
+        assert_eq!(&response.body[end..], b"!");
     }
 
     #[tokio::test]

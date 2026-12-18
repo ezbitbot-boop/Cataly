@@ -2,12 +2,21 @@
 
 ## Unreleased
 
+## 0.2.27 (2026-12-19)
+
+- Cataly now recognizes OMP 19.8.2 as tested. The minimum remains 19.1.1.
 - Resuming a long conversation and confirming recent messages read less of the session
   file. Browsing or following events and catching up after a restart use less memory
   when the history contains large messages or submission evidence.
 - `cataly events --follow` starts showing missed events sooner and catches up faster
   after a reader pauses. Multiple followers use less memory and receive bursts of
-  small events faster.
+  small events faster. A stalled follower no longer keeps a connection slot while
+  waiting for a database read after its write times out.
+- Large relay responses use less temporary memory even when the server omits the
+  response length.
+- Neither macOS build has an Apple Developer ID signature or Apple notarization.
+  macOS may ask for approval or renewed privacy permissions. Cataly's signed
+  checksums still apply.
 
 ## 0.2.26 (2026-12-18)
 

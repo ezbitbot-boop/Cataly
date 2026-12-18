@@ -316,6 +316,20 @@ async fn answer(
     true
 }
 
+/// A failed write ends the subscription immediately, even if the next page is still
+/// waiting for a reader. A read failure must not truncate the page already being sent.
+async fn send_while_reading<T>(
+    read: impl Future<Output = T>,
+    transmit: impl Future<Output = bool>,
+) -> Option<T> {
+    tokio::pin!(read, transmit);
+    tokio::select! {
+        biased;
+        page = &mut read => transmit.await.then_some(page),
+        sent = &mut transmit => if sent { Some(read.await) } else { None },
+    }
+}
+
 /// Streams committed events from the store by cursor until the caller closes the connection.
 /// Subscribe before reading the first cursor so a racing commit cannot be missed.
 async fn follow(
@@ -348,10 +362,9 @@ async fn follow(
             }
             emit(writer, id, [event], true).await
         };
-        let (page, sent) = tokio::join!(biased; load, deliver);
-        if !sent {
+        let Some(page) = send_while_reading(load, deliver).await else {
             return;
-        }
+        };
         (after, page)
     } else {
         // One reader turn, two snapshots: a commit racing the tail lookup can be
@@ -391,10 +404,10 @@ async fn follow(
         if batch.full {
             // Start the next bounded read before encoding this batch. A stalled write can
             // hold only one lookahead, never a database snapshot or an unbounded producer.
-            let (next, sent) = tokio::join!(biased; read(last, FollowRead::Lookahead), sending);
-            if !sent {
+            let Some(next) = send_while_reading(read(last, FollowRead::Lookahead), sending).await
+            else {
                 return;
-            }
+            };
             page = next;
             continue;
         }
@@ -598,6 +611,21 @@ mod tests {
         let (completed, ()) = tokio::join!(send, drain);
         assert!(completed);
         assert_eq!(received, expected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_follower_does_not_wait_for_a_queued_read_after_timeout() {
+        let readers = Semaphore::new(0);
+        let (mut writer, _reader) = tokio::io::duplex(1);
+        let send = emit(&mut writer, 7, [follow_event(1)], true);
+        let start = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            WRITE_TIMEOUT + Duration::from_secs(1),
+            send_while_reading(readers.acquire(), send),
+        )
+        .await;
+        assert!(result.unwrap().is_none());
+        assert!(start.elapsed() >= WRITE_TIMEOUT);
     }
 
     #[tokio::test(start_paused = true)]
