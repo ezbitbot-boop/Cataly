@@ -558,14 +558,19 @@ fn events_follow_drains_a_stalled_replay_then_wakes_for_live_events() {
             .then_some(())
     });
 
-    let mut stream = UnixStream::connect(hub.socket()).unwrap();
-    let timeout = Some(support::patience(Duration::from_secs(5)));
-    stream.set_read_timeout(timeout).unwrap();
-    stream.set_write_timeout(timeout).unwrap();
-    stream
-        .write_all(b"{\"v\":1,\"id\":7,\"method\":\"events.follow\",\"params\":{\"after\":0}}\n")
+    let subscribe = |id: u64, after: i64| {
+        let mut stream = UnixStream::connect(hub.socket()).unwrap();
+        let timeout = Some(support::patience(Duration::from_secs(5)));
+        stream.set_read_timeout(timeout).unwrap();
+        stream.set_write_timeout(timeout).unwrap();
+        writeln!(
+            stream,
+            r#"{{"v":1,"id":{id},"method":"events.follow","params":{{"after":{after}}}}}"#
+        )
         .unwrap();
-    let mut reader = BufReader::new(stream);
+        BufReader::new(stream)
+    };
+    let mut reader = subscribe(7, 0);
     // Wait for proof of subscription, then leave the backlog unread while another
     // control connection commits an event.
     assert_ne!(reader.fill_buf().unwrap(), b"");
@@ -574,14 +579,18 @@ fn events_follow_drains_a_stalled_replay_then_wakes_for_live_events() {
     assert!(through > last);
 
     let mut line = String::new();
-    let mut next = || {
+    let mut receive = |reader: &mut BufReader<UnixStream>, id: u64| {
         line.clear();
         assert_ne!(reader.read_line(&mut line).unwrap(), 0);
         let mut reply: serde_json::Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(reply["id"], 7);
+        assert_eq!(reply["id"], id);
         reply["item"].take()
     };
 
+    // The unread backlog must not hold the database turn needed by a different cursor.
+    assert_eq!(receive(&mut subscribe(8, through - 1), 8), racing);
+
+    let mut next = || receive(&mut reader, 7);
     for id in 1..through {
         let event = next();
         assert_eq!(event["id"], id);

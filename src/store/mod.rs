@@ -28,7 +28,7 @@ pub(crate) use schema::latest as latest_schema;
 use writer::Request;
 
 /// Read connections kept open.
-const READERS: usize = 2;
+const READERS: u16 = 2;
 /// Page cache of the writer's connection, in KiB (DESIGN 7.2: 1 MiB); a reader's is a quarter.
 const CACHE_KIB: i64 = 1024;
 /// How long the writer waits for the write lock while another connection holds it for a moment
@@ -307,6 +307,14 @@ pub(crate) struct Recovery {
     pub(crate) uncertain_deliveries: usize,
 }
 
+/// A wake often has just a few new events for every subscriber. Lookahead is only
+/// requested when the previous page filled and there may be a sustained backlog.
+#[derive(Clone, Copy)]
+pub(crate) enum FollowRead {
+    Wake,
+    Lookahead,
+}
+
 /// Handle to the store: cheap to clone.
 #[derive(Clone)]
 pub(crate) struct Store {
@@ -318,6 +326,7 @@ pub(crate) struct Store {
 struct ReaderPool {
     path: PathBuf,
     idle: Mutex<Vec<Reads>>,
+    follower: Arc<tokio::sync::Semaphore>,
     output_cleanup: Arc<tokio::sync::Mutex<()>>,
     turn_writes: tokio::sync::watch::Sender<std::collections::BTreeMap<String, usize>>,
     #[cfg(windows)]
@@ -381,6 +390,7 @@ impl Store {
         let readers = Arc::new(ReaderPool {
             path: db.to_path_buf(),
             idle: Mutex::new(Vec::new()),
+            follower: Arc::new(tokio::sync::Semaphore::new(usize::from(READERS))),
             output_cleanup: Arc::default(),
             turn_writes: tokio::sync::watch::Sender::new(std::collections::BTreeMap::new()),
             #[cfg(windows)]
@@ -569,6 +579,30 @@ impl Store {
         Ok(counts)
     }
 
+    /// Limit fan-out reads to the pool's reusable capacity. Release the permit on the
+    /// blocking worker: the socket task may still be busy sending the preceding page.
+    pub(crate) async fn read_follower<T: Send + 'static>(
+        &self,
+        mode: FollowRead,
+        f: impl FnOnce(&Reads) -> rusqlite::Result<T> + Send + 'static,
+    ) -> Result<T, StoreError> {
+        // Take turns on the warm connection at subscription and after a wake.
+        // Full-page replays can use the entire reader pool in parallel.
+        let permits = match mode {
+            FollowRead::Wake => u32::from(READERS),
+            FollowRead::Lookahead => 1,
+        };
+        let permit = Arc::clone(&self.readers.follower)
+            .acquire_many_owned(permits)
+            .await
+            .map_err(|_| StoreError::Io("follower reader pool closed".into()))?;
+        self.read(move |reads| {
+            let _permit = permit;
+            f(reads)
+        })
+        .await
+    }
+
     /// Runs a read on a pooled read-only connection, off the async workers.
     pub(crate) async fn read<T: Send + 'static>(
         &self,
@@ -697,7 +731,7 @@ impl ReaderPool {
 
     fn give(&self, conn: Reads) {
         let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
-        if idle.len() < READERS {
+        if idle.len() < usize::from(READERS) {
             idle.push(conn);
         }
     }

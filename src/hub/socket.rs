@@ -17,13 +17,15 @@ use super::dispatch::{self, Authority};
 use crate::host::Role;
 use crate::log;
 use crate::proto::{self, EventsParams, MAX_LINE, Response, code, method};
-use crate::store::EventRecord;
+use crate::store::{EventRecord, FollowRead};
 use crate::sys::peer::check_peer;
 
 const MAX_CONNECTIONS: usize = 64;
 const IDLE: Duration = Duration::from_secs(60);
 /// A follower that does not take a line within this time is dropped.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Combine only frames already in hand, never wait for another event to fill a write.
+const FOLLOW_WRITE_BYTES: usize = 8 * 1024;
 
 #[cfg(unix)]
 pub(crate) type Listener = tokio::net::UnixListener;
@@ -147,14 +149,29 @@ pub(super) async fn read_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> Line {
 }
 
 async fn send<W: AsyncWrite + Unpin>(writer: &mut W, response: &Response) -> bool {
-    send_line(writer, response.to_line().as_bytes()).await
+    send_lines(writer, response.to_line().as_bytes()).await
 }
 
-async fn send_line(writer: &mut (impl AsyncWrite + Unpin), line: &[u8]) -> bool {
-    matches!(
-        tokio::time::timeout(WRITE_TIMEOUT, writer.write_all(line)).await,
-        Ok(Ok(()))
-    )
+async fn send_lines(writer: &mut (impl AsyncWrite + Unpin), mut lines: &[u8]) -> bool {
+    let mut deadline = tokio::time::Instant::now() + WRITE_TIMEOUT;
+    loop {
+        let Ok(Ok(n)) = tokio::time::timeout_at(deadline, writer.write(lines)).await else {
+            return false;
+        };
+        if n == 0 {
+            return false;
+        }
+        if n == lines.len() {
+            return true;
+        }
+        // A short write may finish several lines or just part of one. Only a complete
+        // line earns a new timeout; trickling bytes cannot keep a stalled line alive.
+        let (sent, rest) = lines.split_at(n);
+        if sent.contains(&b'\n') {
+            deadline = tokio::time::Instant::now() + WRITE_TIMEOUT;
+        }
+        lines = rest;
+    }
 }
 
 /// Where a control connection's process stands (DESIGN 8): inside a session the hub runs, by its
@@ -318,7 +335,11 @@ async fn follow(
     let mut live = hub.jobs.stream().subscribe();
     let mut last = match params.after {
         Some(after) => after,
-        None => match hub.store.read(crate::store::Reads::last_event_id).await {
+        None => match hub
+            .store
+            .read_follower(FollowRead::Wake, crate::store::Reads::last_event_id)
+            .await
+        {
             Ok(id) => id,
             Err(e) => {
                 let _ = send(
@@ -332,8 +353,11 @@ async fn follow(
     };
     let mut closed = [0u8; 1];
     let mut stop = hub.shutdown.clone();
-    let read = |after| hub.store.read(move |r| r.follow_batch(after));
-    let mut page = read(last).await;
+    let read = |after, mode| {
+        hub.store
+            .read_follower(mode, move |r| r.follow_batch(after))
+    };
+    let mut page = read(last, FollowRead::Wake).await;
     while let Ok(batch) = page {
         if *stop.borrow() {
             return;
@@ -343,7 +367,7 @@ async fn follow(
         if batch.full {
             // Start the next bounded read before encoding this batch. A stalled write can
             // hold only one lookahead, never a database snapshot or an unbounded producer.
-            let (next, sent) = tokio::join!(biased; read(last), sending);
+            let (next, sent) = tokio::join!(biased; read(last, FollowRead::Lookahead), sending);
             if !sent {
                 return;
             }
@@ -359,25 +383,68 @@ async fn follow(
             _ = tokio::io::AsyncReadExt::read(reader, &mut closed) => return,
             _ = stop.changed() => return,
         }
-        page = read(last).await;
+        page = read(last, FollowRead::Wake).await;
     }
 }
 
-/// Reuse one frame buffer within a batch, releasing it before waiting for more events.
+// Match Response::item's sorted JSON keys without allocating a Value tree and
+// copying every string. EventRecord's own field order is used by job commands.
+#[derive(serde::Serialize)]
+#[serde(remote = "EventRecord")]
+struct FollowEvent {
+    at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body_path: Option<String>,
+    dry: bool,
+    id: i64,
+    job: String,
+    kind: String,
+    severity: String,
+    subject: String,
+    text: String,
+    urgent: bool,
+}
+
+#[derive(serde::Serialize)]
+struct FollowFrame {
+    v: u32,
+    id: u64,
+    #[serde(with = "FollowEvent")]
+    item: EventRecord,
+}
+
+/// Send the first event immediately and group subsequent small frames from this page.
 async fn emit(writer: &mut (impl AsyncWrite + Unpin), id: u64, events: Vec<EventRecord>) -> bool {
-    let mut line = Vec::new();
-    for event in events {
-        line.clear();
-        let item = serde_json::to_value(event).unwrap_or_default();
-        if serde_json::to_writer(&mut line, &Response::item(id, item)).is_err() {
+    let mut lines = Vec::new();
+    for (i, event) in events.into_iter().enumerate() {
+        // Leave room for the envelope and metadata after a large string. Otherwise
+        // the first trailing field can double the capacity of the whole buffer.
+        if let Some(body) = &event.body {
+            lines.reserve((body.len() + 256).next_power_of_two());
+        }
+        if serde_json::to_writer(
+            &mut lines,
+            &FollowFrame {
+                v: proto::VERSION,
+                id,
+                item: event,
+            },
+        )
+        .is_err()
+        {
             return false;
         }
-        line.push(b'\n');
-        if !send_line(writer, &line).await {
-            return false;
+        lines.push(b'\n');
+        if i == 0 || lines.len() >= FOLLOW_WRITE_BYTES {
+            if !send_lines(writer, &lines).await {
+                return false;
+            }
+            lines.clear();
         }
     }
-    true
+    lines.is_empty() || send_lines(writer, &lines).await
 }
 
 #[cfg(test)]
@@ -449,6 +516,77 @@ mod tests {
         assert!(matches!(read_line(&mut big).await, Line::TooLong));
         let mut empty = BufReader::new(&b""[..]);
         assert!(matches!(read_line(&mut empty).await, Line::Closed));
+    }
+
+    fn follow_event(id: i64) -> EventRecord {
+        EventRecord {
+            id,
+            at_ms: 123,
+            job: "job".into(),
+            subject: "subject".into(),
+            kind: "output".into(),
+            severity: "info".into(),
+            text: "한글\n\"quoted\"".into(),
+            body: None,
+            body_path: None,
+            urgent: true,
+            dry: false,
+            fields: Some(r#"{"private":true}"#.into()),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn partial_writes_preserve_follow_lines_and_give_each_its_own_deadline() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+
+        let id = u64::MAX;
+        let events = vec![
+            follow_event(40),
+            follow_event(41),
+            EventRecord {
+                body: Some("body\n".into()),
+                body_path: Some("a\\b".into()),
+                ..follow_event(42)
+            },
+        ];
+        let expected: String = events
+            .iter()
+            .map(|event| Response::item(id, serde_json::to_value(event).unwrap()).to_line())
+            .collect();
+        let (mut writer, reader) = tokio::io::duplex(32);
+        let mut reader = BufReader::new(reader);
+        let mut received = String::new();
+        // After the initial event, two lines share a write. Each clears in time, but
+        // not both together. The pipe is too small for even one full line.
+        let send = async move { emit(&mut writer, id, events).await };
+        let drain = async {
+            reader.read_line(&mut received).await.unwrap();
+            tokio::time::sleep(WRITE_TIMEOUT * 2 / 3).await;
+            reader.read_line(&mut received).await.unwrap();
+            tokio::time::sleep(WRITE_TIMEOUT * 2 / 3).await;
+            reader.read_to_string(&mut received).await.unwrap();
+        };
+        let (sent, ()) = tokio::join!(send, drain);
+        assert!(sent);
+        assert_eq!(received, expected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn partial_progress_does_not_extend_a_stalled_follow_line() {
+        use tokio::io::AsyncReadExt;
+
+        let (mut writer, mut reader) = tokio::io::duplex(1);
+        let start = tokio::time::Instant::now();
+        let events = vec![follow_event(1), follow_event(2)];
+        let send = async move { emit(&mut writer, 7, events).await };
+        let stall = async {
+            tokio::time::sleep(WRITE_TIMEOUT / 2).await;
+            reader.read_u8().await.unwrap();
+        };
+        let limit = WRITE_TIMEOUT + Duration::from_secs(1);
+        let (sent, ()) = tokio::join!(tokio::time::timeout(limit, send), stall);
+        assert!(!sent.unwrap());
+        assert!(start.elapsed() >= WRITE_TIMEOUT);
     }
 
     /// The hub may end the moment an accepted stop begins (0.2.2 ended before writing the

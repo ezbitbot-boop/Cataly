@@ -180,8 +180,9 @@ impl Reads {
         let mut stmt = self.0.prepare_cached(&format!(
             "SELECT {EVENT_COLUMNS}, NULL FROM events {AFTER_ID}"
         ))?;
-        // The socket can hold one batch being sent and one being fetched.
-        event_batch(stmt.query(params![after, BATCH_ROWS])?, BATCH_BYTES / 2)
+        // Each socket can hold a page in flight and a page of lookahead. Target half
+        // the router's payload budget across both, plus their crossing rows.
+        event_batch(stmt.query(params![after, BATCH_ROWS])?, BATCH_BYTES / 4)
     }
 
     /// The away digest lists event previews in ID order, never bodies or submission proof.
