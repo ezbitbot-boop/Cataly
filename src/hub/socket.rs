@@ -566,8 +566,8 @@ mod tests {
             tokio::time::sleep(WRITE_TIMEOUT * 2 / 3).await;
             reader.read_to_string(&mut received).await.unwrap();
         };
-        let (sent, ()) = tokio::join!(send, drain);
-        assert!(sent);
+        let (completed, ()) = tokio::join!(send, drain);
+        assert!(completed);
         assert_eq!(received, expected);
     }
 
@@ -584,8 +584,8 @@ mod tests {
             reader.read_u8().await.unwrap();
         };
         let limit = WRITE_TIMEOUT + Duration::from_secs(1);
-        let (sent, ()) = tokio::join!(tokio::time::timeout(limit, send), stall);
-        assert!(!sent.unwrap());
+        let (result, ()) = tokio::join!(tokio::time::timeout(limit, send), stall);
+        assert!(!result.unwrap());
         assert!(start.elapsed() >= WRITE_TIMEOUT);
     }
 
