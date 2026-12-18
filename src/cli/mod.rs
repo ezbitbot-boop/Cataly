@@ -349,13 +349,6 @@ fn events(p: &Parsed, hub: &mut Client, as_json: bool) -> Result<(), Failure> {
     if p.flag("--follow") {
         return follow_events(hub, params, as_json, &mut std::io::stdout().lock());
     }
-    let print = |value: Value| {
-        if as_json {
-            out::json(&value);
-        } else if let Ok(e) = serde_json::from_value::<EventRecord>(value) {
-            print_event(&e);
-        }
-    };
     let reply = hub.call(
         method::EVENTS_SINCE,
         serde_json::to_value(&params).unwrap_or_default(),
@@ -367,11 +360,15 @@ fn events(p: &Parsed, hub: &mut Client, as_json: bool) -> Result<(), Failure> {
             "event list cut to fit the reply limit; read omitted events with `cataly events --after {after}`"
         ));
     }
-    events
-        .events
-        .into_iter()
-        .filter_map(|e| serde_json::to_value(e).ok())
-        .for_each(print);
+    for event in events.events {
+        if as_json {
+            if let Ok(value) = serde_json::to_value(event) {
+                out::json(&value);
+            }
+        } else {
+            print_event(&event);
+        }
+    }
     Ok(())
 }
 

@@ -95,6 +95,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_byte_limited_follower_drains_the_backlog_without_a_new_wake() {
+        let (store, _writer, _dir) = open_temp("stream-bodies");
+        let records = store
+            .append_events(
+                (0..24)
+                    .map(|n| {
+                        let mut row = event("j", "run.done", &[]);
+                        row.body = Some(format!("{n}:{}", "x".repeat(60 * 1024)));
+                        row
+                    })
+                    .collect(),
+            )
+            .await
+            .unwrap();
+        let all = store
+            .read(|r| {
+                let mut at = 0;
+                let mut all = Vec::new();
+                loop {
+                    let batch = r.follow_batch(at)?;
+                    for row in batch.events {
+                        assert!(row.id > at);
+                        at = row.id;
+                        all.push(row);
+                    }
+                    if !batch.full {
+                        return Ok(all);
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(all, records);
+    }
+
+    #[tokio::test]
     async fn coalesced_wakes_preserve_all_events_after_cursor() {
         let (store, _writer, _dir) = open_temp("stream-coalesced");
         let stream = Stream::new(store.clone(), Arc::new(Notify::new()));

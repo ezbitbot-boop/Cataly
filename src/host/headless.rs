@@ -2299,7 +2299,7 @@ impl Inner {
         };
         let final_answer = final_text.is_some();
         let Some(text) = final_text
-            .or_else(|| dialogs::message_text(message))
+            .or_else(|| dialogs::message_text(message).map(Into::into))
             .filter(|t| !t.trim().is_empty())
         else {
             return;

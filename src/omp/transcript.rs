@@ -7,6 +7,7 @@
 //! read the whole file within 10 s. Nothing over 64 MiB is read. Every read here blocks; callers use
 //! the async wrappers, which run on the blocking pool.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File, Metadata};
@@ -1040,6 +1041,29 @@ fn has_marker(path: &Path, marker: &str) -> Result<bool> {
     Ok(marker_search(path, marker, false)? == Found::Yes)
 }
 
+/// A small suffix can prove a delivery or identify the last message without reading the whole
+/// search window. Never interpret its first fragment as an entry. On a miss (including a short
+/// read), the caller seeks back on the same file and runs its usual bounded search.
+const PROBE_BYTES: usize = 64 * 1024;
+
+fn probe_tail<T>(
+    file: &mut File,
+    len: u64,
+    probe: impl FnOnce(&[u8]) -> Result<Option<T>>,
+) -> Result<Option<T>> {
+    if len <= PROBE_BYTES as u64 {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(len - PROBE_BYTES as u64))?;
+    let mut reader = BufReader::with_capacity(PROBE_BYTES, file);
+    let mut suffix = reader.fill_buf()?;
+    if suffix.len() != PROBE_BYTES {
+        return Ok(None);
+    }
+    suffix.skip_until(b'\n')?;
+    probe(suffix)
+}
+
 /// [`find_marker`]; with `proof` false, only `Yes` means anything.
 fn marker_search(path: &Path, marker: &str, proof: bool) -> Result<Found> {
     let started = Instant::now();
@@ -1052,20 +1076,38 @@ fn marker_search(path: &Path, marker: &str, proof: bool) -> Result<Found> {
     if !info.is_file() {
         return Err(TranscriptError::Io("not a regular file".into()));
     }
-    let start = info.len().saturating_sub(SEARCH_TAIL);
-    file.seek(SeekFrom::Start(start))?;
-    let mut tail = BufReader::new(file.take(info.len() - start));
-    // A tail that starts mid-file begins inside a line; the head part reads that line whole.
-    let boundary = if start > 0 {
-        start + u64::try_from(tail.skip_until(b'\n')?).unwrap_or(u64::MAX)
-    } else {
-        0
-    };
     let mut scan = MarkerScan {
         text: marker,
         started,
         doubt: None,
         proof,
+    };
+    // Only a positive match or a spent budget is conclusive here. Leave the first doubt to
+    // the ordinary tail-then-head search, even when the suffix held a malformed entry.
+    if let Some(found) = probe_tail(&mut file, info.len(), |mut suffix| {
+        MarkerScan {
+            proof: false,
+            doubt: None,
+            ..scan
+        }
+        .lines(&mut suffix)
+    })? {
+        return Ok(found);
+    }
+    let start = info.len().saturating_sub(SEARCH_TAIL);
+    // On a miss, batch the long forward scan in blocks as large as the probe.
+    let mut tail = if info.len() > PROBE_BYTES as u64 {
+        file.seek(SeekFrom::Start(start))?;
+        BufReader::with_capacity(PROBE_BYTES, file.take(info.len() - start))
+    } else {
+        // No probe ran: the freshly opened file is still at the start.
+        BufReader::new(file.take(info.len()))
+    };
+    // A tail that starts mid-file begins inside a line; the head part reads that line whole.
+    let boundary = if start > 0 {
+        start + u64::try_from(tail.skip_until(b'\n')?).unwrap_or(u64::MAX)
+    } else {
+        0
     };
     if let Some(found) = scan.lines(&mut tail)? {
         return Ok(found);
@@ -1289,7 +1331,7 @@ fn said(entry: &Value, offset: u64) -> Option<Said> {
         assistant: message.and_then(AssistantMessage::of),
         offset,
         user,
-        text,
+        text: text.into_owned(),
         tool_call,
         stop: field("stopReason")
             .and_then(Value::as_str)
@@ -1302,7 +1344,8 @@ fn said(entry: &Value, offset: u64) -> Option<Said> {
 }
 
 /// Live lane posts and transcript replies must agree on which assistant words are final.
-pub(crate) fn final_text(message: &Value) -> Option<String> {
+/// Borrow a single text part: the caller only checks, clips or reads it.
+pub(crate) fn final_text(message: &Value) -> Option<Cow<'_, str>> {
     let stop = message.get("stopReason").and_then(Value::as_str);
     let (text, tool_call) = message_content(message.get("content"));
     is_final(stop, tool_call, &text).then_some(text)
@@ -1312,11 +1355,11 @@ fn is_final(stop: Option<&str>, tool_call: bool, text: &str) -> bool {
     stop == Some("stop") && !tool_call && !text.trim().is_empty()
 }
 
-fn message_content(content: Option<&Value>) -> (String, bool) {
-    let mut text = String::new();
+fn message_content(content: Option<&Value>) -> (Cow<'_, str>, bool) {
+    let mut text = Cow::Borrowed("");
     let mut tool_call = false;
     match content {
-        Some(Value::String(t)) => text.push_str(t),
+        Some(Value::String(t)) => text = Cow::Borrowed(t),
         Some(Value::Array(parts)) => {
             for part in parts {
                 match part.get("type").and_then(Value::as_str) {
@@ -1325,10 +1368,13 @@ fn message_content(content: Option<&Value>) -> (String, bool) {
                         if part.get("phase").and_then(Value::as_str) != Some("commentary") =>
                     {
                         if let Some(t) = part.get("text").and_then(Value::as_str) {
-                            if !text.is_empty() {
+                            if text.is_empty() {
+                                text = Cow::Borrowed(t);
+                            } else {
+                                let text = text.to_mut();
                                 text.push('\n');
+                                text.push_str(t);
                             }
-                            text.push_str(t);
                         }
                     }
                     Some("toolCall" | "tool_use" | "toolUse") => tool_call = true,
@@ -1390,12 +1436,16 @@ impl Outline {
     }
 }
 
-/// [`said`] of the entry on `line`, which is parsed whole only when it may say something.
-fn said_line(line: &[u8], offset: u64) -> Option<Said> {
+/// Parse an entry whole only when it may say something.
+fn speaking_entry(line: &[u8]) -> Option<Value> {
     if Outline::of(line).is_some_and(|kind| kind.says_nothing()) {
         return None;
     }
-    said(&serde_json::from_slice::<Value>(line).ok()?, offset)
+    serde_json::from_slice(line).ok()
+}
+
+fn said_line(line: &[u8], offset: u64) -> Option<Said> {
+    said(&speaking_entry(line)?, offset)
 }
 
 /// Request positions and searched prefixes for one relay's current session file, and where the
@@ -2047,8 +2097,16 @@ pub(crate) fn reply_request(
 
 fn recent_messages(path: &Path) -> Result<Vec<Said>> {
     let started = Instant::now();
-    let mut file = read_only(path)?;
+    let file = read_only(path)?;
     let len = file.metadata()?.len();
+    recent_tail(file, len, started)
+}
+
+fn tail_timeout() -> TranscriptError {
+    TranscriptError::Io("session tail not read within budget".into())
+}
+
+fn tail_reader(mut file: File, len: u64) -> Result<(impl std::io::BufRead, u64)> {
     let start = len.saturating_sub(SEARCH_TAIL);
     file.seek(SeekFrom::Start(start))?;
     let mut tail = BufReader::new(file.take(len - start));
@@ -2057,11 +2115,14 @@ fn recent_messages(path: &Path) -> Result<Vec<Said>> {
     } else {
         0
     };
+    Ok((tail, start))
+}
+
+fn recent_tail(file: File, len: u64, started: Instant) -> Result<Vec<Said>> {
+    let (mut tail, start) = tail_reader(file, len)?;
     let found = message_lines(&mut tail, start, started, None)?;
     if !found.complete {
-        return Err(TranscriptError::Io(
-            "session tail not read within budget".into(),
-        ));
+        return Err(tail_timeout());
     }
     Ok(found.entries)
 }
@@ -2069,7 +2130,28 @@ fn recent_messages(path: &Path) -> Result<Vec<Said>> {
 /// Last meaningful journal entry before a local resume. Non-message entries cannot be
 /// requests or replies. Missing IDs (older/fake OMP) do not prove a boundary.
 pub(crate) fn last_message_id(path: &Path) -> Result<Option<String>> {
-    Ok(recent_messages(path)?.pop().and_then(|e| e.id))
+    let started = Instant::now();
+    let mut file = read_only(path)?;
+    let len = file.metadata()?.len();
+    let last = probe_tail(&mut file, len, |suffix| {
+        // Unlike a marker search, message_lines ignores even valid JSON without a final LF.
+        for line in suffix.rsplit(|&b| b == b'\n').skip(1) {
+            if started.elapsed() > SEARCH_BUDGET {
+                return Err(tail_timeout());
+            }
+            if let Some(entry) = said_line(line.strip_suffix(b"\r").unwrap_or(line), 0) {
+                return Ok(Some(entry));
+            }
+        }
+        Ok(None)
+    })?;
+    if let Some(entry) = last {
+        if started.elapsed() > SEARCH_BUDGET {
+            return Err(tail_timeout());
+        }
+        return Ok(entry.id);
+    }
+    Ok(recent_tail(file, len, started)?.pop().and_then(|e| e.id))
 }
 
 /// Identifies the assistant message from the terminal RPC event in the journal. The event
@@ -2079,11 +2161,58 @@ pub(crate) fn ended_message(
     path: &Path,
     message: &AssistantMessage,
 ) -> Result<Option<(String, bool)>> {
-    let recent = recent_messages(path)?;
-    Ok(
-        find_assistant(&recent, message)
-            .and_then(|(_, e)| Some((e.id.clone()?, !final_message(e)))),
-    )
+    let started = Instant::now();
+    let file = read_only(path)?;
+    let len = file.metadata()?.len();
+    let (mut tail, _) = tail_reader(file, len)?;
+    let timestamp = message.timestamp.to_string();
+    let mut line = Vec::new();
+    let mut only = None;
+    let mut seen = false;
+    let mut remaining = 0;
+    loop {
+        if started.elapsed() > SEARCH_BUDGET {
+            return Err(tail_timeout());
+        }
+        // Value::as_i64 requires the decimal integer in the JSON itself. Skip complete
+        // lines without it in bulk; on a possible hit inspect the buffer line by line
+        // just once, including any line (or timestamp) spanning buffers.
+        if remaining == 0 {
+            let buf = tail.fill_buf()?;
+            if buf.is_empty() {
+                return Ok(only);
+            }
+            if let Some(end) = buf.iter().rposition(|&b| b == b'\n')
+                && let Some(lines) = buf.get(..end)
+                && let Ok(text) = std::str::from_utf8(lines)
+                && !text.contains(&timestamp)
+            {
+                tail.consume(end + 1);
+                continue;
+            }
+            remaining = buf.len();
+        }
+        line.clear();
+        remaining = remaining.saturating_sub(tail.read_until(b'\n', &mut line)?);
+        if line.last() == Some(&b'\n')
+            && contains(&line, &timestamp)
+            && let Some(entry) = speaking_entry(&line)
+            && entry.get("type").and_then(Value::as_str) == Some("message")
+            && let Some(assistant) = entry.get("message")
+            && AssistantMessage::of(assistant).as_ref() == Some(message)
+        {
+            // Even a match without a persisted ID rules out any other match.
+            if seen {
+                only = None;
+            } else {
+                seen = true;
+                only = entry.get("id").and_then(Value::as_str).map(|id| {
+                    let unanswered = message.stop != "stop" || final_text(assistant).is_none();
+                    (id.to_owned(), unanswered)
+                });
+            }
+        }
+    }
 }
 
 fn find_assistant<'a>(

@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use super::{Rest, Snowflake};
 use crate::config::Config;
-use crate::store::{EventRecord, Store};
+use crate::store::{EventSummary, Store};
 
 /// Messages listed per room (OJ req. 51a).
 const ROOM_MAX: usize = 500;
@@ -20,9 +20,9 @@ const TEXT_CUT: usize = 160;
 const DISCORD_EPOCH_MS: i64 = 1_420_070_400_000;
 
 /// One digest section: its title and the events it takes.
-type Section = (&'static str, fn(&EventRecord) -> bool);
+type Section = (&'static str, fn(&EventSummary) -> bool);
 
-fn session_status(e: &EventRecord) -> bool {
+fn session_status(e: &EventSummary) -> bool {
     // Archived chat events still use the lead namespace.
     e.kind.starts_with("chat.") || e.kind.starts_with("lead.") || e.kind.starts_with("session.")
 }
@@ -165,7 +165,7 @@ pub(crate) async fn build(
         }
     }
     let events = match store
-        .read(move |r| r.events_since(since_ms, EVENT_MAX + 1))
+        .read(move |r| r.event_summaries_since(since_ms, EVENT_MAX + 1))
         .await
     {
         Ok(events) => events,
@@ -196,7 +196,7 @@ pub(crate) async fn build(
         }),
     ];
     for (title, pick) in sections {
-        let picked: Vec<&EventRecord> = events
+        let picked: Vec<&EventSummary> = events
             .iter()
             .take(EVENT_MAX as usize)
             .filter(|e| pick(e))

@@ -2,7 +2,7 @@
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-use super::{DeliveryAttempt, EventRecord, JobRow, RunRecord};
+use super::{DeliveryAttempt, EventRecord, EventSummary, JobRow, RunRecord};
 
 #[cfg(test)]
 mod delivery_tests;
@@ -12,7 +12,9 @@ pub(crate) const JOB_COLUMNS: &str =
 pub(crate) const RUN_COLUMNS: &str = "id, job, dry, scheduled_ms, started_ms, pid, ended_ms, exit_code, signal, \
      timed_out, state, outcome, stdout_path, stderr_path, bytes, output_hash, kept";
 const EVENT_COLUMNS: &str =
-    "id, at_ms, job, subject, kind, severity, text, body, body_path, urgent, dry, fields";
+    "id, at_ms, job, subject, kind, severity, text, body, body_path, urgent, dry";
+const AFTER_ID: &str = "WHERE id > ?1 ORDER BY id LIMIT ?2";
+const SINCE_TIME: &str = "WHERE at_ms >= ?1 ORDER BY id LIMIT ?2";
 
 // The states are disjoint. Merge the two ordered partial indexes with one page limit,
 // rather than walking past every settled destination in the primary key.
@@ -22,6 +24,53 @@ const WAITING_DELIVERIES: &str = "SELECT event_id, destination, 0 AS uncertain, 
      SELECT event_id, destination, 1, retry_done, attempted_ms, detail \
      FROM event_deliveries WHERE state = 'uncertain' AND retry_done = 0 \
      ORDER BY event_id, destination LIMIT ?1";
+
+/// The router and followers release the read snapshot before awaiting a delivery. Bound the
+/// batch by payload as well as rows, so a slow reader cannot pin hundreds of large bodies.
+const BATCH_ROWS: u32 = 256;
+const BATCH_BYTES: usize = 1024 * 1024;
+
+pub(crate) struct EventBatch {
+    pub(crate) events: Vec<EventRecord>,
+    /// Includes rows skipped by the router. A page of skipped rows must still advance.
+    pub(crate) through: Option<i64>,
+    /// Another read is needed before waiting for a wake-up.
+    pub(crate) full: bool,
+}
+
+fn event_batch(mut rows: rusqlite::Rows<'_>) -> rusqlite::Result<EventBatch> {
+    let mut batch = EventBatch {
+        events: Vec::new(),
+        through: None,
+        full: false,
+    };
+    let mut bytes = 0;
+    let mut scanned = 0;
+    while let Some(row) = rows.next()? {
+        scanned += 1;
+        batch.through = Some(row.get(0)?);
+        // at_ms is NOT NULL except for the unmatched side of the router's left join.
+        if !matches!(row.get_ref(1)?, rusqlite::types::ValueRef::Null) {
+            let event = event_from_row(row)?;
+            bytes += event.job.len()
+                + event.subject.len()
+                + event.kind.len()
+                + event.severity.len()
+                + event.text.len()
+                + event.body.as_ref().map_or(0, String::len)
+                + event.body_path.as_ref().map_or(0, String::len)
+                + event.fields.as_ref().map_or(0, String::len);
+            batch.events.push(event);
+        }
+        // Include the crossing row: even a single large event advances the cursor, and the
+        // next page never has to read that body a second time.
+        if scanned == BATCH_ROWS || bytes >= BATCH_BYTES {
+            batch.full = true;
+            break;
+        }
+    }
+    Ok(batch)
+}
 
 /// A pooled read-only connection with the store's queries.
 pub(crate) struct Reads(pub(crate) Connection);
@@ -100,42 +149,109 @@ impl Reads {
         )
     }
 
-    /// Events with an ID above `after`, oldest first.
+    /// Full records for tests of the stored stream, including dry events and private fields.
+    #[cfg(test)]
     pub(crate) fn events_after(
         &self,
         after: i64,
         limit: u32,
     ) -> rusqlite::Result<Vec<EventRecord>> {
         let mut stmt = self.0.prepare_cached(&format!(
-            "SELECT {EVENT_COLUMNS} FROM events WHERE id > ?1 ORDER BY id LIMIT ?2"
+            "SELECT {EVENT_COLUMNS}, fields FROM events {AFTER_ID}"
         ))?;
         stmt.query_map(params![after, limit], event_from_row)?
             .collect()
     }
 
-    /// Events at or after `at_ms`, oldest first.
-    pub(crate) fn events_since(
+    /// Keep the cursor of every row but fetch payloads only for non-dry candidates. A single
+    /// statement keeps both sides on the same snapshot across concurrent commits and pruning.
+    pub(crate) fn route_batch(&self, after: i64, kinds: &str) -> rusqlite::Result<EventBatch> {
+        let mut stmt = self.0.prepare_cached(
+            "SELECT p.id, e.at_ms, e.job, e.subject, e.kind, e.severity, e.text, e.body, \
+             e.body_path, e.urgent, e.dry, e.fields FROM events p LEFT JOIN events e \
+             ON e.id = p.id AND p.dry = 0 AND p.kind IN (SELECT value FROM json_each(?2)) \
+             WHERE p.id > ?1 ORDER BY p.id",
+        )?;
+        event_batch(stmt.query(params![after, kinds])?)
+    }
+
+    /// Each followed event gets its own frame; private fields never go on the wire.
+    pub(crate) fn follow_batch(&self, after: i64) -> rusqlite::Result<EventBatch> {
+        let mut stmt = self.0.prepare_cached(&format!(
+            "SELECT {EVENT_COLUMNS}, NULL FROM events {AFTER_ID}"
+        ))?;
+        event_batch(stmt.query(params![after, BATCH_ROWS])?)
+    }
+
+    /// The away digest lists event previews in ID order, never bodies or submission proof.
+    pub(crate) fn event_summaries_since(
         &self,
         at_ms: i64,
         limit: u32,
-    ) -> rusqlite::Result<Vec<EventRecord>> {
+    ) -> rusqlite::Result<Vec<EventSummary>> {
         let mut stmt = self.0.prepare_cached(&format!(
-            "SELECT {EVENT_COLUMNS} FROM events WHERE at_ms >= ?1 ORDER BY id LIMIT ?2"
+            "SELECT at_ms, kind, severity, text FROM events {SINCE_TIME}"
         ))?;
-        stmt.query_map(params![at_ms, limit], event_from_row)?
-            .collect()
+        stmt.query_map(params![at_ms, limit], |r| {
+            Ok(EventSummary {
+                at_ms: r.get(0)?,
+                kind: r.get(1)?,
+                severity: r.get(2)?,
+                text: r.get(3)?,
+            })
+        })?
+        .collect()
     }
 
-    /// The newest `limit` events, oldest first.
-    pub(crate) fn events_latest(&self, limit: u32) -> rusqlite::Result<Vec<EventRecord>> {
+    /// Control-socket events, in ID order. Stop at the first event that does not fit and return
+    /// the `after` cursor for omitted events, without loading the rest of their bodies.
+    pub(crate) fn event_page(
+        &self,
+        after: Option<i64>,
+        since_ms: Option<i64>,
+        limit: u32,
+        mut fits: impl FnMut(&EventRecord) -> bool,
+    ) -> rusqlite::Result<(Vec<EventRecord>, Option<i64>)> {
+        let (selection, cursor) = match (after, since_ms) {
+            (Some(id), _) => (AFTER_ID, Some(id)),
+            (None, Some(ms)) => (SINCE_TIME, Some(ms)),
+            (None, None) => ("ORDER BY id DESC LIMIT ?1", None),
+        };
+        // `fields` is never serialized. Leave large proofs in SQLite until `events.body`.
         let mut stmt = self.0.prepare_cached(&format!(
-            "SELECT {EVENT_COLUMNS} FROM events ORDER BY id DESC LIMIT ?1"
+            "SELECT {EVENT_COLUMNS}, NULL FROM events {selection}"
         ))?;
-        let mut events = stmt
-            .query_map([limit], event_from_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        events.reverse();
-        Ok(events)
+        let mut rows = match cursor {
+            Some(start) => stmt.query(params![start, limit])?,
+            None => stmt.query([limit])?,
+        };
+        let mut events = Vec::new();
+        let mut more = None;
+        while let Some(row) = rows.next()? {
+            let event = event_from_row(row)?;
+            if fits(&event) {
+                events.push(event);
+                continue;
+            }
+            more = if cursor.is_some() {
+                events.last().map(|e| e.id)
+            } else {
+                // Replay the selected range from its oldest ID. IDs can have gaps. Keep `rows`
+                // active so this ID-only query sees the same snapshot even across a prune.
+                let oldest: i64 = self
+                    .0
+                    .prepare_cached(
+                        "SELECT MIN(id) FROM (SELECT id FROM events ORDER BY id DESC LIMIT ?1)",
+                    )?
+                    .query_row([limit], |r| r.get(0))?;
+                Some(oldest - 1)
+            };
+            break;
+        }
+        if cursor.is_none() {
+            events.reverse();
+        }
+        Ok((events, more))
     }
 
     /// The room recorded by the due event that named the answer ID for this owner message (empty
@@ -216,7 +332,7 @@ impl Reads {
     pub(crate) fn event(&self, id: i64) -> rusqlite::Result<Option<EventRecord>> {
         self.0
             .query_row(
-                &format!("SELECT {EVENT_COLUMNS} FROM events WHERE id = ?1"),
+                &format!("SELECT {EVENT_COLUMNS}, fields FROM events WHERE id = ?1"),
                 [id],
                 event_from_row,
             )

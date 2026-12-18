@@ -24,7 +24,6 @@ const MAX_CONNECTIONS: usize = 64;
 const IDLE: Duration = Duration::from_secs(60);
 /// A follower that does not take a line within this time is dropped.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
-const FOLLOW_PAGE: u32 = 256;
 
 #[cfg(unix)]
 pub(crate) type Listener = tokio::net::UnixListener;
@@ -335,20 +334,15 @@ async fn follow(
             return;
         }
         let after = last;
-        let Ok(page) = hub
-            .store
-            .read(move |r| r.events_after(after, FOLLOW_PAGE))
-            .await
-        else {
+        let Ok(page) = hub.store.read(move |r| r.follow_batch(after)).await else {
             return;
         };
-        let full_page = u32::try_from(page.len()).unwrap_or(u32::MAX) == FOLLOW_PAGE;
-        for event in page {
+        for event in page.events {
             if !emit(writer, id, &event, &mut last).await {
                 return;
             }
         }
-        if full_page {
+        if page.full {
             continue;
         }
         tokio::select! {

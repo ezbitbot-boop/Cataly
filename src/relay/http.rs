@@ -627,7 +627,7 @@ async fn exchange<S>(
     base: &Base,
     req: &Request<'_>,
     cap: usize,
-    sink: Option<&mut ChunkSink<'_>>,
+    mut sink: Option<&mut ChunkSink<'_>>,
 ) -> Result<Response, Attempt>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -667,18 +667,44 @@ where
     }
     let mut body = Limited::new(body, cap);
     let unreadable = |_| Attempt::Unknown(format!("response body unreadable or over {cap} bytes"));
-    let body = if let Some(sink) = sink {
-        while let Some(frame) = body.frame().await {
-            let frame = frame.map_err(unreadable)?;
-            if parts.status.is_success()
-                && let Some(data) = frame.data_ref()
-            {
-                sink(data).map_err(Attempt::Unknown)?;
+    // Flatten ordinary responses once, at EOF. For large known bodies or many
+    // fragments, release frames as we go instead of keeping every frame plus a copy.
+    let large = declared.is_some_and(|n| n > 512 * 1024);
+    let mut pending = Vec::new();
+    let mut joined = Vec::new();
+    let mut len = 0;
+    while let Some(frame) = body.frame().await {
+        let Ok(data) = frame.map_err(unreadable)?.into_data() else {
+            continue;
+        };
+        if let Some(sink) = sink.as_mut() {
+            if parts.status.is_success() {
+                sink(&data).map_err(Attempt::Unknown)?;
+            }
+            continue;
+        }
+        len += data.len();
+        if len > joined.capacity() {
+            if !large && joined.is_empty() && pending.len() < 512 {
+                pending.push(data);
+                continue;
+            }
+            // Size reservations from bytes already received, never from a header alone.
+            let size = match declared {
+                Some(n) if n >= len => len.next_power_of_two().min(n),
+                _ => (len + len / 4).min(cap),
+            };
+            joined.reserve_exact(size - joined.len());
+            for chunk in pending.drain(..) {
+                joined.extend_from_slice(&chunk);
             }
         }
-        Bytes::new()
-    } else {
-        body.collect().await.map_err(unreadable)?.to_bytes()
+        joined.extend_from_slice(&data);
+    }
+    let body = match pending.as_mut_slice() {
+        [] => joined.into_boxed_slice().into(),
+        [only] => std::mem::take(only),
+        many => many.concat().into(),
     };
     Ok(Response {
         status: parts.status.as_u16(),
@@ -831,6 +857,43 @@ pub(crate) mod tests {
             once(&base, &req(Kind::Read), 2, None).await,
             Err(Attempt::Unknown(why)) if why == "response body unreadable or over 2 bytes"
         ));
+    }
+
+    #[tokio::test]
+    async fn buffered_responses_keep_all_data_and_require_a_complete_body() {
+        let text = "0123456789".repeat(55_000);
+        let (base, _) = canned(vec![format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{text}",
+            text.len()
+        )])
+        .await;
+        let response = once(&base, &req(Kind::Single), text.len(), None)
+            .await
+            .unwrap();
+        assert_eq!(response.body.as_ref(), text.as_bytes());
+
+        let chunks = format!(
+            "HTTP/1.1 429 Limited\r\ntransfer-encoding: chunked\r\n\r\n{}",
+            "1\r\nx\r\n".repeat(600)
+        );
+        let prefix = "x".repeat(600);
+        let (base, _) = canned(vec![
+            format!("{chunks}2\r\nyz\r\n0\r\nx-end: ok\r\n\r\n"),
+            format!("{chunks}3\r\nxyz\r\n0\r\n\r\n"),
+            format!("{chunks}2\r\nyz\r\n"),
+            "HTTP/1.1 200 OK\r\ncontent-length: 602\r\n\r\npartial".to_string(),
+            format!("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n{prefix}xyz"),
+        ])
+        .await;
+        let response = once(&base, &req(Kind::Single), 602, None).await.unwrap();
+        assert_eq!(response.status, 429);
+        assert_eq!(response.body.as_ref(), format!("{prefix}yz").as_bytes());
+        for _ in 0..4 {
+            assert!(matches!(
+                once(&base, &req(Kind::Single), 602, None).await,
+                Err(Attempt::Unknown(why)) if why == "response body unreadable or over 602 bytes"
+            ));
+        }
     }
 
     #[tokio::test]

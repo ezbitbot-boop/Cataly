@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Resuming a long conversation and confirming recent messages read less of the session
+  file. Browsing or following events and catching up after a restart use less memory
+  when the history contains large messages or submission evidence.
+
 ## 0.2.26 (2026-12-18)
 
 - Windows Setup guides you through choosing an AI account and connecting Discord.

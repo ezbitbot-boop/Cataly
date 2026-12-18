@@ -544,45 +544,24 @@ impl std::io::Write for JsonSize {
 const EVENTS_BYTES: usize = proto::MAX_LINE - 1024;
 
 async fn events_since(store: &crate::store::Store, p: EventsParams) -> Result<Value, Failure> {
-    let latest = p.after.is_none() && p.since_ms.is_none();
     let limit = p.limit.unwrap_or(20).clamp(1, 1000);
-    let mut events = store
-        .read(move |r| match (p.after, p.since_ms) {
-            (Some(after), _) => r.events_after(after, limit),
-            (None, Some(since)) => r.events_since(since, limit),
-            (None, None) => r.events_latest(limit),
+    let page = store
+        .read(move |r| {
+            let mut size = JsonSize(0);
+            let mut measured = Ok(());
+            let (events, more) = r.event_page(p.after, p.since_ms, limit, |event| {
+                measured = serde_json::to_writer(&mut size, event);
+                size.0 += 1; // Array separator; the brackets are in the envelope headroom.
+                measured.is_ok() && size.0 <= EVENTS_BYTES
+            })?;
+            Ok(measured.map(|()| Events { events, more }))
         })
-        .await?;
-    let mut size = JsonSize(0);
-    let mut keep = 0;
-    let mut candidates = events.iter();
-    while let Some(event) = if latest {
-        candidates.next_back()
-    } else {
-        candidates.next()
-    } {
-        serde_json::to_writer(&mut size, event).map_err(|e| Failure {
+        .await?
+        .map_err(|e| Failure {
             code: code::INTERNAL,
             message: e.to_string(),
         })?;
-        size.0 += 1; // Array separator; the envelope's brackets are in the headroom.
-        if size.0 > EVENTS_BYTES {
-            break;
-        }
-        keep += 1;
-    }
-    let more = if keep == events.len() {
-        None
-    } else if latest {
-        // Preserve the newest events; the cursor replays the selected range from its old end.
-        let after = events.first().map(|e| e.id - 1);
-        events.drain(..events.len() - keep);
-        after
-    } else {
-        events.truncate(keep);
-        events.last().map(|e| e.id)
-    };
-    ok(&Events { events, more })
+    ok(&page)
 }
 
 /// Six JSON bytes per source byte in the worst case (an escaped ASCII control character).
@@ -1055,7 +1034,7 @@ mod tests {
         store: &crate::store::Store,
         stored: &[crate::store::EventRecord],
     ) {
-        for limit in [None, Some(19)] {
+        for limit in [None, Some(19), Some(1000)] {
             let latest = event_page(
                 store,
                 EventsParams {
@@ -1077,7 +1056,7 @@ mod tests {
                     .eq(stored.iter().skip(stored.len() - latest.events.len())),
                 "latest page must keep a newest suffix in ID order"
             );
-            let selected = usize::from(limit.is_some());
+            let selected = stored.len().saturating_sub(limit.unwrap_or(20) as usize);
             let after = stored.get(selected).unwrap().id - 1;
             assert_eq!(latest.more, Some(after));
             let omitted = event_page(

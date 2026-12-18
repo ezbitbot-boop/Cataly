@@ -13,10 +13,11 @@ use crate::log;
 use crate::store::EventRecord;
 use crate::store::lead::LeadWrite;
 
-/// Event kinds the lead hears (WS req. 3, A24, OJ req. 7, 52). A held room is told to the lead once
+/// Candidate kinds for the lead (WS req. 3, A24, OJ req. 7, 52). A held room is told to the lead once
 /// (DESIGN 9.3, COORD-13), besides the reply the relay posts in the room; intake stops are the
 /// owner's to fix and stay with him.
-const TO_LEAD: [EventKind; 24] = [
+const TO_LEAD: [EventKind; 25] = [
+    EventKind::LaneAlert,
     EventKind::ModelFallback,
     EventKind::ModelRestored,
     EventKind::ModelUnexpected,
@@ -50,15 +51,12 @@ const DELIVER_RETRIES: [std::time::Duration; 3] = [
     std::time::Duration::from_secs(2),
     std::time::Duration::from_secs(4),
 ];
-const PAGE: u32 = 256;
 
-/// The lead's kinds, and a lane alert the owner was not told (`[lanes] owner_alerts = false`).
-/// When the lane's thread is Cataly's (`[cataly] work_threads = "cataly"`, or its category's)
-/// every alert of that lane reaches it, as it runs that thread.
+/// Of the candidates, only lane alerts depend on who was told and who runs the thread.
 fn routed(e: &EventRecord, cataly_threads: bool) -> bool {
-    TO_LEAD.iter().any(|k| k.name() == e.kind)
-        || (e.kind == EventKind::LaneAlert.name()
-            && (cataly_threads || field(e.fields.as_deref(), "to").as_deref() == Some("lead")))
+    e.kind != EventKind::LaneAlert.name()
+        || cataly_threads
+        || field(e.fields.as_deref(), "to").as_deref() == Some("lead")
 }
 
 /// Whether an event wakes the lead. A held room does not: the owner was told in the room, only he
@@ -304,16 +302,18 @@ fn promise_reply(text: &mut String, fields: Option<&str>) {
 pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Result<(), String> {
     let mut live = hub.jobs.stream().subscribe();
     let mut at = cursor(&hub).await?;
+    let candidates = TO_LEAD.map(EventKind::name);
+    let kinds = Arc::new(serde_json::to_string(&candidates).map_err(|e| e.to_string())?);
     let executable = std::env::current_exe().map_err(|e| format!("this binary's path: {e}"))?;
     loop {
+        let selected = Arc::clone(&kinds);
         let page = hub
             .store
-            .read(move |r| r.events_after(at, PAGE))
+            .read(move |r| r.route_batch(at, &selected))
             .await
             .map_err(|e| e.to_string())?;
-        let moved = page.last().map(|e| e.id);
         let some_threads = hub.config().lead_takes_some_lane_threads();
-        for e in page.iter().filter(|e| !e.dry) {
+        for e in &page.events {
             // An alert's subject is its work session: Cataly's thread or not, by its category.
             let to_lead = routed(e, false)
                 || (some_threads
@@ -373,7 +373,7 @@ pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Res
                 }
             }
         }
-        if let Some(last) = moved {
+        if let Some(last) = page.through {
             at = last;
             let write = LeadWrite::Meta {
                 key: "lead_cursor".into(),
@@ -617,6 +617,41 @@ mod tests {
         assert!(!text.contains("its thread is yours"), "{text}");
         let report = record(EventKind::WorkMessage, None);
         assert!(!text_of(&report, std::path::Path::new("cataly"), None).contains("not posted"));
+    }
+
+    #[tokio::test]
+    async fn routing_advances_past_filtered_pages_and_preserves_candidate_fields() {
+        let (store, _writer, _dir) = open_temp("route-page");
+        let mut backlog = (0..300)
+            .map(|_| event("j", "run.done", &[]))
+            .collect::<Vec<_>>();
+        let mut dry = event("j", EventKind::LaneQueued.name(), &[]);
+        dry.dry = true;
+        backlog.push(dry);
+        let mut alert = event("j", EventKind::LaneAlert.name(), &[]);
+        alert.fields = Some(r#"{"to":"lead"}"#.into());
+        backlog.push(alert);
+        backlog.push(event("j", EventKind::LaneQueued.name(), &[]));
+        backlog.push(event("j", "run.done", &[]));
+        let stored = store.append_events(backlog).await.unwrap();
+        let (seen, through) = store
+            .read(|r| {
+                let kinds = serde_json::to_string(&TO_LEAD.map(EventKind::name)).unwrap();
+                let mut at = 0;
+                let mut seen = Vec::new();
+                loop {
+                    let page = r.route_batch(at, &kinds)?;
+                    let Some(next) = page.through else { break };
+                    assert!(next > at);
+                    seen.extend(page.events);
+                    at = next;
+                }
+                Ok((seen, at))
+            })
+            .await
+            .unwrap();
+        assert_eq!(seen, stored[301..303]);
+        assert_eq!(Some(through), stored.last().map(|e| e.id));
     }
 
     /// A lane alert reaches the lead only when the owner was not told, or every one when work

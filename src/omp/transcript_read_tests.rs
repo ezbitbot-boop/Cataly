@@ -475,6 +475,113 @@ fn append(path: &Path, bytes: &str) {
         .unwrap();
 }
 
+#[test]
+fn last_message_matches_the_forward_reader_on_a_growing_tail() {
+    let dir = crate::sys::fs::tests::scratch("last-message");
+    let path = dir.join("s.jsonl");
+    let first = r#"{"type":"message","id":"first","message":{"role":"user"}}"#;
+    let last = r#"{"type":"message","id":"last","message":{"role":"assistant"}}"#;
+    let delivery = r#"{"type":"custom_message","id":"sent","customType":"cataly-delivery"}"#;
+    let other = r#"{"type":"custom_message","id":"ignored","customType":"other"}"#;
+    fs::write(&path, format!("{first}\n")).unwrap();
+    for addition in [
+        format!("{}\n", result_line(PROBE_BYTES)),
+        format!("{delivery}\r\n{other}\nnot json\n\n"),
+        last.to_string(),
+        format!("\r\n{}\n", result_line(128)),
+        format!("{}\n{other}\n", user_line("no id")),
+        format!("{last}\n{}\n", result_line(PROBE_BYTES)),
+    ] {
+        append(&path, &addition);
+        let expected = recent_messages(&path).unwrap().pop().and_then(|e| e.id);
+        assert_eq!(last_message_id(&path).unwrap(), expected);
+    }
+}
+
+#[test]
+fn turn_end_matches_the_whole_tail_across_buffers_and_duplicate_identities() {
+    let dir = crate::sys::fs::tests::scratch("turn-end");
+    let path = dir.join("s.jsonl");
+    let message = AssistantMessage {
+        timestamp: i64::MIN,
+        response: Some("r".into()),
+        stop: "stop".into(),
+    };
+    let entry = json!({"type":"message","id":"answer","message":{
+        "role":"assistant","timestamp":message.timestamp,"responseId":"r","stopReason":"stop",
+        "content":[{"type":"text","text":"one"},{"type":"text","text":"two"}]
+    }});
+    let check = |expected| {
+        let recent = recent_messages(&path).unwrap();
+        let whole = find_assistant(&recent, &message)
+            .and_then(|(_, e)| Some((e.id.clone()?, !final_message(e))));
+        assert_eq!(whole, expected);
+        assert_eq!(ended_message(&path, &message).unwrap(), whole);
+    };
+    let line = entry.to_string();
+    let stamp = message.timestamp.to_string();
+    let at = line.find(&stamp).unwrap();
+    // Split the integer itself across reads, after a block of complete non-matches.
+    let padding = " ".repeat(PROBE_BYTES - at - 5);
+    fs::write(&path, format!("{padding}\n{line}")).unwrap();
+    check(None);
+    append(&path, "\r\n");
+    check(Some(("answer".into(), false)));
+    append(&path, &format!("{}\n", result_line(PROBE_BYTES)));
+    for other in [
+        line.replace("\"r\"", "\"other\""),
+        line.replace("\"stop\"", "\"error\""),
+        line.replace(&stamp, &format!("{stamp}.0")),
+        line.replace("\"assistant\"", "\"user\""),
+        line.replace("\"message\"", "\"other\""),
+        format!("bad {line}"),
+    ] {
+        append(&path, &format!("{other}\n"));
+    }
+    check(Some(("answer".into(), false)));
+    let mut no_id = entry.clone();
+    no_id["id"] = Value::Null;
+    append(&path, &format!("{no_id}\n{line}\n"));
+    check(None);
+
+    let mut tool = entry;
+    tool["message"]["content"][1]["type"] = json!("tool_use");
+    let escaped = tool.to_string().replace("timestamp", r"tim\u0065stamp");
+    fs::write(&path, format!("{escaped}\n")).unwrap();
+    check(Some(("answer".into(), true)));
+    fs::write(&path, format!("{no_id}\n{escaped}\n")).unwrap();
+    check(None);
+}
+
+#[test]
+fn a_cut_entry_proves_neither_a_delivery_nor_a_process_boundary() {
+    let dir = crate::sys::fs::tests::scratch("cut-probe");
+    let path = dir.join("s.jsonl");
+    let first = r#"{"type":"message","id":"first","message":{"role":"user"}}"#;
+    let fake = r#"{"type":"message","id":"fake","message":{"role":"user","content":"[d a]"}}"#;
+    // The suffix starts at what looks like a complete user entry inside a damaged line.
+    let pad = " ".repeat(PROBE_BYTES - fake.len() - 1);
+    fs::write(&path, format!("{first}\ninvalid{fake}\n{pad}")).unwrap();
+    assert_eq!(last_message_id(&path).unwrap().as_deref(), Some("first"));
+    assert!(!has_marker(&path, "[d a]").unwrap());
+    assert!(matches!(find_marker(&path, "[d a]"), Ok(Found::Unknown(_))));
+
+    // A suffix doubt must not replace the earlier one, but positive evidence still wins.
+    fs::write(
+        &path,
+        format!("bad\n{}\ninvalid [d a]\n", result_line(PROBE_BYTES)),
+    )
+    .unwrap();
+    assert_eq!(
+        find_marker(&path, "[d a]"),
+        Ok(Found::Unknown("an entry is not valid JSON".into()))
+    );
+    append(&path, fake);
+    assert_eq!(find_marker(&path, "[d a]"), Ok(Found::Yes));
+    assert!(has_marker(&path, "[d a]").unwrap());
+    assert_eq!(last_message_id(&path), Ok(None));
+}
+
 /// One more line of a session that takes requests, works with tools and answers, in no fixed
 /// order: also reminders naming an earlier request, requests handed for the tool, deliveries of
 /// the terminal bridge, other extensions' messages and lines that are not JSON.

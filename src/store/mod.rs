@@ -116,6 +116,14 @@ pub(crate) struct EventRecord {
     pub(crate) fields: Option<String>,
 }
 
+/// The part of an event needed to group and print it in the away digest.
+pub(crate) struct EventSummary {
+    pub(crate) at_ms: i64,
+    pub(crate) kind: String,
+    pub(crate) severity: String,
+    pub(crate) text: String,
+}
+
 /// An event to append, with the destinations it is routed to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NewEvent {
@@ -873,7 +881,11 @@ pub(crate) mod tests {
         }
         let all = store.read(|r| r.events_after(0, 100)).await.unwrap();
         assert_eq!(all.len(), 20);
-        let latest = store.read(|r| r.events_latest(3)).await.unwrap();
+        let (latest, more) = store
+            .read(|r| r.event_page(None, None, 3, |_| true))
+            .await
+            .unwrap();
+        assert_eq!(more, None);
         assert!(
             latest
                 .iter()
@@ -883,6 +895,41 @@ pub(crate) mod tests {
         let pending = store.read(|r| r.waiting_deliveries(100)).await.unwrap();
         assert_eq!(pending.len(), 20);
         assert!(store.commit_latency().summary().is_some());
+    }
+
+    #[test]
+    fn latest_page_replays_the_same_range_across_a_concurrent_append() {
+        let dir = scratch("latest-snapshot");
+        let path = dir.join("cataly.db");
+        let mut writer = Connection::open(&path).unwrap();
+        writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+        schema::migrate(&mut writer, &dir.join("backup")).unwrap();
+        let insert = |id: i64| {
+            writer
+                .execute(
+                    "INSERT INTO events (id, at_ms, job, subject, kind, severity, text, urgent, dry)
+                     VALUES (?1, 1, 'j', 'j', 'run.done', 'info', 'ok', 0, 0)",
+                    [id],
+                )
+                .unwrap();
+        };
+        for id in [10, 20, 70, 150] {
+            insert(id);
+        }
+        let reads = Reads(Connection::open(&path).unwrap());
+        let (latest, more) = reads
+            .event_page(None, None, 3, |event| {
+                if event.id == 150 {
+                    insert(200);
+                    return true;
+                }
+                false
+            })
+            .unwrap();
+        assert!(latest.iter().map(|e| e.id).eq([150]));
+        assert_eq!(more, Some(19));
+        let replay = reads.events_after(more.unwrap(), 3).unwrap();
+        assert!(replay.iter().map(|e| e.id).eq([20, 70, 150]));
     }
 
     #[tokio::test]
