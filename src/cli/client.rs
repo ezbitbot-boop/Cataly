@@ -119,23 +119,28 @@ impl Client {
 
     /// Reads one response line; `None` at end of stream. `timeout: None` waits without a bound (only
     /// for following events, which the owner ends).
-    fn receive(&mut self, timeout: Option<Duration>) -> Result<Option<Response>, ClientError> {
-        let mut line = Vec::new();
+    fn receive<'a>(
+        &mut self,
+        timeout: Option<Duration>,
+        line: &'a mut Vec<u8>,
+    ) -> Result<Option<&'a [u8]>, ClientError> {
+        line.clear();
         let limit = u64::try_from(MAX_LINE).unwrap_or(u64::MAX) + 1;
         #[cfg(unix)]
-        let read = self.read_line(timeout, limit, &mut line);
+        let read = self.read_line(timeout, limit, line);
         #[cfg(windows)]
-        let read = self.wire.read_line(timeout, limit, &mut line);
+        let read = self.wire.read_line(timeout, limit, line);
         let read = read.map_err(|e| match e.kind() {
             ErrorKind::WouldBlock | ErrorKind::TimedOut => {
                 ClientError::Protocol("no answer from the hub in time".into())
             }
             _ => closed_or_io(e),
         })?;
-        if read == 0 {
-            return Ok(None);
-        }
-        let response: Response = serde_json::from_slice(&line)
+        Ok((read != 0).then_some(line))
+    }
+
+    fn decode_response(line: &[u8]) -> Result<Response, ClientError> {
+        let response: Response = serde_json::from_slice(line)
             .map_err(|e| ClientError::Protocol(format!("bad reply: {e}")))?;
         if response.v != proto::VERSION {
             return Err(ClientError::Protocol(format!(
@@ -144,7 +149,7 @@ impl Client {
                 proto::VERSION
             )));
         }
-        Ok(Some(response))
+        Ok(response)
     }
 
     #[cfg(unix)]
@@ -172,8 +177,12 @@ impl Client {
         timeout: Duration,
     ) -> Result<Value, ClientError> {
         let id = self.send(method, params)?;
+        let mut line = Vec::new();
         loop {
-            let response = self.receive(Some(timeout))?.ok_or(ClientError::Closed)?;
+            let reply = self
+                .receive(Some(timeout), &mut line)?
+                .ok_or(ClientError::Closed)?;
+            let response = Self::decode_response(reply)?;
             if response.id != id && response.id != 0 {
                 continue;
             }
@@ -184,20 +193,36 @@ impl Client {
         }
     }
 
-    /// Streams items of `method` to `each` until the hub closes the stream or `each` returns false.
+    /// Streams items until EOF or `each` returns false. For a standard item frame, `each` also
+    /// gets the validated JSON slice so that a JSON consumer need not encode the item again.
     pub(crate) fn follow<E: From<ClientError>>(
         &mut self,
         method: &str,
         params: Value,
-        mut each: impl FnMut(Value) -> Result<bool, E>,
+        mut each: impl FnMut(Value, Option<&str>) -> Result<bool, E>,
     ) -> Result<(), E> {
-        self.send(method, params)?;
-        while let Some(response) = self.receive(None)? {
-            if let Some(err) = response.err {
-                return Err(ClientError::Remote(err).into());
-            }
-            if let Some(item) = response.item
-                && !each(item)?
+        let id = self.send(method, params)?;
+        let prefix = format!(r#"{{"v":{},"id":{id},"item":"#, proto::VERSION);
+        let mut line = Vec::new();
+        while let Some(reply) = self.receive(None, &mut line)? {
+            // Only borrow the exact Response::item envelope. Parsing the entire interior as
+            // one value rules out trailing fields. All other frames use the regular decoder.
+            let (item, raw) = if let Some(json) = reply
+                .strip_prefix(prefix.as_bytes())
+                .and_then(|rest| rest.strip_suffix(b"}\n"))
+                .and_then(|bytes| str::from_utf8(bytes).ok())
+                && let Ok(item) = serde_json::from_str::<Option<Value>>(json)
+            {
+                (item, Some(json))
+            } else {
+                let response = Self::decode_response(reply)?;
+                if let Some(err) = response.err {
+                    return Err(ClientError::Remote(err).into());
+                }
+                (response.item, None)
+            };
+            if let Some(item) = item
+                && !each(item, raw)?
             {
                 return Ok(());
             }
@@ -507,6 +532,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn events_follow_emits_one_clean_json_line_per_item() {
+        use super::super::follow_events;
+        use crate::proto::EventsParams;
+        let mut first = event_value();
+        first["body"] = Value::String("한글\n\\\"".repeat(128));
+        let mut next = event_value();
+        next["id"] = Value::from(8);
+        next.as_object_mut().unwrap().remove("body");
+        let expected = format!("{first}\n{next}\n");
+        let replies = Response::item(1, first).to_line() + &Response::item(1, next).to_line();
+        let (mut client, _peer) = scripted_hub(&replies);
+        let mut output = Vec::new();
+        assert!(follow_events(&mut client, EventsParams::default(), true, &mut output).is_ok());
+        assert_eq!(output, expected.as_bytes());
+    }
+
+    #[test]
+    fn events_follow_never_prints_envelope_fields_as_item_json() {
+        use super::super::{Failure, follow_events};
+        use crate::proto::EventsParams;
+        let replies = concat!(
+            "{\"v\":1,\"id\":1,\"item\":null}\n",
+            "{\"v\":1,\"id\":1,\"item\":{\"id\":7},\"extra\":42}\n",
+            "{\"item\":{\"id\":8},\"id\":1,\"v\":1}\n",
+            "{\"v\":1,\"id\":1,\"item\":{\"id\":9},\"err\":{\"code\":\"bad\",\"message\":\"stop\"}}\n",
+        );
+        let (mut client, _peer) = scripted_hub(replies);
+        let mut output = Vec::new();
+        let result = follow_events(&mut client, EventsParams::default(), true, &mut output);
+        assert!(matches!(
+            result,
+            Err(Failure::Client(ClientError::Remote(body))) if body.message == "stop"
+        ));
+        assert_eq!(output, b"{\"id\":7}\n{\"id\":8}\n");
     }
 
     #[test]

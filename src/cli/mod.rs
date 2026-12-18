@@ -378,20 +378,6 @@ fn follow_events(
     as_json: bool,
     output: &mut impl std::io::Write,
 ) -> Result<(), Failure> {
-    let mut print = |value: Value| {
-        let written = if as_json {
-            out::write_json(output, &value)
-        } else if let Ok(e) = serde_json::from_value::<EventRecord>(value) {
-            write_event(output, &e)
-        } else {
-            Ok(())
-        };
-        match written {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(false),
-            Err(e) => Err(Failure::Refused(format!("stdout: {e}"))),
-        }
-    };
     let history = if params.after.is_none()
         && let Some(since) = params.since_ms
     {
@@ -439,7 +425,7 @@ fn follow_events(
     hub.follow(
         method::EVENTS_FOLLOW,
         serde_json::to_value(&follow).unwrap_or_default(),
-        |value| {
+        |value, raw| {
             if let Some((through, since)) = history
                 && value
                     .get("id")
@@ -452,7 +438,21 @@ fn follow_events(
             {
                 return Ok(true);
             }
-            print(value)
+            let written = if as_json {
+                match raw {
+                    Some(json) => out::write_line(output, json),
+                    None => out::write_json(output, &value),
+                }
+            } else if let Ok(e) = serde_json::from_value::<EventRecord>(value) {
+                write_event(output, &e)
+            } else {
+                Ok(())
+            };
+            match written {
+                Ok(()) => Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(false),
+                Err(e) => Err(Failure::Refused(format!("stdout: {e}"))),
+            }
         },
     )
 }

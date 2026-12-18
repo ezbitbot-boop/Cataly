@@ -512,6 +512,93 @@ fn events_since_and_follow() {
 
 #[test]
 #[cfg(unix)]
+fn events_follow_drains_a_stalled_replay_then_wakes_for_live_events() {
+    use std::io::Write as _;
+    use std::os::unix::net::UnixStream;
+
+    const COUNT: i64 = 48;
+    let mut hub = TestHub::new(&probe(
+        "p",
+        r#"["echo", "live"]"#,
+        "enabled = false\nfire = \"every\"",
+    ));
+    hub.start();
+    assert!(hub.stop().success());
+
+    // Seed the stopped hub with more than two byte-limited pages but fewer than one
+    // row-limited page. Distinct bodies also catch a frame paired with the wrong ID.
+    let padding = "x".repeat(60 * 1024);
+    let body = |n: i64| format!("{n}\n{padding}\n{n}");
+    let last = {
+        let mut db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+        let tx = db.transaction().unwrap();
+        for n in 0..COUNT {
+            tx.execute(
+                "INSERT INTO events (at_ms, job, subject, kind, severity, text, body, urgent, dry) \
+                 VALUES (unixepoch() * 1000, 'p', 'p', 'probe.fired', 'info', 'replay', ?1, 0, 1)",
+                [body(n)],
+            )
+            .unwrap();
+        }
+        let last = tx.last_insert_rowid();
+        tx.commit().unwrap();
+        last
+    };
+    let first = last + 1 - COUNT;
+    hub.start();
+    hub.until(Duration::from_secs(10), || {
+        let startup = hub
+            .call("events.since", serde_json::json!({"after": last}))
+            .unwrap();
+        startup["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["kind"] == "hub.resumed")
+            .then_some(())
+    });
+
+    let mut stream = UnixStream::connect(hub.socket()).unwrap();
+    let timeout = Some(support::patience(Duration::from_secs(5)));
+    stream.set_read_timeout(timeout).unwrap();
+    stream.set_write_timeout(timeout).unwrap();
+    stream
+        .write_all(b"{\"v\":1,\"id\":7,\"method\":\"events.follow\",\"params\":{\"after\":0}}\n")
+        .unwrap();
+    let mut reader = BufReader::new(stream);
+    // Wait for proof of subscription, then leave the backlog unread while another
+    // control connection commits an event.
+    assert_ne!(reader.fill_buf().unwrap(), b"");
+    let racing = hub.run_job("p").pop().unwrap();
+    let through = racing["id"].as_i64().unwrap();
+    assert!(through > last);
+
+    let mut line = String::new();
+    let mut next = || {
+        line.clear();
+        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+        let mut reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["id"], 7);
+        reply["item"].take()
+    };
+
+    for id in 1..through {
+        let event = next();
+        assert_eq!(event["id"], id);
+        if (first..=last).contains(&id) {
+            assert!(event["body"] == body(id - first), "body of #{id}");
+        }
+    }
+    assert_eq!(next(), racing);
+    let after_replay = hub.run_job("p").pop().unwrap();
+    assert_eq!(after_replay["id"], through + 1);
+    assert_eq!(next(), after_replay);
+    drop(reader);
+    assert!(hub.stop().success());
+}
+
+#[test]
+#[cfg(unix)]
 fn events_follow_since_empty_history_preserves_racing_live_events() {
     use std::io::Write as _;
     use std::os::unix::fs::PermissionsExt;

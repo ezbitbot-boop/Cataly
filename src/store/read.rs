@@ -38,7 +38,7 @@ pub(crate) struct EventBatch {
     pub(crate) full: bool,
 }
 
-fn event_batch(mut rows: rusqlite::Rows<'_>) -> rusqlite::Result<EventBatch> {
+fn event_batch(mut rows: rusqlite::Rows<'_>, byte_limit: usize) -> rusqlite::Result<EventBatch> {
     let mut batch = EventBatch {
         events: Vec::new(),
         through: None,
@@ -64,7 +64,7 @@ fn event_batch(mut rows: rusqlite::Rows<'_>) -> rusqlite::Result<EventBatch> {
         }
         // Include the crossing row: even a single large event advances the cursor, and the
         // next page never has to read that body a second time.
-        if scanned == BATCH_ROWS || bytes >= BATCH_BYTES {
+        if scanned == BATCH_ROWS || bytes >= byte_limit {
             batch.full = true;
             break;
         }
@@ -172,7 +172,7 @@ impl Reads {
              ON e.id = p.id AND p.dry = 0 AND p.kind IN (SELECT value FROM json_each(?2)) \
              WHERE p.id > ?1 ORDER BY p.id",
         )?;
-        event_batch(stmt.query(params![after, kinds])?)
+        event_batch(stmt.query(params![after, kinds])?, BATCH_BYTES)
     }
 
     /// Each followed event gets its own frame; private fields never go on the wire.
@@ -180,7 +180,8 @@ impl Reads {
         let mut stmt = self.0.prepare_cached(&format!(
             "SELECT {EVENT_COLUMNS}, NULL FROM events {AFTER_ID}"
         ))?;
-        event_batch(stmt.query(params![after, BATCH_ROWS])?)
+        // The socket can hold one batch being sent and one being fetched.
+        event_batch(stmt.query(params![after, BATCH_ROWS])?, BATCH_BYTES / 2)
     }
 
     /// The away digest lists event previews in ID order, never bodies or submission proof.

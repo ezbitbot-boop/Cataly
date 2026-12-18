@@ -147,9 +147,12 @@ pub(super) async fn read_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> Line {
 }
 
 async fn send<W: AsyncWrite + Unpin>(writer: &mut W, response: &Response) -> bool {
-    let line = response.to_line();
+    send_line(writer, response.to_line().as_bytes()).await
+}
+
+async fn send_line(writer: &mut (impl AsyncWrite + Unpin), line: &[u8]) -> bool {
     matches!(
-        tokio::time::timeout(WRITE_TIMEOUT, writer.write_all(line.as_bytes())).await,
+        tokio::time::timeout(WRITE_TIMEOUT, writer.write_all(line)).await,
         Ok(Ok(()))
     )
 }
@@ -329,21 +332,26 @@ async fn follow(
     };
     let mut closed = [0u8; 1];
     let mut stop = hub.shutdown.clone();
-    loop {
-        if *hub.shutdown.borrow() {
+    let read = |after| hub.store.read(move |r| r.follow_batch(after));
+    let mut page = read(last).await;
+    while let Ok(batch) = page {
+        if *stop.borrow() {
             return;
         }
-        let after = last;
-        let Ok(page) = hub.store.read(move |r| r.follow_batch(after)).await else {
-            return;
-        };
-        for event in page.events {
-            if !emit(writer, id, &event, &mut last).await {
+        last = batch.through.unwrap_or(last);
+        let sending = emit(writer, id, batch.events);
+        if batch.full {
+            // Start the next bounded read before encoding this batch. A stalled write can
+            // hold only one lookahead, never a database snapshot or an unbounded producer.
+            let (next, sent) = tokio::join!(biased; read(last), sending);
+            if !sent {
                 return;
             }
-        }
-        if page.full {
+            page = next;
             continue;
+        }
+        if !sending.await {
+            return;
         }
         tokio::select! {
             wake = live.changed() => if wake.is_err() { return; },
@@ -351,18 +359,25 @@ async fn follow(
             _ = tokio::io::AsyncReadExt::read(reader, &mut closed) => return,
             _ = stop.changed() => return,
         }
+        page = read(last).await;
     }
 }
 
-async fn emit(
-    writer: &mut (impl AsyncWrite + Unpin),
-    id: u64,
-    event: &EventRecord,
-    last: &mut i64,
-) -> bool {
-    *last = event.id;
-    let item = serde_json::to_value(event).unwrap_or_default();
-    send(writer, &Response::item(id, item)).await
+/// Reuse one frame buffer within a batch, releasing it before waiting for more events.
+async fn emit(writer: &mut (impl AsyncWrite + Unpin), id: u64, events: Vec<EventRecord>) -> bool {
+    let mut line = Vec::new();
+    for event in events {
+        line.clear();
+        let item = serde_json::to_value(event).unwrap_or_default();
+        if serde_json::to_writer(&mut line, &Response::item(id, item)).is_err() {
+            return false;
+        }
+        line.push(b'\n');
+        if !send_line(writer, &line).await {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
