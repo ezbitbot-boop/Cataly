@@ -114,7 +114,7 @@ mod tests {
                 let mut at = 0;
                 let mut all = Vec::new();
                 loop {
-                    let batch = r.follow_batch(at)?;
+                    let batch = r.follow_batch(at, None)?;
                     for row in batch.events {
                         assert!(row.id > at);
                         at = row.id;
@@ -128,6 +128,64 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(all, records);
+    }
+
+    #[tokio::test]
+    async fn first_follow_frame_counts_toward_the_page_and_cursor() {
+        let (store, _writer, _dir) = open_temp("stream-first");
+        let records = store
+            .append_events((0..257).map(|_| event("j", "run.done", &[])).collect())
+            .await
+            .unwrap();
+        let (head, first) = tokio::sync::oneshot::channel();
+        let page = store
+            .read(move |r| r.follow_batch(0, Some(head)))
+            .await
+            .unwrap();
+        assert!(page.full);
+        let cursor = page.through.unwrap();
+        assert_eq!(page.events.last().unwrap().id, cursor);
+        let rest = store
+            .read(move |r| r.follow_batch(cursor, None))
+            .await
+            .unwrap();
+        let mut received = vec![first.await.unwrap()];
+        received.extend(page.events);
+        received.extend(rest.events);
+        assert_eq!(received, records);
+
+        let (head, first) = tokio::sync::oneshot::channel();
+        let last = rest.through.unwrap();
+        let empty = store
+            .read(move |r| r.follow_batch(last, Some(head)))
+            .await
+            .unwrap();
+        assert!(first.await.is_err());
+        assert!(empty.through.is_none() && empty.events.is_empty() && !empty.full);
+    }
+
+    #[tokio::test]
+    async fn a_large_first_frame_advances_even_with_an_empty_page_tail() {
+        let (store, _writer, _dir) = open_temp("stream-head-body");
+        let mut large = event("j", "run.done", &[]);
+        large.body = Some("x".repeat(300 * 1024));
+        let records = store
+            .append_events(vec![large, event("j", "run.failed", &[])])
+            .await
+            .unwrap();
+        let (head, first) = tokio::sync::oneshot::channel();
+        let page = store
+            .read(move |r| r.follow_batch(0, Some(head)))
+            .await
+            .unwrap();
+        assert!(page.full && page.events.is_empty());
+        let cursor = page.through.unwrap();
+        let rest = store
+            .read(move |r| r.follow_batch(cursor, None))
+            .await
+            .unwrap();
+        assert_eq!(first.await.unwrap(), records[0]);
+        assert_eq!(rest.events, records[1..]);
     }
 
     #[tokio::test]

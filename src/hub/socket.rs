@@ -333,14 +333,38 @@ async fn follow(
         }
     };
     let mut live = hub.jobs.stream().subscribe();
-    let mut last = match params.after {
-        Some(after) => after,
-        None => match hub
+    let mut stop = hub.shutdown.clone();
+    let (mut last, mut page) = if let Some(after) = params.after {
+        let (head, first) = tokio::sync::oneshot::channel();
+        let load = hub
             .store
-            .read_follower(FollowRead::Wake, crate::store::Reads::last_event_id)
-            .await
-        {
-            Ok(id) => id,
+            .read_follower(FollowRead::Wake, move |r| r.follow_batch(after, Some(head)));
+        let deliver = async {
+            let Ok(event) = first.await else {
+                return true; // Empty page or failed read.
+            };
+            if *stop.borrow() {
+                return false;
+            }
+            emit(writer, id, [event], true).await
+        };
+        let (page, sent) = tokio::join!(biased; load, deliver);
+        if !sent {
+            return;
+        }
+        (after, page)
+    } else {
+        // One reader turn, two snapshots: a commit racing the tail lookup can be
+        // visible to the first page. Only cursor errors are sent as error frames.
+        let start = hub
+            .store
+            .read_follower(FollowRead::Wake, |r| {
+                let last = r.last_event_id()?;
+                Ok((last, r.follow_batch(last, None)))
+            })
+            .await;
+        match start {
+            Ok((last, page)) => (last, page.map_err(Into::into)),
             Err(e) => {
                 let _ = send(
                     writer,
@@ -349,21 +373,21 @@ async fn follow(
                 .await;
                 return;
             }
-        },
+        }
     };
     let mut closed = [0u8; 1];
-    let mut stop = hub.shutdown.clone();
     let read = |after, mode| {
         hub.store
-            .read_follower(mode, move |r| r.follow_batch(after))
+            .read_follower(mode, move |r| r.follow_batch(after, None))
     };
-    let mut page = read(last, FollowRead::Wake).await;
+    let mut flush_first = params.after.is_none();
     while let Ok(batch) = page {
         if *stop.borrow() {
             return;
         }
         last = batch.through.unwrap_or(last);
-        let sending = emit(writer, id, batch.events);
+        let sending = emit(writer, id, batch.events, flush_first);
+        flush_first = true;
         if batch.full {
             // Start the next bounded read before encoding this batch. A stalled write can
             // hold only one lookahead, never a database snapshot or an unbounded producer.
@@ -415,8 +439,13 @@ struct FollowFrame {
     item: EventRecord,
 }
 
-/// Send the first event immediately and group subsequent small frames from this page.
-async fn emit(writer: &mut (impl AsyncWrite + Unpin), id: u64, events: Vec<EventRecord>) -> bool {
+/// Flush the head unless it was sent during the read, then group small frames.
+async fn emit(
+    writer: &mut (impl AsyncWrite + Unpin),
+    id: u64,
+    events: impl IntoIterator<Item = EventRecord>,
+    flush_first: bool,
+) -> bool {
     let mut lines = Vec::new();
     for (i, event) in events.into_iter().enumerate() {
         // Leave room for the envelope and metadata after a large string. Otherwise
@@ -437,7 +466,7 @@ async fn emit(writer: &mut (impl AsyncWrite + Unpin), id: u64, events: Vec<Event
             return false;
         }
         lines.push(b'\n');
-        if i == 0 || lines.len() >= FOLLOW_WRITE_BYTES {
+        if (flush_first && i == 0) || lines.len() >= FOLLOW_WRITE_BYTES {
             if !send_lines(writer, &lines).await {
                 return false;
             }
@@ -558,7 +587,7 @@ mod tests {
         let mut received = String::new();
         // After the initial event, two lines share a write. Each clears in time, but
         // not both together. The pipe is too small for even one full line.
-        let send = async move { emit(&mut writer, id, events).await };
+        let send = async move { emit(&mut writer, id, events, true).await };
         let drain = async {
             reader.read_line(&mut received).await.unwrap();
             tokio::time::sleep(WRITE_TIMEOUT * 2 / 3).await;
@@ -578,7 +607,7 @@ mod tests {
         let (mut writer, mut reader) = tokio::io::duplex(1);
         let start = tokio::time::Instant::now();
         let events = vec![follow_event(1), follow_event(2)];
-        let send = async move { emit(&mut writer, 7, events).await };
+        let send = async move { emit(&mut writer, 7, events, true).await };
         let stall = async {
             tokio::time::sleep(WRITE_TIMEOUT / 2).await;
             reader.read_u8().await.unwrap();

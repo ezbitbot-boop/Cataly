@@ -1,6 +1,7 @@
 //! Typed reads over a read-only connection.
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
+use tokio::sync::oneshot;
 
 use super::{DeliveryAttempt, EventRecord, EventSummary, JobRow, RunRecord};
 
@@ -38,7 +39,11 @@ pub(crate) struct EventBatch {
     pub(crate) full: bool,
 }
 
-fn event_batch(mut rows: rusqlite::Rows<'_>, byte_limit: usize) -> rusqlite::Result<EventBatch> {
+fn event_batch(
+    mut rows: rusqlite::Rows<'_>,
+    byte_limit: usize,
+    mut first: Option<oneshot::Sender<EventRecord>>,
+) -> rusqlite::Result<EventBatch> {
     let mut batch = EventBatch {
         events: Vec::new(),
         through: None,
@@ -48,10 +53,12 @@ fn event_batch(mut rows: rusqlite::Rows<'_>, byte_limit: usize) -> rusqlite::Res
     let mut scanned = 0;
     while let Some(row) = rows.next()? {
         scanned += 1;
-        batch.through = Some(row.get(0)?);
         // at_ms is NOT NULL except for the unmatched side of the router's left join.
-        if !matches!(row.get_ref(1)?, rusqlite::types::ValueRef::Null) {
+        if matches!(row.get_ref(1)?, rusqlite::types::ValueRef::Null) {
+            batch.through = Some(row.get(0)?);
+        } else {
             let event = event_from_row(row)?;
+            batch.through = Some(event.id);
             bytes += event.job.len()
                 + event.subject.len()
                 + event.kind.len()
@@ -60,7 +67,13 @@ fn event_batch(mut rows: rusqlite::Rows<'_>, byte_limit: usize) -> rusqlite::Res
                 + event.body.as_ref().map_or(0, String::len)
                 + event.body_path.as_ref().map_or(0, String::len)
                 + event.fields.as_ref().map_or(0, String::len);
-            batch.events.push(event);
+            // A first subscriber can send the head while this same snapshot fills the
+            // page. Count it against both limits and advance through it exactly once.
+            if let Some(head) = first.take() {
+                let _ = head.send(event);
+            } else {
+                batch.events.push(event);
+            }
         }
         // Include the crossing row: even a single large event advances the cursor, and the
         // next page never has to read that body a second time.
@@ -172,17 +185,23 @@ impl Reads {
              ON e.id = p.id AND p.dry = 0 AND p.kind IN (SELECT value FROM json_each(?2)) \
              WHERE p.id > ?1 ORDER BY p.id",
         )?;
-        event_batch(stmt.query(params![after, kinds])?, BATCH_BYTES)
+        event_batch(stmt.query(params![after, kinds])?, BATCH_BYTES, None)
     }
 
     /// Each followed event gets its own frame; private fields never go on the wire.
-    pub(crate) fn follow_batch(&self, after: i64) -> rusqlite::Result<EventBatch> {
+    pub(crate) fn follow_batch(
+        &self,
+        after: i64,
+        first: Option<oneshot::Sender<EventRecord>>,
+    ) -> rusqlite::Result<EventBatch> {
+        // event_batch stops stepping at the row cap. A redundant bound LIMIT makes
+        // SQLite recompile this cached statement on every execution.
         let mut stmt = self.0.prepare_cached(&format!(
-            "SELECT {EVENT_COLUMNS}, NULL FROM events {AFTER_ID}"
+            "SELECT {EVENT_COLUMNS}, NULL FROM events WHERE id > ?1 ORDER BY id"
         ))?;
         // Each socket can hold a page in flight and a page of lookahead. Target half
         // the router's payload budget across both, plus their crossing rows.
-        event_batch(stmt.query(params![after, BATCH_ROWS])?, BATCH_BYTES / 4)
+        event_batch(stmt.query([after])?, BATCH_BYTES / 4, first)
     }
 
     /// The away digest lists event previews in ID order, never bodies or submission proof.

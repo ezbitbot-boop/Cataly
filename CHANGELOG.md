@@ -5,8 +5,9 @@
 - Resuming a long conversation and confirming recent messages read less of the session
   file. Browsing or following events and catching up after a restart use less memory
   when the history contains large messages or submission evidence.
-- `cataly events --follow` catches up faster after a reader pauses. Multiple followers
-  use less memory and receive bursts of small events faster.
+- `cataly events --follow` starts showing missed events sooner and catches up faster
+  after a reader pauses. Multiple followers use less memory and receive bursts of
+  small events faster.
 
 ## 0.2.26 (2026-12-18)
 
