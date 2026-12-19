@@ -2,9 +2,14 @@
 
 ## Unreleased
 
+## 0.2.28 (2026-12-19)
+
 - The hub uses less memory while idle, especially after startup and when no
   messenger is connected. After a configuration reload, idle tasks no longer
   keep the old settings and removed jobs in memory.
+- Neither macOS build has an Apple Developer ID signature or Apple notarization.
+  macOS may ask for approval or renewed privacy permissions. Cataly's signed
+  checksums still apply.
 
 ## 0.2.27 (2026-12-19)
 
