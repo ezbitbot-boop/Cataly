@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -669,7 +669,7 @@ pub(crate) struct Lead<R: Runtime> {
     /// Prompt line written to the entry found in the session file.
     pub(crate) confirm_latency: Latency,
     /// Every event of the current session, for the relays (answers, typing, questions).
-    followers: broadcast::Sender<SessionEvent>,
+    followers: LazyLock<broadcast::Sender<SessionEvent>>,
     /// How the first start of this hub run went (the message after an update).
     came: OnceLock<LeadStart>,
     /// The session put to sleep: set before its close, cleared by any phase change but sleep.
@@ -706,7 +706,7 @@ impl<R: Runtime> Lead<R> {
             wake_latency: Latency::default(),
             timing: Mutex::default(),
             confirm_latency: Latency::default(),
-            followers: broadcast::channel(256).0,
+            followers: LazyLock::new(|| broadcast::channel(256).0),
             came: OnceLock::new(),
             asleep: Mutex::new(None),
             active: Mutex::new(Instant::now()),
@@ -2229,7 +2229,9 @@ impl<R: Runtime> Lead<R> {
             timing.started = Some(started);
             timing.record(started);
         }
-        let _ = self.followers.send(event.clone());
+        if let Some(followers) = LazyLock::get(&self.followers) {
+            let _ = followers.send(event.clone());
+        }
     }
 
     /// The receipt of an earlier request ID; `None` when the ID is unknown.

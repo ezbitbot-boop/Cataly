@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The hub uses less memory while idle, especially after startup and when no
+  messenger is connected. After a configuration reload, idle tasks no longer
+  keep the old settings and removed jobs in memory.
+
 ## 0.2.27 (2026-12-19)
 
 - Cataly now recognizes OMP 19.8.2 as tested. The minimum remains 19.1.1.

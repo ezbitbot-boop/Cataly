@@ -260,9 +260,9 @@ pub(crate) async fn run(
         if *stop.borrow() {
             return Ok(());
         }
-        let settings = jobs.ctx().config.borrow().clone();
-        let delay = if let Some(omp) = update_omp(&jobs.ctx().store, &settings).await? {
-            let update = release::update(&root, &omp, &activation);
+        let selected = update_omp(&jobs.ctx().store, &jobs.ctx().config()).await?;
+        let delay = if let Some(omp) = selected {
+            let update = Box::pin(release::update(&root, &omp, &activation));
             let result = tokio::select! {
                 result = update => Some(result),
                 _ = stop.changed() => None,

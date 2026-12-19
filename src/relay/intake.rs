@@ -254,7 +254,9 @@ where
             None
         } else {
             shared.set(|h| h.state = "starting".into());
-            match attempt(config).await {
+            // An unconfigured relay waits for reload without keeping the whole
+            // connection attempt's state in its supervisor.
+            match Box::pin(attempt(config)).await {
                 Stop::Shutdown => return Ok(()),
                 Stop::Again => continue,
                 Stop::Fatal(reason) | Stop::Retry(reason)

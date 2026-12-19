@@ -326,6 +326,7 @@ pub(crate) struct Store {
 struct ReaderPool {
     path: PathBuf,
     idle: Mutex<Vec<Reads>>,
+    ordinary: Arc<tokio::sync::Semaphore>,
     follower: Arc<tokio::sync::Semaphore>,
     output_cleanup: Arc<tokio::sync::Mutex<()>>,
     turn_writes: tokio::sync::watch::Sender<std::collections::BTreeMap<String, usize>>,
@@ -390,6 +391,7 @@ impl Store {
         let readers = Arc::new(ReaderPool {
             path: db.to_path_buf(),
             idle: Mutex::new(Vec::new()),
+            ordinary: Arc::new(tokio::sync::Semaphore::new(usize::from(READERS))),
             follower: Arc::new(tokio::sync::Semaphore::new(usize::from(READERS))),
             output_cleanup: Arc::default(),
             turn_writes: tokio::sync::watch::Sender::new(std::collections::BTreeMap::new()),
@@ -579,24 +581,13 @@ impl Store {
         Ok(counts)
     }
 
-    /// Limit fan-out reads to the pool's reusable capacity. Release the permit on the
-    /// blocking worker: the socket task may still be busy sending the preceding page.
-    pub(crate) async fn read_follower<T: Send + 'static>(
+    /// Use the follower queue for subscription, wake and replay reads.
+    pub(crate) fn read_follower<T: Send + 'static>(
         &self,
         mode: FollowRead,
         f: impl FnOnce(&Reads) -> rusqlite::Result<T> + Send + 'static,
-    ) -> Result<T, StoreError> {
-        // Take turns on the warm connection at subscription and after a wake.
-        // Full-page replays can use the entire reader pool in parallel.
-        let permits = match mode {
-            FollowRead::Wake => u32::from(READERS),
-            FollowRead::Lookahead => 1,
-        };
-        let permit = Arc::clone(&self.readers.follower)
-            .acquire_many_owned(permits)
-            .await
-            .map_err(|_| StoreError::Io("follower reader pool closed".into()))?;
-        self.read_with_permit(Some(permit), f).await
+    ) -> impl Future<Output = Result<T, StoreError>> {
+        self.read_pooled(Some(mode), f)
     }
 
     /// Runs a read on a pooled read-only connection, off the async workers.
@@ -604,17 +595,17 @@ impl Store {
         &self,
         f: impl FnOnce(&Reads) -> rusqlite::Result<T> + Send + 'static,
     ) -> impl Future<Output = Result<T, StoreError>> {
-        self.read_with_permit(None, f)
+        self.read_pooled(None, f)
     }
 
-    async fn read_with_permit<T: Send + 'static>(
+    async fn read_pooled<T: Send + 'static>(
         &self,
-        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        follower: Option<FollowRead>,
         f: impl FnOnce(&Reads) -> rusqlite::Result<T> + Send + 'static,
     ) -> Result<T, StoreError> {
         let value = self
             .read_erased(
-                permit,
+                follower,
                 Box::new(move |reads| {
                     f(reads).map(|v| Box::new(v) as Box<dyn std::any::Any + Send>)
                 }),
@@ -629,15 +620,29 @@ impl Store {
     /// The one copy of [`Store::read`]'s blocking-pool machinery, shared by every caller.
     async fn read_erased(
         &self,
-        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        follower: Option<FollowRead>,
         f: ErasedRead,
     ) -> Result<Box<dyn std::any::Any + Send>, StoreError> {
         let pool = Arc::clone(&self.readers);
+        // Queue before spawning: a startup burst otherwise opens a SQLite connection
+        // per blocking worker, only to discard all but READERS. A long ordinary read
+        // (such as a backup) must not hold up the follower queue or vice versa.
+        let (queue, permits) = match follower {
+            None => (&pool.ordinary, 1),
+            // Take turns on the warm connection at subscription and after a wake.
+            Some(FollowRead::Wake) => (&pool.follower, u32::from(READERS)),
+            Some(FollowRead::Lookahead) => (&pool.follower, 1),
+        };
+        let permit = Arc::clone(queue)
+            .acquire_many_owned(permits)
+            .await
+            .map_err(|_| StoreError::Io("reader pool closed".into()))?;
         tokio::task::spawn_blocking(move || {
             let reads = pool.take()?;
             let result = f(&reads);
             pool.give(reads);
-            // The next subscriber must find the returned connection before it can run.
+            // Return the connection before waking another reader, even if the
+            // caller was cancelled or is still sending the previous page.
             drop(permit);
             result.map_err(StoreError::from)
         })
@@ -939,6 +944,71 @@ pub(crate) mod tests {
         let pending = store.read(|r| r.waiting_deliveries(100)).await.unwrap();
         assert_eq!(pending.len(), 20);
         assert!(store.commit_latency().summary().is_some());
+    }
+
+    #[tokio::test]
+    async fn busy_reads_queue_without_blocking_followers_or_running_cancelled_work() {
+        use futures_util::FutureExt as _;
+        use std::time::Duration;
+
+        let (store, _h, _dir) = open_temp("store-busy");
+        let mut held = Vec::new();
+        for _ in 0..READERS {
+            let (started, ready) = oneshot::channel();
+            let (release, wait) = oneshot::channel();
+            let s = store.clone();
+            let read = tokio::spawn(async move {
+                s.read(move |r| {
+                    let cursor = r.last_event_id()?;
+                    let _ = started.send(());
+                    let _ = wait.blocking_recv();
+                    Ok(cursor)
+                })
+                .await
+            });
+            held.push((release, read));
+            tokio::time::timeout(Duration::from_secs(5), ready)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+
+        // Cancelling the caller must not free a slot while its query is running.
+        let (resume, caller) = held.pop().unwrap();
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+
+        // Drop a queued query. It must not be handed to a blocking worker.
+        let (ran, mut observed) = oneshot::channel();
+        let queued = store.read(move |r| {
+            let _ = ran.send(());
+            r.last_event_id()
+        });
+        assert!(queued.now_or_never().is_none());
+        assert_eq!(
+            observed.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+
+        let events = store
+            .append_events(vec![event("j", "run.done", &[])])
+            .await
+            .unwrap();
+        let cursor = events[0].id;
+        for mode in [FollowRead::Wake, FollowRead::Lookahead] {
+            let load = store.read_follower(mode, Reads::last_event_id);
+            let seen = tokio::time::timeout(Duration::from_secs(5), load)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(seen, cursor);
+        }
+        resume.send(()).unwrap();
+        for (release, read) in held {
+            release.send(()).unwrap();
+            assert!(read.await.unwrap().unwrap() < cursor);
+        }
+        assert_eq!(store.read(Reads::last_event_id).await.unwrap(), cursor);
     }
 
     #[test]

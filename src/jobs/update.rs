@@ -122,6 +122,9 @@ pub(crate) async fn run(
             LOOK
         };
         if !wait.is_zero() {
+            // The next pass reloads both. Don't pin a replaced config while asleep.
+            drop(config);
+            drop(memory);
             tokio::select! {
                 () = tokio::time::sleep(wait.min(LOOK)) => continue,
                 _ = stop.changed() => return Ok(()),

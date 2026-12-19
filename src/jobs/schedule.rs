@@ -127,8 +127,11 @@ pub(super) async fn scheduler(ctx: Arc<Ctx>) -> Result<(), JobsError> {
     let mut shutdown = ctx.shutdown.clone();
     let mut sched = Sched::default();
     let mut config_open = true;
-    let initial = Arc::clone(&config_rx.borrow_and_update());
-    sched.reconcile(&ctx, &initial, None).await?;
+    // Don't pin the startup config and all its jobs across later reloads.
+    {
+        let initial = Arc::clone(&config_rx.borrow_and_update());
+        sched.reconcile(&ctx, &initial, None).await?;
+    }
     loop {
         if *shutdown.borrow() {
             return Ok(());
@@ -481,6 +484,23 @@ mod tests {
             args.join(", "),
             toml_string(&cwd.to_string_lossy())
         )
+    }
+
+    #[tokio::test]
+    async fn idle_scheduler_releases_the_replaced_config() {
+        use futures_util::FutureExt as _;
+
+        let (ctx, stop, _dir) = ctx_with("", "sched-release");
+        let initial = Arc::downgrade(&ctx.config());
+        let task = scheduler(Arc::clone(&ctx));
+        tokio::pin!(task);
+        // With no jobs each poll can finish reconciliation and park immediately.
+        assert!(task.as_mut().now_or_never().is_none());
+        ctx.config_tx.send_replace(Arc::new(Config::default()));
+        assert!(task.as_mut().now_or_never().is_none());
+        assert!(initial.upgrade().is_none());
+        stop.send(true).unwrap();
+        task.await.unwrap();
     }
 
     #[tokio::test]

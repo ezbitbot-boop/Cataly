@@ -396,9 +396,10 @@ pub(crate) async fn run(
         if *stop.borrow() {
             return Ok(());
         }
-        let config = jobs.ctx().config();
-        let judge = Judge::of(&config);
-        let language = config.hub.language;
+        let (judge, language) = {
+            let config = jobs.ctx().config.borrow();
+            (Judge::of(&config), config.hub.language)
+        };
         let pending = store
             .read(|r| r.pending_answers(PAGE))
             .await

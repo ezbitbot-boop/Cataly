@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use futures_util::TryFutureExt as _;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
@@ -87,10 +88,9 @@ impl Supervisor {
         Fut: Future<Output = Result<(), E>> + Send + 'static,
         E: Display + Send + 'static,
     {
-        let factory: Factory = Box::new(move || {
-            let run = factory();
-            Box::pin(async move { run.await.map_err(|e| e.to_string()) })
-        });
+        // An async block capturing a future and awaiting it reserves space for
+        // both the capture and the suspended future in every long-lived task.
+        let factory: Factory = Box::new(move || Box::pin(factory().map_err(|e| e.to_string())));
         let inner = Arc::clone(&self.0);
         tokio::spawn(async move { supervise(&inner, name, factory).await });
     }
