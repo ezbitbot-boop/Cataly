@@ -118,14 +118,25 @@ impl Hub {
     }
 
     async fn status(&self, show_people: bool) -> Result<Status, crate::store::StoreError> {
-        let last_event_id = self.store.read(crate::store::Reads::last_event_id).await?;
+        let (config, config_error) = self.jobs.ctx().config_status();
+        let intake = config.discord.intake();
+        let (last_event_id, queue) = self
+            .store
+            .read(move |r| {
+                Ok((
+                    r.last_event_id()?,
+                    intake.then(|| r.queue_summary("discord")).transpose()?,
+                ))
+            })
+            .await?;
         let now = now_ms();
+        let discord_intake = queue
+            .map(|q| crate::jobs::owner::health::discord_check(&self.discord.health(), q, now));
         let omp = self.jobs.ctx().omp.report().map(|r| (*r).clone());
         let sessions = match &omp {
             Some(r) => r.sessions().err(),
             None => Some("OMP has not been probed yet".into()),
         };
-        let (config, config_error) = self.jobs.ctx().config_status();
         let workers = self.workers.list();
         let view = if config.lead.is_some() || show_people {
             Some(self.lead.view().await)
@@ -168,6 +179,7 @@ impl Hub {
             config_digest: config.source_digest.clone(),
             jobs: config.jobs.len(),
             jobs_running: self.jobs.running_count(),
+            discord_intake,
             last_event_id,
             task_restarts: self.supervisor.restarts(),
             panics: self.supervisor.panics(),
@@ -789,7 +801,7 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
     spawn_lead_tasks(&hub, &supervisor, &shutdown_rx);
     spawn_release_tasks(&hub, &supervisor, &shutdown_rx, release_layout);
     streams.resume().await;
-    let heartbeat = spawn_background(&supervisor, paths, omp, config_rx, &store, &shutdown_rx);
+    let heartbeat = spawn_background(&supervisor, paths, omp, config_rx, jobs.ctx(), &shutdown_rx);
     #[cfg(unix)]
     let notifier = Arc::new(Notifier::from_env());
     let marker = paths.stall_marker();
@@ -1235,8 +1247,8 @@ fn discord(
     (supervisor, tap): (&Supervisor, Option<Arc<crate::relay::discord::tap::Tap>>),
     shutdown: &watch::Receiver<bool>,
 ) -> Arc<crate::relay::intake::Shared> {
-    use crate::relay::discord::intake::{Env, Shared, run};
-    let shared = Arc::new(Shared::default());
+    use crate::relay::discord::intake::{Env, run};
+    let shared = Arc::clone(&jobs.ctx().discord_intake);
     let rest = jobs.clone();
     let env = Arc::new(Env {
         config: config.clone(),
@@ -1262,7 +1274,7 @@ fn spawn_background(
     paths: &Paths,
     omp: Arc<Omp>,
     config: watch::Receiver<Arc<Config>>,
-    store: &Store,
+    ctx: &Arc<Ctx>,
     shutdown: &watch::Receiver<bool>,
 ) -> Heartbeat {
     {
@@ -1279,9 +1291,9 @@ fn spawn_background(
         supervisor.spawn("heartbeat", move || beat_loop(beat.clone(), stop.clone()));
     }
     {
-        let (store, stop) = (store.clone(), shutdown.clone());
+        let (ctx, stop) = (Arc::clone(ctx), shutdown.clone());
         supervisor.spawn("maintenance", move || {
-            maintenance(store.clone(), stop.clone())
+            maintenance(Arc::clone(&ctx), stop.clone())
         });
     }
     heartbeat
@@ -1377,7 +1389,9 @@ async fn beat_loop(beat: Heartbeat, mut stop: watch::Receiver<bool>) -> Result<(
     }
 }
 
-async fn maintenance(store: Store, mut stop: watch::Receiver<bool>) -> Result<(), String> {
+async fn maintenance(ctx: Arc<Ctx>, mut stop: watch::Receiver<bool>) -> Result<(), String> {
+    let store = &ctx.store;
+    let mut reported = None;
     let mut prune = tokio::time::interval_at(
         tokio::time::Instant::now() + MAINTENANCE_FIRST,
         MAINTENANCE_EVERY,
@@ -1396,6 +1410,25 @@ async fn maintenance(store: Store, mut stop: watch::Receiver<bool>) -> Result<()
             _ = cleanup.tick() => false,
             () = store.retire_spare_reader() => continue,
         };
+        // This minute tick runs even with no scheduled jobs and independently of the
+        // Discord handling round. Never interrupt a potentially in-flight hand-off.
+        let problem = if ctx.config.borrow().discord.intake() {
+            let (_, oldest) = store
+                .read(|r| r.queue_summary("discord"))
+                .await
+                .map_err(|e| e.to_string())?;
+            ctx.discord_intake
+                .health()
+                .discord_problem(oldest, now_ms())
+        } else {
+            None
+        };
+        if problem != reported {
+            if let Some(reason) = problem {
+                log::warn("check cataly status discord", &[("reason", &reason)]);
+            }
+            reported = problem;
+        }
         let counts = store
             .cleanup_outputs(now_ms())
             .await

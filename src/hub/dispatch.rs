@@ -904,8 +904,14 @@ async fn relay_status(
         .into_iter()
         .filter(|o| o.settled_ms.is_none())
         .collect();
-    let health = shared.health();
-    let healthy = health.state == "connected" && health.caught_up && counts.queued == 0;
+    let mut health = shared.health();
+    let mut healthy = health.state == "connected" && health.caught_up && counts.queued == 0;
+    if relay == "discord"
+        && let Some(problem) = health.discord_problem(counts.oldest_queued_ms, crate::sys::now_ms())
+    {
+        healthy = false;
+        health.reason.get_or_insert_with(|| problem.to_string());
+    }
     let lag = shared
         .receive_lag
         .summary()

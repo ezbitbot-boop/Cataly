@@ -25,7 +25,8 @@ async fn the_first_pass_prunes_the_store_and_removes_the_pruned_files() {
     let kept = || async { store.read(|r| r.events_after(0, 2000)).await.unwrap().len() };
 
     let (stop, stopped) = watch::channel(false);
-    let task = tokio::spawn(maintenance(store.clone(), stopped));
+    let (ctx, _shutdown) = crate::jobs::tests::ctx_in(store.clone(), &dir, "");
+    let task = tokio::spawn(maintenance(ctx, stopped));
     tokio::time::sleep(MAINTENANCE_FIRST.saturating_sub(Duration::from_secs(1))).await;
     assert_eq!(kept().await, 1002, "nothing before the first pass is due");
     assert!(old.exists());

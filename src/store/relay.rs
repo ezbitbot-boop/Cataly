@@ -146,6 +146,7 @@ pub(crate) struct Counts {
     pub(crate) rooms: i64,
     pub(crate) held: i64,
     pub(crate) queued: i64,
+    pub(crate) oldest_queued_ms: Option<i64>,
     pub(crate) answers_waiting: i64,
     pub(crate) owed_open: i64,
     pub(crate) owed_settled: i64,
@@ -1687,6 +1688,13 @@ impl Reads {
             .optional()
     }
 
+    /// Time here is admission to this hub, not the original message time during catch-up.
+    pub(crate) fn queue_summary(&self, relay: &str) -> rusqlite::Result<(i64, Option<i64>)> {
+        self.0
+            .prepare_cached("SELECT COUNT(*), MIN(created_ms) FROM arrival_queue WHERE relay = ?1")?
+            .query_row([relay], |r| Ok((r.get(0)?, r.get(1)?)))
+    }
+
     /// Whether any message waits in the queue.
     pub(crate) fn queue_waiting(&self, relay: &str) -> rusqlite::Result<bool> {
         self.0.query_row(
@@ -2219,13 +2227,15 @@ impl Reads {
                 None => self.0.query_row(sql, [relay], |r| r.get(0)),
             }
         };
+        let (queued, oldest_queued_ms) = self.queue_summary(relay)?;
         Ok(Counts {
             rooms: count("SELECT COUNT(*) FROM positions WHERE relay = ?1", None)?,
             held: count(
                 "SELECT COUNT(*) FROM positions WHERE relay = ?1 AND held IS NOT NULL",
                 None,
             )?,
-            queued: count("SELECT COUNT(*) FROM arrival_queue WHERE relay = ?1", None)?,
+            queued,
+            oldest_queued_ms,
             answers_waiting: self.0.query_row(
                 "SELECT COUNT(*) FROM handoffs WHERE relay = ?1 AND target = ?2 \
                  AND answer IN ('waiting', 'posting')",

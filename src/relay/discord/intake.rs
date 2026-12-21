@@ -406,7 +406,13 @@ pub(crate) async fn run<T: Runtime>(
                 rx.clone(),
             );
             async move {
-                shared.set(|h| h.owner = config.discord.owner.map(|o| o.to_string()));
+                shared.set(|h| {
+                    h.owner = config.discord.owner.map(|o| o.to_string());
+                    h.watched_channels = None;
+                    h.last_round_ms = None;
+                    h.connected_ms = None;
+                    h.caught_up = false;
+                });
                 let started = Intake::start(&shared, &env, &config, &stop).await;
                 // This connection can outlive many unrelated config reloads.
                 drop(config);
@@ -562,6 +568,7 @@ impl<T: Runtime> Intake<T> {
         shared.set(|h| {
             h.bot = Some(bot.to_string());
             h.buttons = buttons;
+            h.watched_channels = Some(scope.listed.len());
             h.reason = None;
         });
         let voice = env.tap.as_ref().is_some_and(|t| (t.wanted)(config));
@@ -724,11 +731,12 @@ impl<T: Runtime> Intake<T> {
             let now = self.settings();
             now.channels == new.channels && now.home == new.home
         };
-        if unchanged {
-            return Ok(());
-        }
         let added: Vec<Snowflake> = {
             let scope = self.scope();
+            // A reload after a permission repair must retry even an unchanged watch list.
+            if unchanged && scope.listed.len() == new.channels.len() {
+                return Ok(());
+            }
             new.channels
                 .iter()
                 .filter(|c| !scope.listed.contains_key(c))
@@ -758,21 +766,24 @@ impl<T: Runtime> Intake<T> {
             };
             let position = newest.min(applied);
             let room = channel.to_string();
-            // A channel watched again starts afresh too: its position moves up to this one.
-            for write in [
-                RelayWrite::Baseline {
+            // Baseline preserves an existing cursor. Only a deliberate removal and re-add
+            // skips the gap; a continuously configured channel catches up after lost access.
+            self.write(RelayWrite::Baseline {
+                relay: NAME.into(),
+                room: room.clone(),
+                position,
+                parent: None,
+            })
+            .await
+            .map_err(Stop::Retry)?;
+            if !unchanged && !self.settings().channels.contains(&channel) {
+                self.write(RelayWrite::Pass {
                     relay: NAME.into(),
-                    room: room.clone(),
-                    position,
-                    parent: None,
-                },
-                RelayWrite::Pass {
-                    relay: NAME.into(),
-                    room: room.clone(),
+                    room,
                     seq: position,
-                },
-            ] {
-                self.write(write).await.map_err(Stop::Retry)?;
+                })
+                .await
+                .map_err(Stop::Retry)?;
             }
         }
         {
@@ -790,6 +801,10 @@ impl<T: Runtime> Intake<T> {
             lookups.clear();
             // Threads under an added channel are met at their newest message, as on a first run.
             *listed_once &= added.is_empty();
+            self.shared.set(|h| {
+                h.watched_channels = Some(listed.len());
+                h.caught_up = false;
+            });
         }
         {
             let mut settings = self.settings();
@@ -824,6 +839,7 @@ impl<T: Runtime> Intake<T> {
             presence_gap: gateway::PRESENCE_GAP,
         };
         let (fatal_tx, mut fatal_rx) = tokio::sync::oneshot::channel();
+        self.shared.set(|h| h.state = "connecting".into());
         // The connection ends with this run, so a restarted intake never meets an old one.
         let _connection = {
             let me = Arc::clone(&self);
@@ -836,13 +852,13 @@ impl<T: Runtime> Intake<T> {
                 self.active_tap().map(|tap| (tap, &self.tap_retired)),
             )
         };
-        self.shared.set(|h| h.state = "connecting".into());
         let mut events = self.lead.follow();
         loop {
             if let Err(stop) = self.round().await {
                 return stop;
             }
             let tick = if self.busy().await { TICK } else { IDLE_TICK };
+            self.shared.set(|h| h.last_round_ms = Some(now_ms()));
             // The next typing renewal is waited for itself, not found by the next tick. A renewal
             // still due after the round found no room to show in: the tick looks again.
             let tick = match self.typing_wait() {
@@ -1276,12 +1292,14 @@ impl<T: Runtime> Intake<T> {
     }
 
     /// A watched channel the bot cannot read leaves scope alone, with its threads and one notice;
-    /// the other channels go on. It is checked again when intake starts or the channels change.
+    /// the other channels go on. It is checked again when intake starts or the config reloads.
     fn unlist(&self, channel: Snowflake, e: &RestError) {
         {
             let mut scope = self.scope();
             scope.listed.remove(&channel);
             scope.threads.retain(|_, parent| *parent != channel);
+            self.shared
+                .set(|h| h.watched_channels = Some(scope.listed.len()));
         }
         self.tap_seen(Seen::Unlisted(channel));
         let need = e

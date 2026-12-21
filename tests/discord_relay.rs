@@ -3093,6 +3093,15 @@ fn queue_overflow_fences_live_passes_until_catch_up_recovers() {
             .then_some(())
     });
     assert_eq!(queued(&hub, baseline + 1), 0, "overflow was not queued");
+    // The capacity fixture's old queue entry remains visible even with a live Gateway.
+    let summary = hub.json(&["status", "--json"]);
+    assert_eq!(summary["discord_intake"]["level"], "warn", "{summary}");
+    assert!(
+        summary["discord_intake"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("arrival queue")
+    );
     fake.say(FakeDiscord::message(
         CH,
         baseline + 2,
@@ -6505,6 +6514,38 @@ fn lead_idle(hub: &TestHub) {
     hub.until(WAIT, || {
         (hub.json(&["chat", "status", "--json"])["session"]["status"] == "idle").then_some(())
     });
+}
+
+/// Scheduled jobs are independent of Discord intake, even when the last one is removed.
+#[test]
+fn discord_keeps_answering_after_reloading_to_zero_jobs() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &[], "");
+    hub.fixture("omp", "answer.json", Some(r#""still here""#));
+    hub.start();
+    ready(&hub);
+    assert_eq!(hub.json(&["status", "--json"])["jobs"], 1);
+
+    // Write in place: TestHub::write_config would add the disabled pressure job back.
+    let path = hub.config_path();
+    let config = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, config.strip_suffix(support::ADMISSION).unwrap()).unwrap();
+    assert!(hub.cli(&["config", "reload"]).status.success());
+    let live = hub.json(&["status", "--json"]);
+    assert_eq!(live["jobs"], 0);
+    assert_eq!(live["pid"], hub.pid());
+
+    let first = 800_000_000_000_000_345;
+    ask_tool_lead(&hub, &fake, first, "after removing the last job");
+    assert_eq!(bot_reply(&fake, first), "still here");
+    settled(&hub);
+
+    std::fs::write(&path, "[jobs.broken]\nkind = \"unknown\"\n").unwrap();
+    assert!(!hub.cli(&["config", "reload"]).status.success());
+    ask_tool_lead(&hub, &fake, first + 1, "after a rejected reload");
+    assert_eq!(bot_reply(&fake, first + 1), "still here");
+    assert_eq!(hub.json(&["status", "--json"])["pid"], hub.pid());
+    assert!(hub.stop().success());
 }
 
 /// A reload that sets `answers = "tool"` applies from the next owner message: a request handed

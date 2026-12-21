@@ -42,11 +42,42 @@ pub(crate) struct Health {
     pub(crate) connected_ms: Option<i64>,
     /// The catch-up read owed for this connection finished.
     pub(crate) caught_up: bool,
+    /// Discord channels still in scope, not the historical positions in the store.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) watched_channels: Option<usize>,
+    /// Completion of a Discord handling round, independent of Gateway heartbeats.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) last_round_ms: Option<i64>,
     pub(crate) buttons: bool,
     /// Followed Discord threads; remembered Slack threads.
     pub(crate) followed_threads: usize,
     pub(crate) last_event_ms: Option<i64>,
     pub(crate) last_error: Option<String>,
+}
+
+impl Health {
+    /// A quiet Gateway is normal. Even an idle handler finishes a round every 30 seconds.
+    pub(crate) fn discord_problem(&self, oldest: Option<i64>, now: i64) -> Option<&'static str> {
+        let overdue = |at: i64| now.saturating_sub(at) >= 120_000;
+        if self.state == "stopped" {
+            Some("intake stopped; not processing messages")
+        } else if self.state == "connected" && self.watched_channels == Some(0) {
+            Some(
+                "no readable watched channels; check Discord permissions, then run cataly config reload",
+            )
+        } else if oldest.is_some_and(overdue) {
+            Some("a message has waited in the arrival queue for at least 2 minutes")
+        } else if self.state == "connected"
+            && self
+                .last_round_ms
+                .or(self.connected_ms)
+                .is_some_and(overdue)
+        {
+            Some("no message processing round has finished in 2 minutes")
+        } else {
+            None
+        }
+    }
 }
 
 /// Where an answer's time goes between its text being read and its first part posted (DESIGN 2.3).

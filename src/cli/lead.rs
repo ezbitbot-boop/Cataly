@@ -251,7 +251,11 @@ fn relay_lines(relay: &str, v: &Value) -> Vec<String> {
     let c = v.get("counts").unwrap_or(&Value::Null);
     lines.push(format!(
         "rooms    {} watched, {} followed threads, {} held",
-        text(c, "rooms"),
+        if h["watched_channels"].is_number() {
+            text(h, "watched_channels")
+        } else {
+            text(c, "rooms")
+        },
         text(h, "followed_threads"),
         text(c, "held")
     ));

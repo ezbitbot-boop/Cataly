@@ -292,7 +292,7 @@ fn execute(p: &Parsed, paths: &Paths) -> Result<(), Failure> {
                 out::json(&reply);
             } else {
                 let r: proto::Reloaded = decode(reply)?;
-                out::line(&format!("config applied: {} jobs", r.jobs));
+                out::line(&format!("config applied: {} scheduled jobs", r.jobs));
             }
         }
         other => {
@@ -759,6 +759,16 @@ fn print_status(s: &Status, language: config::Language) {
         "jobs     {} configured, {} running",
         s.jobs, s.jobs_running
     ));
+    if let Some(intake) = &s.discord_intake {
+        let next = intake
+            .next
+            .as_deref()
+            .map_or_else(String::new, |n| format!("; {n}"));
+        out::line(&format!(
+            "discord  {}: {}{next}",
+            intake.level, intake.detail
+        ));
+    }
     out::line(&format!("events   last id {}", s.last_event_id));
     match &s.omp {
         Some(r) => out::line(&format!("omp      {}", r.summary())),

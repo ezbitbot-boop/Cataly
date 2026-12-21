@@ -37,6 +37,11 @@ The ops panel and `cataly status [area]` show the same state. Areas are `hub` (t
 `chat`, `work`, `discord`, `telegram`, `slack`, `voice`, `jobs`, `workers`, and `stats`.
 Use `cataly status work [key] --all` to include closed sessions, and `--json` for structured data.
 `cataly health` diagnoses problems; `cataly status --install` checks the installation.
+With Discord intake configured, `cataly status` shows its health separately from the hub.
+`cataly status discord` shows the live channel count, queue and last error. A connected
+Gateway alone does not mean messages are being handled. If no watched channel is readable,
+restore View Channel and Read Message History, then run `cataly config reload` even if the
+file did not change. A continuously watched channel with a saved position catches up from it.
 A work session's line also shows its todo progress and how full its context window is, as OMP last
 reported them (`progress` in `--json`); `cataly status chat` shows the same for Cataly's session.
 The Ops panel and its work-session list show the same TODO counts and context percentage when
@@ -129,6 +134,8 @@ left out. A token replaced in its file stays masked until the hub restarts.
   starts a new schedule. An invalid file is refused, the previous configuration stays in force, a
   `config.invalid` event is sent, and the `config` health check warns until a valid file is applied
   (then `config.valid`).
+  The `jobs` count is the number of configured scheduled jobs, not message handlers.
+  `jobs=0` is valid and does not disable Discord.
 - The hub reads the file when it starts. Editing the file does nothing until a reload or restart.
 
 ### `cataly setup`
@@ -1195,6 +1202,7 @@ Each check reports `ok`, `info` or `warn`, and a warning names its fix:
 | `omp` | the OMP found cannot host sessions | install OMP 19.1.1 or newer, or set `[omp] path` |
 | `bridge` | OMP's extension folder does not link this version's bridge | `cataly status --install` |
 | `discord.token`, `telegram.token`, `slack.token` | a messenger is configured but its token file is missing, empty or not owner-only | put the token in that file, mode `600` |
+| `discord.intake` | intake stopped, no readable watched channels remain, or a message has waited in the arrival queue or the handling round has not finished for two minutes | `cataly status discord`; check channel permissions and held rooms. The hub logs a warning even without a `health` job. |
 | Cataly (`lead` is the unchanged check ID for `ignore` and machine-readable output) | a messenger is configured but there is no `[cataly]`: messages wait with nobody to answer | `cataly setup --model provider/id`, then `cataly config reload` |
 | `job.<name>` | a scheduled job has had no good tick for twice its cadence | `cataly status jobs` and the hub log |
 | `file.<path>` | a file watched by a `health` job is missing or older than its limit | check the path in the health job |

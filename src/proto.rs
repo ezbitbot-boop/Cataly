@@ -299,6 +299,9 @@ pub(crate) struct Status {
     pub(crate) config_error: Option<String>,
     pub(crate) jobs: usize,
     pub(crate) jobs_running: usize,
+    /// The live Discord reader when configured, independent of the scheduler.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) discord_intake: Option<Check>,
     pub(crate) last_event_id: i64,
     /// Restarts of supervised tasks since start.
     #[serde(default)]

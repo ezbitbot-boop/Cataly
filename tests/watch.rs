@@ -545,6 +545,53 @@ fn an_unreadable_channel_drops_out_alone() {
     assert!(hub.stop().success());
 }
 
+/// A Gateway connection with no readable channels is not healthy. Restoring access and
+/// reloading the same file resumes from the saved position, not the newest message.
+#[test]
+fn reload_recovers_the_last_unreadable_channel() {
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, &[CH], "");
+    hub.start();
+    ready(&hub, &fake);
+    fake.deny(CH, 50013);
+    fake.gw(Gw::Op7);
+    fake.wait_connections(2, WAIT);
+    let status = hub.until(WAIT, || {
+        let s = hub.json(&["status", "discord", "--json"]);
+        (s["health"]["watched_channels"] == 0 && s["health"]["caught_up"] == true).then_some(s)
+    });
+    assert_eq!(status["health"]["state"], "connected");
+    assert_eq!(status["healthy"], false);
+    let summary = String::from_utf8(hub.cli(&["status"]).stdout).unwrap();
+    assert!(
+        summary.contains("no readable watched channels"),
+        "{summary}"
+    );
+    let check = || {
+        let output = hub.cli(&["health", "--json"]);
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "discord.intake")
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(check()["level"], "warn");
+
+    // Older than the reload, so advancing to the newest message would skip this request.
+    let missed = 800_000_000_000_000_501;
+    fake.put(FakeDiscord::message(CH, missed, OWNER, "while unreadable"));
+    fake.deny(CH, 0);
+    assert!(hub.cli(&["config", "reload"]).status.success());
+    answered(&fake, CH, missed);
+    hub.until(WAIT, || (check()["level"] == "ok").then_some(()));
+    assert_eq!(replies_to(&fake, CH, missed).len(), 1);
+    assert_eq!(fake.connections().len(), 2, "no restart on reload");
+    assert!(hub.stop().success());
+}
+
 /// With 30 watched channels the picker shows the first 25 and says so; channels it could not show
 /// stay watched after a pick.
 #[test]

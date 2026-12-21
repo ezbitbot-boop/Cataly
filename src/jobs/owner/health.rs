@@ -126,6 +126,34 @@ fn hub_checks(ctx: &Ctx, config: &Config) -> Vec<Check> {
     out
 }
 
+/// Scheduled jobs do not handle messages. Check the live reader and its durable queue instead.
+pub(crate) fn discord_check(
+    health: &crate::relay::intake::Health,
+    (queued, oldest): (i64, Option<i64>),
+    now: i64,
+) -> Check {
+    let name = "discord.intake";
+    let next = Some("cataly status discord");
+    if let Some(problem) = health.discord_problem(oldest, now) {
+        return check(name, "warn", problem, next);
+    }
+    if health.state != "connected" {
+        let state = if health.state.is_empty() {
+            "starting"
+        } else {
+            &health.state
+        };
+        return check(name, "info", state, next);
+    }
+    if !health.caught_up {
+        return check(name, "info", "connected; catching up", next);
+    }
+    if queued > 0 {
+        return check(name, "info", format!("connected; {queued} queued"), next);
+    }
+    check(name, "ok", "connected, caught up; queue empty", None)
+}
+
 fn sandbox_check(sandboxed: bool) -> Option<Check> {
     sandboxed.then(|| {
         check(
@@ -226,7 +254,19 @@ async fn checks_and_host(ctx: &Ctx) -> Result<(Vec<Check>, Low), JobsError> {
     if let Some(c) = sandbox_check(crate::sys::host::macos_seatbelt_sandboxed().await) {
         out.push(c);
     }
-    let rows = ctx.store.read(crate::store::Reads::jobs).await?;
+    let intake = config.discord.intake();
+    let (rows, queue) = ctx
+        .store
+        .read(move |r| {
+            Ok((
+                r.jobs()?,
+                intake.then(|| r.queue_summary("discord")).transpose()?,
+            ))
+        })
+        .await?;
+    if let Some(queue) = queue {
+        out.push(discord_check(&ctx.discord_intake.health(), queue, now));
+    }
     for (name, job) in &config.jobs {
         let Some(every) = job.trigger.every().filter(|_| job.enabled) else {
             continue;
@@ -733,6 +773,29 @@ mod tests {
                 found[0].detail
             );
         }
+    }
+
+    #[test]
+    fn discord_health_tracks_the_handler_not_gateway_traffic() {
+        let mut intake = crate::relay::intake::Health {
+            state: "connected".into(),
+            watched_channels: Some(1),
+            caught_up: true,
+            connected_ms: Some(0),
+            last_round_ms: Some(30_000),
+            last_event_ms: Some(150_000),
+            ..Default::default()
+        };
+        let level =
+            |h: &crate::relay::intake::Health, queue| super::discord_check(h, queue, 150_000).level;
+        assert_eq!(level(&intake, (0, None)), "warn");
+        intake.last_round_ms = Some(149_000);
+        intake.last_event_ms = None;
+        assert_eq!(level(&intake, (0, None)), "ok", "a quiet room is healthy");
+        assert_eq!(level(&intake, (1, Some(30_001))), "info");
+        assert_eq!(level(&intake, (1, Some(30_000))), "warn");
+        intake.state = "stopped".into();
+        assert_eq!(level(&intake, (0, None)), "warn");
     }
 
     #[tokio::test]

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `cataly status` and `cataly health` now distinguish a connected Discord Gateway from
+  a working message handler. The hub warns about unreadable channels and processing delays
+  even with no scheduled jobs. After restoring channel permissions, `cataly config reload`
+  rechecks access without requiring a config edit or hub restart.
+
 ## 0.2.31 (2026-12-20)
 
 - `cataly events --follow --json` starts sooner for small updates. Readers

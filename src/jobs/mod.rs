@@ -112,6 +112,8 @@ pub(crate) struct Ctx {
     pub(crate) shutdown: watch::Receiver<bool>,
     config_error: Mutex<Option<String>>,
     config_reload: AsyncMutex<()>,
+    /// The same live intake observed by the control socket and scheduled health checks.
+    pub(crate) discord_intake: Arc<crate::relay::intake::Shared>,
     /// The Discord client, rebuilt when the token or settings change.
     discord: Mutex<Option<(String, Arc<Rest>)>>,
     command_slots: Semaphore,
@@ -165,6 +167,7 @@ impl Ctx {
             shutdown,
             config_error: Mutex::new(None),
             config_reload: AsyncMutex::new(()),
+            discord_intake: Arc::default(),
             discord: Mutex::new(None),
             command_slots: Semaphore::new(COMMAND_SLOTS),
             destination_slots: Arc::new(Semaphore::new(DESTINATION_SLOTS)),
@@ -492,6 +495,10 @@ impl Jobs {
         match loaded {
             Ok(config) => {
                 let jobs = config.jobs.len();
+                let discord_channels = config.discord.channels.len();
+                let chat = config.lead.is_some();
+                let disabled_discord =
+                    ctx.config.borrow().discord.intake() && !config.discord.intake();
                 log::set_level(config.hub.log_level);
                 ctx.config_tx.send_modify(|current| {
                     *current = config.applied();
@@ -502,7 +509,19 @@ impl Jobs {
                 if let Err(e) = self.config_outcome(None).await {
                     log::warn("config event not recorded", &[("error", &e)]);
                 }
-                log::info("config reloaded", &[("jobs", &jobs)]);
+                if disabled_discord {
+                    log::warn("config reload disabled Discord message intake", &[]);
+                } else if discord_channels > 0 && !chat {
+                    log::warn("Discord messages will wait: no chat model configured", &[]);
+                }
+                log::info(
+                    "config reloaded",
+                    &[
+                        ("jobs", &jobs),
+                        ("discord_channels", &discord_channels),
+                        ("chat_configured", &chat),
+                    ],
+                );
                 Ok(jobs)
             }
             Err(text) => {
