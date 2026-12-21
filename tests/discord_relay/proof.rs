@@ -324,7 +324,17 @@ fn a_cold_lookup_temporarily_hides_a_previously_public_review() {
     let path = format!("/channels/{CH}");
     fake.fail_reads(&path, 403);
     hub.start();
-    ready(&hub);
+    // The Gateway can edit the existing review, but the only watched channel is unreadable.
+    let intake = hub.until(WAIT, || {
+        let s = super::status(&hub);
+        (s["health"]["state"] == "connected"
+            && s["health"]["caught_up"] == true
+            && s["counts"]["queued"] == 0
+            && hub.json(&["chat", "status", "--json"])["phase"] == "live")
+            .then_some(s)
+    });
+    assert_eq!(intake["health"]["watched_channels"], 0);
+    assert_eq!(intake["healthy"], false);
     let hidden = fake.wait(WAIT, |f| {
         f.bot_messages(&thread).into_iter().find(|m| {
             m["id"] == id && contains(m, "review changes") && !contains(m, "public evidence")
