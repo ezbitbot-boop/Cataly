@@ -592,6 +592,166 @@ fn reload_recovers_the_last_unreadable_channel() {
     assert!(hub.stop().success());
 }
 
+/// Change just the watch and drop the last job. `write_config` would put that job back.
+fn reload_without_jobs(hub: &TestHub, channels: &[&str]) {
+    let text = config_text(hub);
+    let config = text.strip_suffix(support::ADMISSION).unwrap();
+    let line = config.lines().find(|l| l.starts_with("channels")).unwrap();
+    let edited = config.replace(line, &format!("channels = {}", json!(channels)));
+    std::fs::write(hub.config_path(), edited).unwrap();
+    assert!(hub.cli(&["config", "reload"]).status.success());
+    assert_eq!(hub.json(&["status", "--json"])["jobs"], 0);
+}
+
+fn no_readable_watch(hub: &TestHub) {
+    let status = hub.until(WAIT, || {
+        let s = hub.json(&["status", "discord", "--json"]);
+        (s["health"]["watched_channels"] == 0 && s["health"]["caught_up"] == true).then_some(s)
+    });
+    assert_eq!(status["healthy"], false, "{status}");
+}
+
+/// The replacement room is temporarily unknown to Discord. Its watch starts at the reload,
+/// not at the first successful read, even with no jobs and no further Gateway handshake.
+#[test]
+fn a_new_watch_recovers_after_reloading_to_zero_jobs() {
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, &[CH], "");
+    let old = fresh(1);
+    fake.put(FakeDiscord::message(NEW, old, OWNER, "before the watch"));
+    hub.start();
+    let panel = ready(&hub, &fake);
+    let first = fresh(2);
+    fake.say(FakeDiscord::message(CH, first, OWNER, "original watch"));
+    answered(&fake, CH, first);
+
+    let metadata = format!("/channels/{NEW}");
+    fake.fail_reads(&metadata, 404);
+    reload_without_jobs(&hub, &[NEW]);
+    no_readable_watch(&hub);
+    let dropped = fresh(3);
+    fake.say(FakeDiscord::message(
+        CH,
+        dropped,
+        OWNER,
+        "no longer watched",
+    ));
+    let missed = fresh(4);
+    fake.put(FakeDiscord::message(NEW, missed, OWNER, "during the move"));
+    fake.allow_reads(&metadata);
+    answered(&fake, NEW, missed);
+    ready(&hub, &fake);
+    assert_eq!(hub.json(&["status", "--json"])["pid"], hub.pid());
+    assert_eq!(fake.connections().len(), 1);
+    assert!(replies_to(&fake, NEW, old).is_empty());
+    assert!(replies_to(&fake, CH, dropped).is_empty());
+
+    // A deliberate re-add must not resume from CH's old position across the unwatched gap.
+    let done = pick(&fake, GUILD, OWNER, &panel, &[NEW, CH]);
+    assert_eq!(done["type"], 7, "{done}");
+    let back = fresh(5);
+    fake.say(FakeDiscord::message(CH, back, OWNER, "watched again"));
+    answered(&fake, CH, back);
+    assert!(replies_to(&fake, CH, dropped).is_empty());
+    assert_eq!(replies_to(&fake, NEW, missed).len(), 1);
+    assert!(hub.stop().success());
+}
+
+/// Active threads of a newly watched parent share its start time, even when discovery is
+/// delayed. One vanished sibling must not stop the other rooms from catching up.
+#[test]
+fn a_new_watch_catches_up_its_active_threads_from_the_reload() {
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, &[CH], "");
+    let thread = "600000000000000005";
+    let old = fresh(1);
+    fake.put(FakeDiscord::message(thread, old, OWNER, "before the watch"));
+    hub.start();
+    ready(&hub, &fake);
+    fake.thread(THIRD, NEW);
+    fake.thread(thread, NEW);
+    let gone = format!("/channels/{THIRD}/messages");
+    fake.fail_reads(&gone, 404);
+
+    let history = format!("/channels/{NEW}/messages");
+    let release = fake.hold_history(NEW);
+    let missed = std::thread::scope(|scope| {
+        scope.spawn(|| reload_without_jobs(&hub, &[CH, NEW]));
+        fake.wait(WAIT, |f| f.calls("GET", &history).pop());
+        let id = fresh(2);
+        fake.put(FakeDiscord::message(thread, id, OWNER, "during discovery"));
+        release.send(()).unwrap();
+        id
+    });
+    answered(&fake, thread, missed);
+    ready(&hub, &fake);
+    assert!(!fake.calls("GET", &gone).is_empty());
+    assert_eq!(fake.connections().len(), 1);
+
+    let other = fresh(3);
+    fake.put(FakeDiscord::message(CH, other, OWNER, "missed in home"));
+    fake.gw(Gw::Op7);
+    fake.wait_connections(2, WAIT);
+    answered(&fake, CH, other);
+    ready(&hub, &fake);
+    assert!(replies_to(&fake, thread, old).is_empty());
+    assert_eq!(replies_to(&fake, thread, missed).len(), 1);
+    assert!(hub.stop().success());
+}
+
+/// Losing history on one resume does not end a continuous watch or reset its position.
+#[test]
+fn the_next_resume_recovers_a_watch_after_a_history_404() {
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, &[CH], "");
+    let baseline = 800_000_000_000_000_601;
+    fake.put(FakeDiscord::message(CH, baseline, OWNER, "before startup"));
+    hub.start();
+    ready(&hub, &fake);
+    let history = format!("/channels/{CH}/messages");
+    fake.fail_reads(&history, 404);
+    fake.gw(Gw::Op7);
+    fake.wait_connections(2, WAIT);
+    no_readable_watch(&hub);
+
+    let missed = baseline + 1;
+    fake.put(FakeDiscord::message(CH, missed, OWNER, "while unavailable"));
+    fake.allow_reads(&history);
+    fake.gw(Gw::Op7);
+    fake.wait_connections(3, WAIT);
+    answered(&fake, CH, missed);
+    ready(&hub, &fake);
+    assert!(replies_to(&fake, CH, baseline).is_empty());
+    assert_eq!(replies_to(&fake, CH, missed).len(), 1);
+    let notices = hub
+        .events()
+        .into_iter()
+        .filter(|e| e["kind"] == "relay.held" && e.to_string().contains(CH))
+        .count();
+    assert_eq!(notices, 1);
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn a_category_is_not_a_readable_message_channel() {
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, &[CATEGORY, CH], "");
+    fake.channel(CATEGORY, 4, None);
+    hub.start();
+    ready(&hub, &fake);
+    let status = hub.json(&["status", "discord", "--json"]);
+    assert_eq!(status["health"]["watched_channels"], 1);
+    let id = fresh(1);
+    fake.say(FakeDiscord::message(CH, id, OWNER, "still watched"));
+    answered(&fake, CH, id);
+
+    reload_without_jobs(&hub, &[CATEGORY]);
+    no_readable_watch(&hub);
+    let history = format!("/channels/{CATEGORY}/messages");
+    assert!(fake.calls("GET", &history).is_empty());
+    assert!(hub.stop().success());
+}
+
 /// With 30 watched channels the picker shows the first 25 and says so; channels it could not show
 /// stay watched after a pick.
 #[test]

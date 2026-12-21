@@ -2225,6 +2225,39 @@ fn crash_after_arrival_delivers_once() {
     assert!(hub.stop().success());
 }
 
+/// A queued request remains owed when a restart temporarily cannot read its channel.
+/// When access returns, the queue and the history copy must yield one linked reply.
+#[test]
+fn a_missing_watch_preserves_its_queued_request() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &[], "");
+    hub.env
+        .push(("CATALY_FAULT".into(), PathBuf::from("relay_after_arrival")));
+    hub.start();
+    ready(&hub);
+    let id = 800_000_000_000_000_032;
+    fake.say(FakeDiscord::message(CH, id, OWNER, "keep this queued"));
+    assert!(!hub.wait_exit(WAIT).success());
+    hub.env.clear();
+    fake.deny(CH, 50001);
+    hub.start();
+    hub.until(WAIT, || {
+        let health = status(&hub)["health"].clone();
+        (health["watched_channels"] == 0 && health["caught_up"] == true).then_some(())
+    });
+    assert_eq!(queued(&hub, id), 1);
+    assert!(fake.creates().is_empty());
+
+    fake.deny(CH, 0);
+    assert!(hub.cli(&["config", "reload"]).status.success());
+    let posted = fake.wait_creates(1, WAIT);
+    assert_eq!(reference(&posted[0]), Some(id.to_string()));
+    settled(&hub);
+    assert_eq!(requests(&hub).len(), 1);
+    assert_eq!(queued(&hub, id), 0);
+    assert!(hub.stop().success());
+}
+
 /// An answer in doubt keeps its seen mark and owed reply open; once confirmed, the done mark
 /// replaces the seen mark once and the owed reply settles.
 #[test]

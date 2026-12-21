@@ -63,7 +63,7 @@ impl Health {
             Some("intake stopped; not processing messages")
         } else if self.state == "connected" && self.watched_channels == Some(0) {
             Some(
-                "no readable watched channels; check Discord permissions, then run cataly config reload",
+                "no readable watched channels; check channel IDs and Discord permissions, then run cataly config reload",
             )
         } else if oldest.is_some_and(overdue) {
             Some("a message has waited in the arrival queue for at least 2 minutes")

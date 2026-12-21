@@ -40,8 +40,13 @@ Use `cataly status work [key] --all` to include closed sessions, and `--json` fo
 With Discord intake configured, `cataly status` shows its health separately from the hub.
 `cataly status discord` shows the live channel count, queue and last error. A connected
 Gateway alone does not mean messages are being handled. If no watched channel is readable,
-restore View Channel and Read Message History, then run `cataly config reload` even if the
-file did not change. A continuously watched channel with a saved position catches up from it.
+check that `channels` lists the channels themselves, not their category IDs, and that the
+bot has View Channel and Read Message History. Forums and media channels need `follow_threads`.
+Cataly retries inaccessible channels automatically, also on reconnect, even without scheduled
+jobs. Run `cataly config reload` to recheck immediately, even if the file did not change.
+Continuously watched channels keep their queued messages and read positions. When you add a
+channel, catch-up includes messages in its active threads from the change onward, not requests
+sent while you had deliberately stopped watching it.
 A work session's line also shows its todo progress and how full its context window is, as OMP last
 reported them (`progress` in `--json`); `cataly status chat` shows the same for Cataly's session.
 The Ops panel and its work-session list show the same TODO counts and context percentage when

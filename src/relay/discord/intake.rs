@@ -53,6 +53,8 @@ const TYPING_EVERY: Duration = Duration::from_secs(8);
 const TYPING_MAX: Duration = Duration::from_mins(30);
 /// Catch-up retry backoff (DISC-IN req. 34).
 const CATCH_UP_BACKOFF: Backoff = Backoff::new(Duration::from_secs(2), Duration::from_secs(30));
+/// A configured channel can disappear briefly while its category is being reorganised.
+const WATCH_BACKOFF: Backoff = Backoff::new(Duration::from_secs(5), Duration::from_mins(5));
 /// The REST client for a config.
 pub(crate) type RestFor = Arc<dyn Fn(&Config) -> Result<Arc<Rest>, String> + Send + Sync>;
 
@@ -230,6 +232,26 @@ impl Relay for DiscordRelay {
 struct Listed {
     kind: u64,
     guild: Option<Snowflake>,
+    /// Lower bound for history under a parent added on this connection, including its threads.
+    added_after: Option<i64>,
+}
+
+struct Missing {
+    /// Keep the original reload boundary across failed probes and unrelated reloads.
+    added_after: Option<i64>,
+    retry_at: Instant,
+    backoff: Backoff,
+}
+
+impl Missing {
+    fn new(added_after: Option<i64>) -> Self {
+        let mut backoff = WATCH_BACKOFF;
+        Self {
+            added_after,
+            retry_at: Instant::now() + backoff.next_delay(),
+            backoff,
+        }
+    }
 }
 
 impl Listed {
@@ -243,6 +265,8 @@ impl Listed {
 #[derive(Default)]
 struct Scope {
     listed: HashMap<Snowflake, Listed>,
+    /// Still configured, temporarily inaccessible. Deliberately removed rooms never retry.
+    missing: HashMap<Snowflake, Missing>,
     /// Followed thread -> its listed parent.
     threads: HashMap<Snowflake, Snowflake>,
     /// Recent lookups of unknown channels: the parent when it is a thread under a listed channel.
@@ -264,6 +288,13 @@ struct PendingRoom {
 }
 
 impl Scope {
+    fn next_probe(&self) -> Option<(Snowflake, Instant)> {
+        self.missing
+            .iter()
+            .map(|(id, missing)| (*id, missing.retry_at))
+            .min_by_key(|(_, at)| *at)
+    }
+
     fn fence(&mut self, room: Snowflake, parent: Option<Snowflake>) {
         self.revision = self.revision.wrapping_add(1);
         self.catching_up.insert(
@@ -355,8 +386,15 @@ enum InScope {
     No,
 }
 
+enum QueueScope {
+    Listed,
+    Waiting,
+    Removed,
+}
+
 enum HistoryError {
     Rest(RestError),
+    Store(String),
     InvalidOrder,
 }
 
@@ -541,7 +579,6 @@ impl<T: Runtime> Intake<T> {
                 "intake state belongs to bot {account} and owner {was}; `cataly discord reset` starts afresh"
             )));
         }
-        let (scope, unreadable) = listed(&rest, &settings.channels).await?;
         let gateway_url = gateway_url(&rest, settings).await?;
         let threadless = Arc::new(Threadless::default());
         let pipeline = Arc::new(Pipeline::new(
@@ -568,7 +605,6 @@ impl<T: Runtime> Intake<T> {
         shared.set(|h| {
             h.bot = Some(bot.to_string());
             h.buttons = buttons;
-            h.watched_channels = Some(scope.listed.len());
             h.reason = None;
         });
         let voice = env.tap.as_ref().is_some_and(|t| (t.wanted)(config));
@@ -592,7 +628,7 @@ impl<T: Runtime> Intake<T> {
             jobs: env.jobs.clone(),
             shared: Arc::clone(shared),
             gateway_url,
-            scope: Mutex::new(scope),
+            scope: Mutex::default(),
             threadless,
             admission: tokio::sync::Mutex::new(()),
             wake: Notify::new(),
@@ -604,19 +640,28 @@ impl<T: Runtime> Intake<T> {
             typed: Mutex::new(None),
             cards: Cards::default(),
         });
-        for (channel, e) in &unreadable {
-            intake.unlist(*channel, e);
-        }
-        intake.recover().await?;
+        intake.recover(&settings.channels).await?;
         if buttons {
             crate::sys::spawn_detached(register_commands(Arc::clone(&intake.rest), application));
         }
         Ok(intake)
     }
 
-    async fn recover(self: &Arc<Self>) -> Result<(), Stop> {
+    async fn recover(self: &Arc<Self>, channels: &[Snowflake]) -> Result<(), Stop> {
         self.close_left_open().await;
-        self.baseline_listed().await?;
+        let known: HashSet<String> = self
+            .store
+            .read(|r| r.positions(NAME))
+            .await
+            .map_err(|e| Stop::Retry(e.to_string()))?
+            .into_iter()
+            .map(|p| p.room)
+            .collect();
+        for &channel in channels {
+            self.watch(channel, None, known.contains(&channel.to_string()))
+                .await?;
+        }
+        self.publish_scope();
         // A queue left from before is drained after a full catch-up read (DISC-IN req. 28).
         let waiting = self
             .store
@@ -666,42 +711,128 @@ impl<T: Runtime> Intake<T> {
             .map_or(0, |(id, _)| id.seq()))
     }
 
-    /// First run: a listed channel's position is its newest message (DISC-IN req. 30).
-    async fn baseline_listed(&self) -> Result<(), Stop> {
-        let known: HashSet<String> = self
-            .store
-            .read(|r| r.positions(NAME))
-            .await
-            .map_err(|e| Stop::Retry(e.to_string()))?
-            .into_iter()
-            .map(|p| p.room)
-            .collect();
-        let rooms: Vec<Snowflake> = self
-            .scope()
-            .listed
-            .iter()
-            .filter(|(c, l)| !l.forum() && !known.contains(&c.to_string()))
-            .map(|(c, _)| *c)
-            .collect();
-        for channel in rooms {
-            let position = match self.newest(channel).await {
-                Ok(position) => position,
-                Err(e) if matches!(e.status, Some(403 | 404)) => {
-                    self.unlist(channel, &e);
-                    continue;
-                }
-                Err(e) => return Err(rest_stop(&format!("reading channel {channel}"), &e)),
+    /// Check metadata and (unless a cursor already exists at startup) history before admitting
+    /// live messages. A category is a container, not a room; never infer access to its children.
+    async fn inspect(
+        &self,
+        channel: Snowflake,
+        known: bool,
+    ) -> Result<Option<(Listed, Option<i64>)>, RestError> {
+        let info = self.rest.channel(channel).await?;
+        let listed = Listed {
+            kind: info.get("type").and_then(Value::as_u64).unwrap_or(0),
+            guild: str_field(&info, "guild_id").and_then(Snowflake::parse),
+            added_after: None,
+        };
+        let reason = if listed.kind == 4 {
+            Some("a Discord category cannot receive messages; watch its individual channels")
+        } else if listed.forum() && !self.settings().follow_threads {
+            Some("a forum or media channel needs follow_threads enabled to receive posts")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            log::warn(
+                "Discord channel not watched",
+                &[("room", &channel), ("reason", &reason)],
+            );
+            self.alert_held(channel, reason);
+            return Ok(None);
+        }
+        let newest = if known || listed.forum() {
+            None
+        } else {
+            Some(self.newest(channel).await?)
+        };
+        Ok(Some((listed, newest)))
+    }
+
+    /// A failed probe is local to this room: never restart a working Gateway for it.
+    async fn watch(
+        &self,
+        channel: Snowflake,
+        added_after: Option<i64>,
+        known: bool,
+    ) -> Result<bool, Stop> {
+        let retry = self.scope().missing.get(&channel).map(|m| m.added_after);
+        let added_after = retry.unwrap_or(added_after);
+        let check = self.inspect(channel, known);
+        let result = if retry.is_some() {
+            let Ok(result) = tokio::time::timeout(LOOKUP_TIMEOUT, check).await else {
+                self.postpone(channel);
+                return Ok(false);
             };
+            result
+        } else {
+            check.await
+        };
+        let (mut listed, newest) = match result {
+            Ok(Some(found)) => found,
+            Ok(None) => {
+                self.scope().missing.remove(&channel);
+                return Ok(false);
+            }
+            Err(e) if matches!(e.status, Some(403 | 404)) => {
+                self.unlist(channel, &e, added_after);
+                return Ok(false);
+            }
+            Err(e) if retry.is_some() && e.status != Some(401) => {
+                self.postpone(channel);
+                return Ok(false);
+            }
+            Err(e) => return Err(rest_stop(&format!("reading channel {channel}"), &e)),
+        };
+        listed.added_after = added_after;
+        if let Some(newest) = newest {
+            // First start takes the newest message. A missing first cursor starts at the
+            // original watch boundary, not at the later instant the probe succeeded.
+            let boundary =
+                added_after.or_else(|| retry.map(|_| Snowflake::at_ms(self.started_ms) - 1));
+            let position = boundary.map_or(newest, |at| newest.min(at));
+            let room = channel.to_string();
             self.write(RelayWrite::Baseline {
                 relay: NAME.into(),
-                room: channel.to_string(),
+                room: room.clone(),
                 position,
                 parent: None,
             })
             .await
             .map_err(Stop::Retry)?;
+            // Baseline preserves a saved cursor. Only a deliberate re-add skips an unwatched gap.
+            if added_after.is_some() {
+                self.write(RelayWrite::Pass {
+                    relay: NAME.into(),
+                    room,
+                    seq: position,
+                })
+                .await
+                .map_err(Stop::Retry)?;
+            }
         }
-        Ok(())
+        let mut scope = self.scope();
+        scope.missing.remove(&channel);
+        scope.listed.insert(channel, listed);
+        // A live pass arriving between publication and flag(true) must not skip an older request.
+        if !listed.forum() && (retry.is_some() || added_after.is_some()) {
+            scope.fence(channel, None);
+        }
+        scope.lookups.clear();
+        Ok(true)
+    }
+
+    fn postpone(&self, channel: Snowflake) {
+        if let Some(missing) = self.scope().missing.get_mut(&channel) {
+            missing.retry_at = Instant::now() + missing.backoff.next_delay();
+        }
+    }
+
+    fn publish_scope(&self) {
+        let scope = self.scope();
+        self.shared.set(|h| {
+            h.watched_channels = Some(scope.listed.len());
+            h.followed_threads = scope.threads.len();
+            h.caught_up = false;
+        });
     }
 
     pub(super) fn settings(&self) -> MutexGuard<'_, DiscordSettings> {
@@ -731,92 +862,67 @@ impl<T: Runtime> Intake<T> {
             let now = self.settings();
             now.channels == new.channels && now.home == new.home
         };
-        let added: Vec<Snowflake> = {
-            let scope = self.scope();
-            // A reload after a permission repair must retry even an unchanged watch list.
+        {
+            let mut scope = self.scope();
             if unchanged && scope.listed.len() == new.channels.len() {
                 return Ok(());
             }
-            new.channels
-                .iter()
-                .filter(|c| !scope.listed.contains_key(c))
-                .copied()
-                .collect()
-        };
-        let (mut found, unreadable) = listed(&self.rest, &added).await?;
-        for (channel, e) in &unreadable {
-            self.unlist(*channel, e);
+            scope.listed.retain(|c, _| new.channels.contains(c));
+            scope.missing.retain(|c, _| new.channels.contains(c));
+            scope
+                .threads
+                .retain(|_, parent| new.channels.contains(parent));
+            scope.lookups.clear();
         }
         let applied = Snowflake::at_ms(applied_ms) - 1;
-        let rooms: Vec<Snowflake> = found
-            .listed
-            .iter()
-            .filter(|(_, kind)| !kind.forum())
-            .map(|(c, _)| *c)
-            .collect();
-        for channel in rooms {
-            let newest = match self.newest(channel).await {
-                Ok(newest) => newest,
-                Err(e) if matches!(e.status, Some(403 | 404)) => {
-                    found.listed.remove(&channel);
-                    self.unlist(channel, &e);
-                    continue;
-                }
-                Err(e) => return Err(rest_stop(&format!("reading channel {channel}"), &e)),
-            };
-            let position = newest.min(applied);
-            let room = channel.to_string();
-            // Baseline preserves an existing cursor. Only a deliberate removal and re-add
-            // skips the gap; a continuously configured channel catches up after lost access.
-            self.write(RelayWrite::Baseline {
-                relay: NAME.into(),
-                room: room.clone(),
-                position,
-                parent: None,
-            })
-            .await
-            .map_err(Stop::Retry)?;
-            if !unchanged && !self.settings().channels.contains(&channel) {
-                self.write(RelayWrite::Pass {
-                    relay: NAME.into(),
-                    room,
-                    seq: position,
-                })
-                .await
-                .map_err(Stop::Retry)?;
+        let mut added = 0;
+        for &channel in &new.channels {
+            if self.scope().listed.contains_key(&channel) {
+                continue;
             }
-        }
-        {
-            let mut scope = self.scope();
-            let Scope {
-                listed,
-                threads,
-                lookups,
-                listed_once,
-                ..
-            } = &mut *scope;
-            listed.retain(|c, _| new.channels.contains(c));
-            listed.extend(found.listed);
-            threads.retain(|_, parent| listed.contains_key(parent));
-            lookups.clear();
-            // Threads under an added channel are met at their newest message, as on a first run.
-            *listed_once &= added.is_empty();
-            self.shared.set(|h| {
-                h.watched_channels = Some(listed.len());
-                h.caught_up = false;
-            });
+            let since = (!self.settings().channels.contains(&channel)).then_some(applied);
+            if self.watch(channel, since, false).await? {
+                added += 1;
+            }
         }
         {
             let mut settings = self.settings();
             settings.channels.clone_from(&new.channels);
             settings.home = new.home;
         }
+        self.publish_scope();
         log::info(
             "Discord watched channels changed",
-            &[("channels", &new.channels.len()), ("added", &added.len())],
+            &[("channels", &new.channels.len()), ("added", &added)],
         );
         self.flag(true).await;
         self.wake.notify_one();
+        Ok(())
+    }
+
+    /// Check at most one missing channel per round, even with no scheduled jobs or reconnects.
+    async fn retry_watch(&self) -> Result<(), Stop> {
+        let next = self.scope().next_probe();
+        let Some((channel, at)) = next else {
+            return Ok(());
+        };
+        if at > Instant::now()
+            || !self
+                .jobs
+                .ctx()
+                .config
+                .borrow()
+                .discord
+                .channels
+                .contains(&channel)
+        {
+            return Ok(());
+        }
+        if self.watch(channel, None, false).await? {
+            log::info("Discord channel back in scope", &[("room", &channel)]);
+            self.publish_scope();
+            self.flag(true).await;
+        }
         Ok(())
     }
 
@@ -857,7 +963,10 @@ impl<T: Runtime> Intake<T> {
             if let Err(stop) = self.round().await {
                 return stop;
             }
-            let tick = if self.busy().await { TICK } else { IDLE_TICK };
+            let mut tick = if self.busy().await { TICK } else { IDLE_TICK };
+            if let Some((_, at)) = self.scope().next_probe() {
+                tick = tick.min(at.saturating_duration_since(Instant::now()));
+            }
             self.shared.set(|h| h.last_round_ms = Some(now_ms()));
             // The next typing renewal is waited for itself, not found by the next tick. A renewal
             // still due after the round found no room to show in: the tick looks again.
@@ -874,6 +983,16 @@ impl<T: Runtime> Intake<T> {
             tokio::select! {
                 biased;
                 _ = shutdown.changed() => return Stop::Shutdown,
+                _ = config.changed() => {
+                    let config = Arc::clone(&config.borrow_and_update());
+                    let voice = self.tap.0.as_ref().is_some_and(|t| (t.wanted)(&config));
+                    if voice != self.tap.1 || !self.rooms_only(&config.discord) {
+                        return Stop::Again;
+                    }
+                    if let Err(stop) = self.rewatch(&config.discord, config.applied_ms).await {
+                        return stop;
+                    }
+                }
                 () = self.wake.notified() => {}
                 () = self.shared.answer_wake.notified() => {}
                 () = self.lanes.approvals.notified() => {}
@@ -896,16 +1015,6 @@ impl<T: Runtime> Intake<T> {
                         Ok(Some(reason)) => Stop::Fatal(reason),
                         _ => Stop::Shutdown,
                     };
-                }
-                _ = config.changed() => {
-                    let config = Arc::clone(&config.borrow_and_update());
-                    let voice = self.tap.0.as_ref().is_some_and(|t| (t.wanted)(&config));
-                    if voice != self.tap.1 || !self.rooms_only(&config.discord) {
-                        return Stop::Again;
-                    }
-                    if let Err(stop) = self.rewatch(&config.discord, config.applied_ms).await {
-                        return stop;
-                    }
                 }
                 () = self.shared.kick.notified() => return Stop::Again,
             }
@@ -959,6 +1068,7 @@ impl<T: Runtime> Intake<T> {
 
     /// The handling round: catch-up when owed, the queue, answers, questions, typing.
     async fn round(self: &Arc<Self>) -> Result<(), Stop> {
+        self.retry_watch().await?;
         if self
             .store
             .read(|r| r.flag(NAME, "catch_up"))
@@ -1098,25 +1208,42 @@ impl<T: Runtime> Intake<T> {
             |_| HashSet::new(),
             |p| p.into_iter().map(|p| p.room).collect(),
         );
-        for (thread, parent) in &found {
-            if !known.contains(&thread.to_string()) {
-                let position = if first {
-                    self.newest(*thread).await?
+        let mut threads = HashMap::with_capacity(found.len());
+        for (thread, parent) in found {
+            let since = {
+                let scope = self.scope();
+                if scope.listed.contains_key(&thread) {
+                    continue;
+                }
+                scope.listed.get(&parent).and_then(|p| p.added_after)
+            };
+            let room = thread.to_string();
+            if !known.contains(&room) {
+                let position = if let Some(after) = since {
+                    thread.seq().max(after)
+                } else if first {
+                    match self.newest(thread).await {
+                        Ok(newest) => newest,
+                        // An archived or deleted sibling must not wedge every room's catch-up.
+                        Err(e) if matches!(e.status, Some(403 | 404)) => continue,
+                        Err(e) => return Err(e),
+                    }
                 } else {
                     thread.seq().max(Snowflake::at_ms(self.started_ms))
                 };
                 let _ = self
                     .write(RelayWrite::Baseline {
                         relay: NAME.into(),
-                        room: thread.to_string(),
+                        room,
                         position,
                         parent: Some(parent.to_string()),
                     })
                     .await;
             }
+            threads.insert(thread, parent);
         }
         let mut scope = self.scope();
-        scope.threads = found.into_iter().collect();
+        scope.threads = threads;
         scope.listed_once = true;
         let count = scope.threads.len();
         drop(scope);
@@ -1147,7 +1274,7 @@ impl<T: Runtime> Intake<T> {
                         if pending.parent.is_some() {
                             self.scope().threads.remove(&room);
                         } else {
-                            self.unlist(room, &e);
+                            self.unlist(room, &e, None);
                         }
                         self.scope().catching_up.remove(&room);
                     }
@@ -1187,6 +1314,7 @@ impl<T: Runtime> Intake<T> {
             }
             Ok(false) => self.retry_catch_up("catch-up remains owed"),
             Err(HistoryError::Rest(e)) => self.retry_catch_up(&e.to_string()),
+            Err(HistoryError::Store(e)) => self.retry_catch_up(&e),
         }
         Ok(())
     }
@@ -1233,6 +1361,20 @@ impl<T: Runtime> Intake<T> {
         if pos.held.is_some() {
             return Ok(true);
         }
+        // A thread can have a saved cursor from before its parent was deliberately unwatched.
+        // Persist that boundary too, so restarting does not read the intervening messages.
+        let position = parent
+            .and_then(|p| self.scope().listed.get(&p).and_then(|l| l.added_after))
+            .map_or(pos.position, |after| pos.position.max(after));
+        if position > pos.position {
+            self.write(RelayWrite::Pass {
+                relay: NAME.into(),
+                room: pos.room.clone(),
+                seq: position,
+            })
+            .await
+            .map_err(HistoryError::Store)?;
+        }
         let mut gathered: Vec<Value> = Vec::new();
         let mut before: Option<Snowflake> = None;
         let mut pages = 0;
@@ -1249,7 +1391,7 @@ impl<T: Runtime> Intake<T> {
                     return Err(HistoryError::InvalidOrder);
                 }
                 oldest = Some(id);
-                if id.seq() <= pos.position {
+                if id.seq() <= position {
                     reached = true;
                 } else {
                     gathered.push(m);
@@ -1292,15 +1434,20 @@ impl<T: Runtime> Intake<T> {
     }
 
     /// A watched channel the bot cannot read leaves scope alone, with its threads and one notice;
-    /// the other channels go on. It is checked again when intake starts or the config reloads.
-    fn unlist(&self, channel: Snowflake, e: &RestError) {
+    /// the other channels go on. Keep its position and any queued requests until it returns.
+    fn unlist(&self, channel: Snowflake, e: &RestError, added_after: Option<i64>) {
         {
             let mut scope = self.scope();
-            scope.listed.remove(&channel);
+            if let Some(missing) = scope.missing.get_mut(&channel) {
+                missing.retry_at = Instant::now() + missing.backoff.next_delay();
+                return;
+            }
+            let previous = scope.listed.remove(&channel);
             scope.threads.retain(|_, parent| *parent != channel);
-            self.shared
-                .set(|h| h.watched_channels = Some(scope.listed.len()));
+            let since = previous.and_then(|l| l.added_after).or(added_after);
+            scope.missing.insert(channel, Missing::new(since));
         }
+        self.publish_scope();
         self.tap_seen(Seen::Unlisted(channel));
         let need = e
             .missing_permission()
@@ -1545,15 +1692,18 @@ impl<T: Runtime> Intake<T> {
             .drain(move |row| {
                 let me = Arc::clone(&me);
                 async move {
-                    if !me.in_scope(&row) {
-                        log::info("queued message left scope; dropped", &[("room", &row.room)]);
-                        me.pipeline
-                            .core
-                            .finish(&row.room, &row.message, None)
-                            .await?;
-                        return Ok(Step::Done);
+                    match me.queue_scope(&row) {
+                        QueueScope::Listed => me.handle(&row).await,
+                        QueueScope::Waiting => Ok(Step::Deferred),
+                        QueueScope::Removed => {
+                            log::info("queued message left scope; dropped", &[("room", &row.room)]);
+                            me.pipeline
+                                .core
+                                .finish(&row.room, &row.message, None)
+                                .await?;
+                            Ok(Step::Done)
+                        }
                     }
-                    me.handle(&row).await
                 }
             })
             .await
@@ -1562,15 +1712,23 @@ impl<T: Runtime> Intake<T> {
     /// Whether the row's channel, or a thread's parent, is listed on this connection and watched by
     /// the config in force. A channel the owner dropped is out once that config is applied, when
     /// the picker reports the change, not only once [`Self::rewatch`] has followed it.
-    fn in_scope(&self, row: &QueueRow) -> bool {
-        let config = Arc::clone(&self.jobs.ctx().config.borrow());
+    fn queue_scope(&self, row: &QueueRow) -> QueueScope {
+        let config = self.jobs.ctx().config.borrow();
         let scope = self.scope();
-        let listed = |s: &str| {
-            Snowflake::parse(s).is_some_and(|c| {
-                scope.listed.contains_key(&c) && config.discord.channels.contains(&c)
-            })
-        };
-        listed(&row.room) || row.parent.as_deref().is_some_and(listed)
+        let mut state = QueueScope::Removed;
+        for id in [Some(row.room.as_str()), row.parent.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter_map(Snowflake::parse)
+        {
+            if config.discord.channels.contains(&id) {
+                if scope.listed.contains_key(&id) {
+                    return QueueScope::Listed;
+                }
+                state = QueueScope::Waiting;
+            }
+        }
+        state
     }
 
     pub(super) fn watches_command_room(&self, channel: Snowflake, thread_only: bool) -> bool {
@@ -1827,37 +1985,15 @@ async fn account(rest: &Rest, owners: &[Snowflake]) -> Result<(Snowflake, Snowfl
     Ok((bot, application, buttons))
 }
 
-/// The listed channels with their kinds and guilds, and those the bot cannot see with why: those
-/// leave scope alone ([`Intake::unlist`]) instead of stopping intake for every channel.
-async fn listed(
-    rest: &Rest,
-    channels: &[Snowflake],
-) -> Result<(Scope, Vec<(Snowflake, RestError)>), Stop> {
-    let mut scope = Scope::default();
-    let mut unreadable = Vec::new();
-    for channel in channels {
-        let info = match rest.channel(*channel).await {
-            Ok(v) => v,
-            Err(e) if matches!(e.status, Some(403 | 404)) => {
-                unreadable.push((*channel, e));
-                continue;
-            }
-            Err(e) => return Err(rest_stop(&format!("reading channel {channel}"), &e)),
-        };
-        scope.listed.insert(
-            *channel,
-            Listed {
-                kind: info.get("type").and_then(Value::as_u64).unwrap_or(0),
-                guild: str_field(&info, "guild_id").and_then(Snowflake::parse),
-            },
-        );
-    }
-    Ok((scope, unreadable))
-}
-
 impl<T: Runtime> Handler for Arc<Intake<T>> {
     async fn established(&self, resumed: bool) {
         self.threadless.established(resumed);
+        // A new connection is a chance to recover dropped watches before reading history.
+        if resumed || self.shared.health().connected_ms.is_some() {
+            for missing in self.scope().missing.values_mut() {
+                missing.retry_at = Instant::now();
+            }
+        }
         *self
             .established
             .lock()

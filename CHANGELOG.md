@@ -4,8 +4,10 @@
 
 - `cataly status` and `cataly health` now distinguish a connected Discord Gateway from
   a working message handler. The hub warns about unreadable channels and processing delays
-  even with no scheduled jobs. After restoring channel permissions, `cataly config reload`
-  rechecks access without requiring a config edit or hub restart.
+  even with no scheduled jobs. Temporarily inaccessible channels are checked again automatically
+  or immediately with `cataly config reload`. Moving a watch to a new channel also catches up
+  its active threads from the time of the change. Category IDs are not message channels and
+  no longer interrupt other watches.
 - If a provider refuses or filters a headless chat, Discord offers the owner a fresh
   conversation. It keeps the old transcript and never automatically resends earlier
   requests. Review any completed work before asking again. The new `session.filtered`
