@@ -28,7 +28,7 @@ print_stdout = "deny"
 
 [package]
 name = "cataly"
-version = "0.2.31"
+version = "0.2.32"
 description = "Cataly hub, CLI and job engine"
 edition.workspace = true
 rust-version.workspace = true
