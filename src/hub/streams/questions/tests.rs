@@ -69,7 +69,7 @@ async fn hand(store: &crate::store::Store, message: &str) {
             target: inbox::LEAD.into(),
             request_id: format!("discord:c:{message}"),
             digest: "d".into(),
-            owed: Some(crate::store::relay::OwedReply {
+            words: Some(crate::store::relay::OwnerWords::Lead {
                 text: "watch this terminal".into(),
                 original_owner_sent_ms: Some(123),
                 superkit_text: None,

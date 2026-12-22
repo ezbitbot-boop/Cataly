@@ -16,6 +16,7 @@ use super::checks::{CLEAN_ENV, Outcome};
 use super::git::git;
 use super::record::{Checkout, Record, State, Validated};
 use crate::config::Config;
+use crate::host::startup::Cleanup;
 use crate::host::{Control as _, Runtime};
 use crate::sys::command::{KILL_GRACE, Output, Spec};
 use crate::worker::Place;
@@ -505,6 +506,12 @@ impl<R: Runtime> Lanes<R> {
             let Some(worker) = rec.worker.clone() else {
                 continue;
             };
+            if self.pending_worker_close(&rec) {
+                if self.worker_up(&worker).await.is_ok() {
+                    Box::pin(self.finish_worker_close(&rec.key, &worker)).await;
+                }
+                continue;
+            }
             if rec.lost.is_none()
                 || !rec.open()
                 || rec.intent.is_some()
@@ -524,6 +531,63 @@ impl<R: Runtime> Lanes<R> {
             }
         }
         self.prune_attempts().await;
+    }
+
+    /// An empty-workspace worker lane whose recorded close or stop waits for the worker's exit
+    /// proof; fresh-start rollbacks and live sessions are excluded.
+    fn pending_worker_close(&self, rec: &Record) -> bool {
+        let closing = rec.intent.as_ref().is_some_and(|i| i.step != "rollback");
+        rec.open()
+            && rec.worker.is_some()
+            && rec.empty_workspace.is_some()
+            && self.session(&rec.key).is_none()
+            && closing
+    }
+
+    /// Finishes a pending empty-workspace close on `worker` under the lane's turn once exit proof
+    /// exists, without repeating failure history on sweeps or mixing with ordinary resume.
+    async fn finish_worker_close(&self, key: &str, worker: &str) {
+        self.finish_worker_close_with(key, worker, async |rec| self.previous_exit(rec).await)
+            .await;
+    }
+
+    /// [`Self::finish_worker_close`] with `exit` as the turn's one exit-proof lookup. The close
+    /// carries a confirmed answer in the record: asking the worker again could meet a dropped
+    /// link and hold a proven close with a failure row.
+    async fn finish_worker_close_with(
+        &self,
+        key: &str,
+        worker: &str,
+        exit: impl AsyncFnOnce(&Record) -> Result<Option<Cleanup>, String>,
+    ) {
+        if self
+            .starts
+            .stopping
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        let Ok(_turn) = self.turn(key).await else {
+            return;
+        };
+        let Ok((mut rec, rev)) = self.load(key).await else {
+            return;
+        };
+        if !self.pending_worker_close(&rec) || rec.worker.as_deref() != Some(worker) {
+            return;
+        }
+        if rec.intent.as_ref().is_some_and(|i| i.step == "intent") {
+            match exit(&rec).await {
+                Ok(Some(cleanup)) if cleanup.confirmed() => rec.startup_cleanup = Some(cleanup),
+                _ => return,
+            }
+        }
+        if let Err(error) = self.finish_close(rec, rev).await {
+            crate::log::warn(
+                "pending worker close held",
+                &[("lane", &key), ("worker", &worker), ("error", &error)],
+            );
+        }
     }
 
     /// One line in the lane's thread, in the owner's language, when its worker drops (`back` false)
@@ -590,5 +654,404 @@ fn capital(os: &str) -> String {
                 c.to_uppercase().chain(chars).collect::<String>()
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::sync::{Notify, watch};
+
+    use super::super::Env;
+    use super::super::record::{Intent, OpenInput, WorkspaceMode, validate};
+    use super::*;
+    use crate::host::headless::Headless;
+    use crate::jobs::event::EventKind;
+    use crate::omp::Omp;
+    use crate::relay::discord::threads::DiscordThreads;
+    use crate::store::Store;
+    use crate::store::lanes::Revision;
+
+    #[derive(Clone, Copy)]
+    enum IntentCase {
+        None,
+        CloseIntent,
+        LostCloseIntent,
+        StopIntent,
+        CloseHook,
+        Rollback,
+    }
+
+    #[derive(Clone)]
+    struct Case {
+        key: String,
+        dir: PathBuf,
+        initial: Record,
+        initial_rev: Revision,
+        expected_pending: bool,
+        expected_outcome: Option<&'static str>,
+    }
+
+    fn test_lanes(
+        store: Store,
+        dir: &Path,
+        events: Arc<Mutex<Vec<(String, EventKind)>>>,
+        starts: Arc<AtomicUsize>,
+    ) -> Arc<Lanes<Headless>> {
+        let cfg = crate::config::parse(
+            "[workers.box]\ndestination = \"dev@box\"\n\
+             [workers.other]\ndestination = \"dev@other\"\n",
+        )
+        .unwrap();
+        let (_, config) = watch::channel(Arc::new(cfg));
+        let threads = Arc::new(DiscordThreads::new(
+            config.clone(),
+            Arc::new(|_| panic!("pending close table does not post to Discord")),
+        ));
+        Lanes::new(Env {
+            config,
+            omp: Omp::new(),
+            event_stream: crate::jobs::Stream::new(store.clone(), Arc::new(Notify::new())),
+            store,
+            state_dir: dir.to_path_buf(),
+            events: Arc::new(move |emit| {
+                events
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((emit.subject, emit.kind));
+            }),
+            make: Box::new(move |_, _, _| {
+                starts.fetch_add(1, Ordering::SeqCst);
+                panic!("pending close recovery never starts a session")
+            }),
+            bridge_link: Arc::new(|| Ok(())),
+            lead_live: Arc::new(|| false),
+            lead_nudge: Arc::new(|| {}),
+            threads,
+        })
+    }
+
+    fn build_case(
+        root: &Path,
+        idx: usize,
+        worker: Option<&str>,
+        empty_token: Option<&str>,
+        intent_case: IntentCase,
+        cleanup: Option<Cleanup>,
+    ) -> Case {
+        let key = format!("c-{idx}");
+        let work = root.join(&key);
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("keep.txt"), "retained").unwrap();
+        let config = Config::default();
+        let (workspace, cwd) = if worker.is_some() && empty_token.is_some() {
+            (Some(WorkspaceMode::Empty), None)
+        } else {
+            (None, Some(work.display().to_string()))
+        };
+        let input = OpenInput {
+            key: key.clone(),
+            title: "Close matrix".into(),
+            brief: Some("Work.".into()),
+            model: Some("fake/primary".into()),
+            cwd,
+            worker: worker.map(str::to_string),
+            workspace,
+            checks: json!([{ "kind": "command", "argv": ["true"] }]),
+            ..OpenInput::default()
+        };
+        let valid = validate(&input, &config.lanes).unwrap();
+        let mut rec = Lanes::<Headless>::build(&valid, &config, format!("run-{idx}"));
+        rec.cwd = work.display().to_string();
+        rec.empty_workspace = empty_token.map(str::to_string);
+        if rec.empty_workspace.is_none() {
+            rec.worktrees.push(rec.cwd.clone());
+        }
+        rec.handle = Some(format!("attempt-{idx}"));
+        rec.session_id = Some(format!("session-{idx}"));
+        rec.startup_cleanup = cleanup;
+        apply_intent_case(&mut rec, intent_case);
+        let closing = matches!(
+            intent_case,
+            IntentCase::CloseIntent
+                | IntentCase::LostCloseIntent
+                | IntentCase::StopIntent
+                | IntentCase::CloseHook
+        );
+        let expected_pending = worker.is_some() && empty_token.is_some() && closing;
+        let proven = matches!(intent_case, IntentCase::CloseHook)
+            || matches!(cleanup, Some(Cleanup::WorkerReaped | Cleanup::NotSpawned));
+        let outcome = match intent_case {
+            IntentCase::StopIntent => "parked",
+            _ => "completed",
+        };
+        let expected_outcome =
+            (worker == Some("box") && expected_pending && proven).then_some(outcome);
+        Case {
+            key,
+            dir: work,
+            initial: rec,
+            initial_rev: (0, 0),
+            expected_pending,
+            expected_outcome,
+        }
+    }
+
+    fn apply_intent_case(rec: &mut Record, intent_case: IntentCase) {
+        let mk = |outcome: &str, step: &str, quiescence: Cleanup| Intent {
+            outcome: outcome.into(),
+            note: "done".into(),
+            condition: (outcome == "parked").then(|| "explicit reopen".into()),
+            checks: Vec::new(),
+            step: step.into(),
+            receipt: vec!["prior".into()],
+            lesson: None,
+            quiescence,
+        };
+        match intent_case {
+            IntentCase::None => {
+                rec.state = State::Running;
+                rec.lost = Some("connection lost".into());
+            }
+            IntentCase::CloseIntent => {
+                rec.state = State::Closing;
+                rec.intent = Some(mk("completed", "intent", Cleanup::Unknown));
+            }
+            IntentCase::LostCloseIntent => {
+                rec.state = State::Closing;
+                rec.lost = Some("connection lost".into());
+                rec.intent = Some(mk("completed", "intent", Cleanup::Unknown));
+            }
+            IntentCase::StopIntent => {
+                rec.state = State::Held;
+                rec.intent = Some(mk("parked", "intent", Cleanup::Unknown));
+            }
+            IntentCase::CloseHook => {
+                rec.state = State::Closing;
+                rec.intent = Some(mk("completed", "hook", Cleanup::WorkerReaped));
+            }
+            IntentCase::Rollback => {
+                rec.state = State::Starting;
+                rec.session_id = None;
+                rec.intent = Some(mk("fresh-rollback", "rollback", Cleanup::WorkerReaped));
+            }
+        }
+    }
+
+    async fn assert_case_outcome(
+        lanes: &Lanes<Headless>,
+        store: &Store,
+        events: &Mutex<Vec<(String, EventKind)>>,
+        case: &Case,
+    ) {
+        assert_eq!(
+            std::fs::read_to_string(case.dir.join("keep.txt")).unwrap(),
+            "retained"
+        );
+        let (saved, rev) = lanes.load(&case.key).await.unwrap();
+        let key = case.key.clone();
+        let history = store.read(move |r| r.lane_history(&key)).await.unwrap();
+        let ended = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(subject, kind)| subject == &case.key && *kind == EventKind::WorkEnded)
+            .count();
+        if let Some(outcome) = case.expected_outcome {
+            assert_eq!(saved.state, State::Closed, "{}", case.key);
+            assert_eq!(saved.outcome.as_deref(), Some(outcome), "{}", case.key);
+            assert!(saved.intent.is_none(), "{}", case.key);
+            assert_eq!(history.len(), 2, "{}: {history:?}", case.key);
+            assert_eq!(ended, 1, "{}", case.key);
+        } else {
+            assert_eq!(saved, case.initial, "{}", case.key);
+            assert_eq!(rev, case.initial_rev, "{}", case.key);
+            assert_eq!(history.len(), 1, "{}: {history:?}", case.key);
+            assert_eq!(ended, 0, "{}", case.key);
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_worker_close_finishes_only_proven_target_empty_workspaces() {
+        let intents = [
+            IntentCase::None,
+            IntentCase::CloseIntent,
+            IntentCase::LostCloseIntent,
+            IntentCase::StopIntent,
+            IntentCase::CloseHook,
+            IntentCase::Rollback,
+        ];
+        let cleanups = [
+            None,
+            Some(Cleanup::Unknown),
+            Some(Cleanup::WorkerReaped),
+            Some(Cleanup::NotSpawned),
+        ];
+        for reverse in [false, true] {
+            let (store, _writer, dir) = crate::store::tests::open_temp("worker-close-table");
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let starts = Arc::new(AtomicUsize::new(0));
+            let lanes = test_lanes(
+                store.clone(),
+                &dir,
+                Arc::clone(&events),
+                Arc::clone(&starts),
+            );
+            let mut cases = Vec::new();
+            let mut idx = 0;
+            for worker in [None, Some("box"), Some("other")] {
+                for empty in [None, Some("0123456789abcdef0123456789abcdef")] {
+                    for intent_case in intents {
+                        for cleanup in cleanups {
+                            cases.push(build_case(&dir, idx, worker, empty, intent_case, cleanup));
+                            idx += 1;
+                        }
+                    }
+                }
+            }
+            if reverse {
+                cases.reverse();
+            }
+            for case in &mut cases {
+                case.initial_rev = lanes
+                    .save(&case.initial, None, Some("opened".into()))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    lanes.pending_worker_close(&case.initial),
+                    case.expected_pending,
+                    "{}",
+                    case.key
+                );
+            }
+            for case in &cases {
+                lanes.finish_worker_close(&case.key, "box").await;
+            }
+            let ended_after_first = events.lock().unwrap().len();
+            // Repeated sweeps (in both orders) must neither re-save held failures nor re-close.
+            for case in &cases {
+                lanes.finish_worker_close(&case.key, "box").await;
+            }
+            for case in cases.iter().rev() {
+                lanes.finish_worker_close(&case.key, "box").await;
+            }
+            assert_eq!(starts.load(Ordering::SeqCst), 0);
+            assert_eq!(events.lock().unwrap().len(), ended_after_first);
+            for case in &cases {
+                assert_case_outcome(&lanes, &store, &events, case).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_worker_close_releases_only_the_matching_attempt() {
+        use crate::host::lead::ownership::{Ownership, held_on};
+
+        let (store, _writer, dir) = crate::store::tests::open_temp("worker-close-match");
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let lanes = test_lanes(
+            store.clone(),
+            &dir,
+            Arc::clone(&events),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let mut case = build_case(
+            &dir,
+            0,
+            Some("box"),
+            Some("0123456789abcdef0123456789abcdef"),
+            IntentCase::LostCloseIntent,
+            Some(Cleanup::Unknown),
+        );
+        lanes
+            .save(&case.initial, None, Some("opened".into()))
+            .await
+            .unwrap();
+        let handle = case.initial.handle.as_deref().unwrap();
+        let session = case.initial.session_id.as_deref();
+        let owner = Ownership::prepare(&dir, handle).unwrap();
+        let other = Ownership::prepare(&dir, "other-attempt").unwrap();
+        other.identify(session, Some("box")).unwrap();
+        drop(other);
+
+        owner.identify(session, Some("other")).unwrap();
+        lanes
+            .finish_worker_close_with(&case.key, "box", async |_| Ok(Some(Cleanup::WorkerReaped)))
+            .await;
+        assert_eq!(held_on(&dir, "other").unwrap(), 1);
+        assert_eq!(held_on(&dir, "box").unwrap(), 1);
+        assert!(lanes.load(&case.key).await.unwrap().0.open());
+
+        owner.identify(session, Some("box")).unwrap();
+        drop(owner);
+        assert_eq!(held_on(&dir, "box").unwrap(), 2);
+        lanes.finish_worker_close(&case.key, "box").await;
+        case.expected_outcome = Some("completed");
+        assert_case_outcome(&lanes, &store, &events, &case).await;
+        assert_eq!(held_on(&dir, "box").unwrap(), 1);
+        assert_eq!(
+            crate::host::lead::ownership::reconcile(&dir, "other-attempt")
+                .await
+                .unwrap(),
+            Cleanup::Unknown
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_worker_close_reuses_its_exit_proof_after_the_link_drops() {
+        use crate::host::lead::ownership::{Ownership, held_on, recorded};
+
+        let (store, _writer, dir) = crate::store::tests::open_temp("worker-close-proof");
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let starts = Arc::new(AtomicUsize::new(0));
+        let lanes = test_lanes(
+            store.clone(),
+            &dir,
+            Arc::clone(&events),
+            Arc::clone(&starts),
+        );
+        for (idx, intent_case, outcome) in [
+            (0, IntentCase::CloseIntent, "completed"),
+            (1, IntentCase::StopIntent, "parked"),
+        ] {
+            let mut case = build_case(
+                &dir,
+                idx,
+                Some("box"),
+                Some("0123456789abcdef0123456789abcdef"),
+                intent_case,
+                Some(Cleanup::Unknown),
+            );
+            case.initial_rev = lanes
+                .save(&case.initial, None, Some("opened".into()))
+                .await
+                .unwrap();
+            case.expected_outcome = Some(outcome);
+            let handle = case.initial.handle.as_deref().unwrap();
+            let owner = Ownership::prepare(&dir, handle).unwrap();
+            // A fresh attempt or one whose conversation switched since startup.
+            let session = (idx == 1).then_some("previous-session");
+            owner.identify(session, Some("box")).unwrap();
+            drop(owner);
+            assert_eq!(held_on(&dir, "box").unwrap(), 1);
+            // The reconnect's lookup proves the exit; the link then drops: this process has no
+            // worker table, so any further lookup for `box` is unknown and would hold the close.
+            let lookups = AtomicUsize::new(0);
+            lanes
+                .finish_worker_close_with(&case.key, "box", async |_| {
+                    lookups.fetch_add(1, Ordering::SeqCst);
+                    Ok(Some(Cleanup::WorkerReaped))
+                })
+                .await;
+            assert_eq!(lookups.load(Ordering::SeqCst), 1, "{}", case.key);
+            assert_case_outcome(&lanes, &store, &events, &case).await;
+            let (saved, _) = lanes.load(&case.key).await.unwrap();
+            assert_eq!(saved.startup_cleanup, Some(Cleanup::WorkerReaped));
+            assert!(recorded(&dir, handle).unwrap());
+            assert_eq!(held_on(&dir, "box").unwrap(), 0);
+        }
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
     }
 }

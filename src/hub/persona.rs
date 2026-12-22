@@ -54,6 +54,7 @@ pub(crate) async fn set(hub: &Hub, word: &Word, input: &Value) -> Result<String,
         .clone();
     let fresh = configured.is_none();
     let path = configured.unwrap_or_else(|| hub.paths.state_dir.join(FILE_NAME));
+    let _one = super::guidance::WRITING.lock().await;
     let before = file::snapshot(&path)?;
     let old = match &before.bytes {
         Some(bytes) => String::from_utf8(bytes.clone())
@@ -238,6 +239,19 @@ fn remove_if(path: &Path, text: &str) {
     if file::snapshot(path).is_ok_and(|s| s.bytes.as_deref() == Some(text.as_bytes())) {
         let _ = std::fs::remove_file(path);
     }
+}
+
+/// Refuse ambiguous or extra markers too: `find` alone would miss a second block.
+pub(super) fn same_block(old: &str, new: &str) -> bool {
+    fn block(text: &str) -> Option<&str> {
+        find(text).and_then(|(at, ..)| text.get(at))
+    }
+    let original = block(old);
+    let count = usize::from(original.is_some());
+    original == block(new)
+        && [old, new]
+            .iter()
+            .all(|text| text.matches(OPEN).count() == count && text.matches(CLOSE).count() == count)
 }
 
 /// The name and the text of the block in `old`, and where it sits: from its opening line to the

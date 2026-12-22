@@ -264,6 +264,22 @@ pub(crate) const CHECK_FIELDS: &[Prop] = &[
     },
 ];
 
+/// The `edits` item.
+pub(crate) const EDIT_FIELDS: &[Prop] = &[
+    Prop {
+        name: "old",
+        ty: Type::Text,
+        about: "text the reviewed file holds exactly once",
+        required: true,
+    },
+    Prop {
+        name: "new",
+        ty: Type::Text,
+        about: "what replaces it; empty removes it",
+        required: true,
+    },
+];
+
 /// The `worktree` object.
 pub(crate) const WORKTREE_FIELDS: &[Prop] = &[
     Prop {
@@ -412,7 +428,11 @@ params! {
     /// A submission's evidence.
     EVIDENCE: "evidence", Type::Text, "what shows it (a link or path), and what you did not check", [Lead, Lane], false;
     /// A worktree path.
-    PATH: "path", Type::Text, "a worktree path", [Lane], false;
+    PATH: "path", Type::Text, "a worktree path; guidance.propose: the file as guidance.review lists it", [Lead, Lane], false;
+    /// The reviewed state of a guidance file.
+    DIGEST: "digest", Type::Text, "guidance.propose: the file's digest as guidance.review lists it", [Lead], false;
+    /// Changes to a guidance file.
+    EDITS: "edits", Type::Each(&Type::Object(EDIT_FIELDS)), "guidance.propose: 1 to 16 numbered changes to show the owner, in order", [Lead], false;
     /// Who the work session needs a reply from.
     NEEDS: "needs", Type::Choice(&["owner", "cataly", "lead"]), "who needs to respond: owner or cataly (lead is deprecated)", [Lane], false;
     /// A voice request ID.
@@ -523,6 +543,7 @@ mod tests {
     const OP_FILES: &[&str] = &[
         "src/hub/tool.rs",
         "src/hub/owner.rs",
+        "src/hub/guidance.rs",
         "src/hub/persona.rs",
         "src/hub/phone.rs",
         "src/hub/streams.rs",

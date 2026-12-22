@@ -2,8 +2,21 @@
 
 ## Unreleased
 
-- On Windows, an update asked for in chat no longer fails with "Access is denied" on
-  `update.log` when an earlier update left that log behind.
+- Ask Cataly to review its standing guidance, once or every week. It proposes what to remove, merge
+  or move in `[cataly] instructions` and the new `[cataly] guidance_files`. Send `show guidance here`
+  to see the exact edits. Reply with the approval line shown for each file, keeping only the item
+  numbers you want. The hub keeps a copy of the original. Off until you ask. Before rolling back,
+  cancel the `guidance-review` timer and remove `guidance_files` from the config.
+- `model.set` now refuses a model that OMP does not list and leaves the configuration
+  unchanged. Previously the unknown model was saved, and after a chat restart Cataly
+  stopped before it was ready and could not answer.
+
+- Cataly can now stop, close or reopen a work session on the owner's request in
+  that session's thread. Only a confirmed direct delivery to that session counts.
+  Older messages and requests routed by category do not qualify. Schema 25 adds
+  a nullable column and retires pending owner messages if a fresh launch is
+  rolled back. Rolling back to 0.2.32 needs no database restore. That version
+  ignores the column and leaves it empty for new messages.
 
 ## 0.2.32 (2026-12-21)
 

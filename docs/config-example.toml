@@ -28,6 +28,7 @@ model = "anthropic/claude-sonnet-4-5"   # provider/id
 thinking = "medium"
 cwd = "/home/owner/work"
 autostart = true
+# guidance_files = ["/home/owner/work/AGENTS.md"]   # reviewed with your instructions file on request
 eval = "on"                             # browser/computer use; asks as your OMP approvals do ("ask": every run, "deny": off)
 
 # Retry and fallback use your OMP retry.* settings, not this file.

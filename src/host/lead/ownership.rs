@@ -294,16 +294,54 @@ pub(crate) fn held_on(state: &Path, worker: &str) -> Result<usize, String> {
     Ok(held)
 }
 
+fn read_journal(state: &Path, handle: &str) -> Result<Option<(PathBuf, Evidence)>, String> {
+    let path = state.join("startup").join(format!("{handle}.json"));
+    let Some(bytes) = fs::read_private(&path, 4096).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let evidence = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    Ok(Some((path, evidence)))
+}
+
+/// The worker and its one-use attempt token identify the writer. The journal's startup session
+/// does not: a fresh start has none and a continuing conversation can switch sessions.
+pub(crate) fn record_worker_exit(
+    state: &Path,
+    handle: &str,
+    worker: &str,
+    cleanup: Cleanup,
+) -> Result<(), String> {
+    if !crate::worker::attempt::token_ok(handle)
+        || !matches!(cleanup, Cleanup::WorkerReaped | Cleanup::NotSpawned)
+    {
+        return Err(format!("invalid exit proof for {handle} on {worker}"));
+    }
+    let Some((path, evidence)) = read_journal(state, handle)? else {
+        // No journal to release. Never synthesize ownership from a lane record.
+        return Ok(());
+    };
+    if evidence.worker.as_deref() != Some(worker) {
+        return Err(format!("attempt {handle} does not belong to {worker}"));
+    }
+    if evidence.reaped {
+        return Ok(());
+    }
+    Ownership {
+        path,
+        evidence: std::sync::Mutex::new(evidence),
+        live: false,
+    }
+    .finished(cleanup)
+}
+
 /// Reconciles attempt `handle` from its journal here. A Tern block whose process identity was never
 /// recorded (the hub stopped before the bridge hello) has only a confirmed close of the recorded
 /// block, or Tern's answer that it has no such block, as evidence, as at a failed start; without it
 /// the attempt would stay held for good.
 pub(crate) async fn reconcile(state: &Path, handle: &str) -> Result<Cleanup, String> {
-    let path = state.join("startup").join(format!("{handle}.json"));
-    let Some(bytes) = fs::read_private(&path, 4096).map_err(|e| e.to_string())? else {
+    let Some((path, evidence)) = read_journal(state, handle)? else {
         return Ok(Cleanup::Unknown);
     };
-    let evidence: Evidence = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     if !evidence.reaped && evidence.birth.is_none() && evidence.terminal.is_some() {
         let owner = Ownership {
             path,

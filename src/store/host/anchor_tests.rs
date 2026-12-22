@@ -456,6 +456,8 @@ fn upgrade(db: &mut Connection, name: &str) {
          DROP TRIGGER runs_output_insert; DROP TRIGGER runs_output_update; \
          DROP INDEX events_body_path; DROP INDEX kept_runs_stdout; DROP INDEX kept_runs_stderr; \
          DROP TABLE output_cleanup; \
+         DROP TRIGGER lane_forgets_owner_handoffs; \
+         ALTER TABLE handoffs DROP COLUMN thread_owner_text; \
          PRAGMA user_version = 12",
     )
     .unwrap();

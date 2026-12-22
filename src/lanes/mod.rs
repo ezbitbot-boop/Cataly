@@ -863,7 +863,7 @@ impl<R: Runtime> Lanes<R> {
                 let key = key()?;
                 if caller != Caller::Owner {
                     let word = self
-                        .owner_word(input)
+                        .lifecycle_word(&caller, input, key)
                         .await?
                         .ok_or("stopping work requires the owner's message")?;
                     crate::hub::owner::once(&self.env.store, &word, &format!("work.stop:{key}"))
@@ -879,18 +879,17 @@ impl<R: Runtime> Lanes<R> {
                 )
             }
             "submit" => text(self.submit(key()?, None, p::EVIDENCE.text(input)).await?),
-            "close" => text(
-                self.close(
-                    key()?,
-                    p::NOTE.text(input).unwrap_or("closed by Cataly"),
-                    self.owner_word(input).await?,
-                )
-                .await?,
-            ),
-            "reopen" => text(
-                self.reopen(key()?, p::NOTE.text(input), self.owner_word(input).await?)
-                    .await?,
-            ),
+            "close" => {
+                let key = key()?;
+                let word = self.lifecycle_word(&caller, input, key).await?;
+                let note = p::NOTE.text(input).unwrap_or("closed by Cataly");
+                text(self.close(key, note, word).await?)
+            }
+            "reopen" => {
+                let key = key()?;
+                let word = self.lifecycle_word(&caller, input, key).await?;
+                text(self.reopen(key, p::NOTE.text(input), word).await?)
+            }
             "clean" => {
                 let word = self
                     .owner_word(input)
@@ -1295,6 +1294,22 @@ impl<R: Runtime> Lanes<R> {
             (false, "No command ran: built-in shell rule 0 refuses spending through omp usage reset. Only an owner-bound op can spend.".into())
         } else {
             (true, String::new())
+        }
+    }
+
+    /// Only the lead's stop, close and reopen may use a message delivered to this key.
+    async fn lifecycle_word(
+        &self,
+        caller: &Caller,
+        input: &Value,
+        key: &str,
+    ) -> Result<Option<crate::hub::owner::Word>, String> {
+        if *caller == Caller::Lead && p::MESSAGE.raw(input).is_some() {
+            crate::hub::owner::lifecycle_word(&self.env.store, input, key)
+                .await
+                .map(Some)
+        } else {
+            self.owner_word(input).await
         }
     }
 
@@ -2515,6 +2530,19 @@ impl<R: Runtime> Lanes<R> {
         relay: &str,
         room: &str,
     ) -> Result<Option<Result<String, String>>, String> {
+        Ok(self
+            .thread_route(relay, room)
+            .await?
+            .map(|owner| owner.map(|(key, _)| key)))
+    }
+
+    /// Include the run identity so a fresh launch cannot replace the chosen recipient
+    /// between this read and the first durable hand-off.
+    pub(crate) async fn thread_route(
+        &self,
+        relay: &str,
+        room: &str,
+    ) -> Result<Option<Result<(String, String), String>>, String> {
         let thread = format!("{relay}:{room}");
         let mut owners = self
             .env
@@ -2527,7 +2555,11 @@ impl<R: Runtime> Lanes<R> {
             1 => owners.pop().map(Ok),
             _ => Some(Err(format!(
                 "work sessions {} all claim this thread",
-                owners.join(", ")
+                owners
+                    .iter()
+                    .map(|(key, _)| key.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ))),
         })
     }
@@ -2896,10 +2928,13 @@ struct OpenChecked {
 }
 
 #[cfg(test)]
+mod thread_owner_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    async fn registration_lane(
+    pub(super) async fn registration_lane(
         store: Store,
         dir: &Path,
     ) -> (Arc<Lanes<crate::host::headless::Headless>>, Record) {
@@ -3191,7 +3226,7 @@ mod tests {
 
         db.execute(
             "INSERT INTO lanes (key, state, thread, opened_ms, revision, record)
-             VALUES ('zeta', 'running', 'discord:10', 1, 0, '{}')",
+             VALUES ('zeta', 'running', 'discord:10', 1, 0, '{\"run_id\":\"z\"}')",
             [],
         )
         .unwrap();
@@ -3202,11 +3237,11 @@ mod tests {
 
         db.execute_batch(
             "INSERT INTO lanes (key, state, thread, opened_ms, revision, record) VALUES
-             ('epsilon', 'closing', 'discord:10', 1, 0, '{}'),
-             ('delta', 'rejected', 'discord:10', 1, 0, '{}'),
-             ('charlie', 'claimed', 'discord:10', 1, 0, '{}'),
-             ('bravo', 'held', 'discord:10', 1, 0, '{}'),
-             ('alpha', 'starting', 'discord:10', 1, 0, '{}');",
+             ('epsilon', 'closing', 'discord:10', 1, 0, '{\"run_id\":\"e\"}'),
+             ('delta', 'rejected', 'discord:10', 1, 0, '{\"run_id\":\"d\"}'),
+             ('charlie', 'claimed', 'discord:10', 1, 0, '{\"run_id\":\"c\"}'),
+             ('bravo', 'held', 'discord:10', 1, 0, '{\"run_id\":\"b\"}'),
+             ('alpha', 'starting', 'discord:10', 1, 0, '{\"run_id\":\"a\"}');",
         )
         .unwrap();
         assert_eq!(

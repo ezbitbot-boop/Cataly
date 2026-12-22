@@ -303,16 +303,29 @@ pub(crate) fn open_append_private(path: &Path) -> Result<File, FsError> {
 /// Replaces `path` atomically with `bytes`: write and flush a private temporary file, then publish it
 /// on the same filesystem and flush the change.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), FsError> {
-    publish(path, bytes, true)
+    publish(path, bytes, Publication::Replace)
+}
+
+/// Publish a fresh log. Readers and late writes from the prior attempt stay on its old file.
+pub(crate) fn start_private_log(path: &Path, head: &[u8]) -> Result<(), FsError> {
+    publish(path, head, Publication::Log)
 }
 
 /// Creates `path` atomically with `bytes` like [`write_atomic`], but fails when `path` exists.
 pub(crate) fn create_atomic(path: &Path, bytes: &[u8]) -> Result<(), FsError> {
-    publish(path, bytes, false)
+    publish(path, bytes, Publication::Create)
 }
 
-fn publish(path: &Path, bytes: &[u8], replace: bool) -> Result<(), FsError> {
+#[derive(Clone, Copy)]
+enum Publication {
+    Create,
+    Replace,
+    Log,
+}
+
+fn publish(path: &Path, bytes: &[u8], mode: Publication) -> Result<(), FsError> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let replace = !matches!(mode, Publication::Create);
     #[cfg(windows)]
     let (absolute, _parents) = windows::publication_path(path, replace)?;
     #[cfg(windows)]
@@ -336,7 +349,7 @@ fn publish(path: &Path, bytes: &[u8], replace: bool) -> Result<(), FsError> {
         file.sync_all().map_err(|e| FsError::io(&tmp, e))?;
         drop(file);
         #[cfg(windows)]
-        return windows::publish_move(&tmp, path, replace).map_err(|e| FsError::io(path, e));
+        return windows::publish_move(&tmp, path, mode).map_err(|e| FsError::io(path, e));
         #[cfg(unix)]
         {
             if replace {

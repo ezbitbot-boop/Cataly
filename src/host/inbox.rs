@@ -705,6 +705,9 @@ impl Mailbox {
             HostDone::Admitted(Admitted::Mismatch) => {
                 Err("this request ID was used before with different text".into())
             }
+            HostDone::Admitted(Admitted::RouteLost) => {
+                Err("the original work session moved on".into())
+            }
             HostDone::Admitted(Admitted::Seen) => Ok((
                 Receipt {
                     request_id: rid,

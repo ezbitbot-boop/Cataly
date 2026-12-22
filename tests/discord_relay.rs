@@ -29,6 +29,8 @@ mod proof;
 #[path = "discord_relay/restart_safety.rs"]
 mod restart_safety;
 mod support;
+#[path = "discord_relay/thread_owner.rs"]
+mod thread_owner;
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;

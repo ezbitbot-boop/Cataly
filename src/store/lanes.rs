@@ -510,12 +510,17 @@ impl Reads {
             .map(Option::flatten)
     }
 
-    /// Keys of the open lanes in this thread, in key order.
-    pub(crate) fn open_keys_in_thread(&self, thread: &str) -> rusqlite::Result<Vec<String>> {
+    /// The run seen when routing pins a new hand-off until the writer records it.
+    pub(crate) fn open_keys_in_thread(
+        &self,
+        thread: &str,
+    ) -> rusqlite::Result<Vec<(String, String)>> {
         let mut stmt = self.0.prepare(
-            "SELECT key FROM lanes WHERE thread = ?1 AND state != 'closed' ORDER BY key",
+            "SELECT key, json_extract(record, '$.run_id') FROM lanes \
+             WHERE thread = ?1 AND state != 'closed' ORDER BY key",
         )?;
-        stmt.query_map([thread], |r| r.get(0))?.collect()
+        stmt.query_map([thread], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect()
     }
 
     /// Records of the lanes whose run holds this session handle, in [`Self::lanes`] order. Served

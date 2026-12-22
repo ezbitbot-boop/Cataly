@@ -360,6 +360,73 @@ pub(crate) struct Attached {
     job: Arc<process_wrap::tokio::JobObjectHandle>,
 }
 
+/// A worker channel's right to signal an attached Unix child through its single owner.
+/// Once the owner reaps the child (or drops), every signal request fails without touching a PID.
+#[cfg(unix)]
+#[derive(Clone)]
+pub(crate) struct SignalHandle(
+    tokio::sync::mpsc::Sender<(
+        rustix::process::Signal,
+        tokio::sync::oneshot::Sender<Result<(), String>>,
+    )>,
+);
+
+#[cfg(unix)]
+pub(crate) struct SignalReceiver(
+    tokio::sync::mpsc::Receiver<(
+        rustix::process::Signal,
+        tokio::sync::oneshot::Sender<Result<(), String>>,
+    )>,
+);
+
+#[cfg(unix)]
+pub(crate) fn signal_channel() -> (SignalHandle, SignalReceiver) {
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    (SignalHandle(tx), SignalReceiver(rx))
+}
+
+#[cfg(unix)]
+impl SignalHandle {
+    pub(crate) async fn send(&self, signal: rustix::process::Signal) -> Result<(), String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.0
+            .send((signal, tx))
+            .await
+            .map_err(|_| "no child of this hub on that channel".to_string())?;
+        self.answer(rx).await
+    }
+
+    /// The owner's answer to a queued request. One queued while the owner drops its receiver is
+    /// neither read nor dropped while a handle lives, so the closed queue ends the wait too; an
+    /// answer the owner gave came before that.
+    async fn answer(
+        &self,
+        mut rx: tokio::sync::oneshot::Receiver<Result<(), String>>,
+    ) -> Result<(), String> {
+        let answer = tokio::select! {
+            biased;
+            answer = &mut rx => answer.ok(),
+            () = self.0.closed() => rx.try_recv().ok(),
+        };
+        answer.unwrap_or_else(|| Err("no child of this hub on that channel".into()))
+    }
+}
+
+#[cfg(unix)]
+impl SignalReceiver {
+    async fn next(
+        &mut self,
+    ) -> (
+        rustix::process::Signal,
+        tokio::sync::oneshot::Sender<Result<(), String>>,
+    ) {
+        match self.0.recv().await {
+            Some(request) => request,
+            None => std::future::pending().await,
+        }
+    }
+}
+
 /// A worker channel's right to terminate a Windows job while its attached child is owned.
 /// It never keeps a job running when the owner (including a close future) is dropped.
 #[cfg(windows)]
@@ -499,6 +566,83 @@ impl Attached {
         let _ = join_sink(&mut self.stderr, Instant::now() + PIPE_DRAIN, &mut held).await;
         (status.map_or(Exit::Unknown, exit_of), step)
     }
+
+    /// Supervises the child until `closing` finishes, then closes and reaps it like [`Self::close`],
+    /// serialising external signals with `wait` in this single owner and revoking signal authority
+    /// before draining pipes. Also returns the deadline stderr had, counted from the reap, for the
+    /// caller to drain the stdout it took by.
+    #[cfg(unix)]
+    pub(crate) async fn close_with_signals(
+        self,
+        wait: Duration,
+        grace: Duration,
+        signals: SignalReceiver,
+        closing: impl Future<Output = ()>,
+    ) -> (Exit, Step, Instant) {
+        self.close_with_signals_observed(wait, grace, signals, closing, |_, _| {})
+            .await
+    }
+
+    #[cfg(unix)]
+    async fn close_with_signals_observed(
+        mut self,
+        wait: Duration,
+        grace: Duration,
+        mut signals: SignalReceiver,
+        closing: impl Future<Output = ()>,
+        mut on_signal: impl FnMut(Option<u32>, rustix::process::Signal),
+    ) -> (Exit, Step, Instant) {
+        let mut step = Step::Input;
+        let mut killed = false;
+        let mut reaped = None;
+        {
+            let mut closing = std::pin::pin!(closing);
+            loop {
+                tokio::select! {
+                    biased;
+                    status = self.child.wait() => {
+                        reaped = Some(status.ok());
+                        break;
+                    }
+                    () = &mut closing => break,
+                    (signal, reply) = signals.next() => {
+                        let result = signal_unreaped(&self.child, signal, &mut on_signal);
+                        let ok = result.is_ok();
+                        let _ = reply.send(result);
+                        if ok && signal == rustix::process::Signal::KILL {
+                            step = Step::Kill;
+                            killed = true;
+                            break;
+                        }
+                        if ok && signal == rustix::process::Signal::TERM {
+                            step = Step::Term;
+                        }
+                    }
+                }
+            }
+        }
+        drop(self.stdin.take());
+        drop(self.stdout.take());
+        let (status, step) = if let Some(status) = reaped {
+            (status, step)
+        } else {
+            reaped_with_signals(
+                &mut self.child,
+                wait,
+                grace,
+                step,
+                killed,
+                &mut signals,
+                &mut on_signal,
+            )
+            .await
+        };
+        drop(signals);
+        let drain_until = Instant::now() + PIPE_DRAIN;
+        let mut held = false;
+        let _ = join_sink(&mut self.stderr, drain_until, &mut held).await;
+        (status.map_or(Exit::Unknown, exit_of), step, drain_until)
+    }
 }
 
 enum Ended {
@@ -569,6 +713,96 @@ async fn cancelled(cancel: Option<watch::Receiver<bool>>) {
             return std::future::pending().await;
         }
     }
+}
+
+#[cfg(unix)]
+async fn reaped_with_signals(
+    child: &mut Child,
+    wait: Duration,
+    grace: Duration,
+    mut step: Step,
+    mut killed: bool,
+    signals: &mut SignalReceiver,
+    on_signal: &mut impl FnMut(Option<u32>, rustix::process::Signal),
+) -> (Option<ExitStatus>, Step) {
+    if !killed {
+        let deadline = Instant::now() + wait;
+        let status = loop {
+            tokio::select! {
+                biased;
+                status = child.wait() => break Some(status.ok()),
+                () = sleep_until(deadline) => break None,
+                (signal, reply) = signals.next() => {
+                    let result = signal_unreaped(child, signal, on_signal);
+                    let ok = result.is_ok();
+                    let _ = reply.send(result);
+                    if ok && signal == rustix::process::Signal::KILL {
+                        killed = true;
+                        break None;
+                    }
+                    if ok && signal == rustix::process::Signal::TERM {
+                        step = Step::Term;
+                    }
+                }
+            }
+        };
+        if let Some(status) = status {
+            return (status, step);
+        }
+    }
+    if !killed {
+        let _ = signal_unreaped(child, rustix::process::Signal::TERM, on_signal);
+        let deadline = Instant::now() + grace;
+        let status = loop {
+            tokio::select! {
+                biased;
+                status = child.wait() => break Some(status.ok()),
+                () = sleep_until(deadline) => break None,
+                (signal, reply) = signals.next() => {
+                    let result = signal_unreaped(child, signal, on_signal);
+                    let ok = result.is_ok();
+                    let _ = reply.send(result);
+                    if ok && signal == rustix::process::Signal::KILL {
+                        killed = true;
+                        break None;
+                    }
+                }
+            }
+        };
+        if let Some(status) = status {
+            return (status, Step::Term);
+        }
+    }
+    if !killed {
+        let _ = signal_unreaped(child, rustix::process::Signal::KILL, on_signal);
+    }
+    let deadline = Instant::now() + grace;
+    let status = loop {
+        tokio::select! {
+            biased;
+            status = child.wait() => break status.ok(),
+            () = sleep_until(deadline) => break None,
+            (signal, reply) = signals.next() => {
+                let _ = reply.send(signal_unreaped(child, signal, on_signal));
+            }
+        }
+    };
+    (status, Step::Kill)
+}
+
+#[cfg(unix)]
+fn signal_unreaped(
+    child: &Child,
+    signal: rustix::process::Signal,
+    on_signal: &mut impl FnMut(Option<u32>, rustix::process::Signal),
+) -> Result<(), String> {
+    let raw = child.id().ok_or("no child of this hub on that channel")?;
+    let pid = i32::try_from(raw)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+        .ok_or("bad child PID")?;
+    on_signal(child.id(), signal);
+    rustix::process::kill_process(pid, signal).map_err(|e| e.to_string())
 }
 
 #[cfg(unix)]
@@ -772,8 +1006,13 @@ async fn pump<R: AsyncRead + Unpin>(reader: Option<R>, mut sink: Sink) -> Sink {
     sink
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod tests {
+    use std::sync::Mutex;
+
+    use rustix::process::Signal;
+
     use super::*;
     use crate::sys::fs::tests::scratch;
 
@@ -912,5 +1151,242 @@ mod tests {
         assert_eq!(done.exit, Exit::Code(0));
         assert!(done.pipes_held);
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum SignalPhase {
+        BeforeClose,
+        DuringCloseWait,
+        RacingExit,
+        DuringPostReapStderrDrain,
+        AfterClose,
+    }
+
+    type ObservedSignals = Arc<Mutex<Vec<(Option<u32>, Signal)>>>;
+
+    fn phase_script(phase: SignalPhase, sig: Signal) -> &'static str {
+        match (phase, sig) {
+            (SignalPhase::BeforeClose, _) | (SignalPhase::DuringCloseWait, Signal::TERM) => {
+                "trap 'exit 0' TERM; printf ready; while :; do sleep 0.02; done"
+            }
+            (SignalPhase::DuringCloseWait, _) => {
+                "trap '' TERM; printf ready; while :; do sleep 0.02; done"
+            }
+            (SignalPhase::DuringPostReapStderrDrain, _) => {
+                "sleep 0.6 </dev/null >&2 2>&2 & printf ready; exit 0"
+            }
+            // A TERM that wins the race must not decide the exit.
+            (SignalPhase::RacingExit, _) => "trap '' TERM; printf ready; exit 0",
+            (SignalPhase::AfterClose, _) => "printf ready; exit 0",
+        }
+    }
+
+    async fn spawn_observed_close(
+        script: &str,
+    ) -> (
+        u32,
+        ChildStdin,
+        SignalHandle,
+        ObservedSignals,
+        watch::Sender<bool>,
+        tokio::task::JoinHandle<(Exit, Step)>,
+    ) {
+        let dir = scratch("attached-signals");
+        let a = argv(&["sh", "-c", script]);
+        let mut child = attach(&a, Some(&dir), &[], Some(&dir.join("err")), 4096).unwrap();
+        let pid = child.pid().unwrap();
+        let stdin = child.take_stdin().unwrap();
+        let mut stdout = child.take_stdout().unwrap();
+        let mut ready = [0_u8; 5];
+        stdout.read_exact(&mut ready).await.unwrap();
+        assert_eq!(&ready, b"ready");
+        let (handle, rx) = signal_channel();
+        let observed: ObservedSignals = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&observed);
+        let (close_tx, mut close_rx) = watch::channel(false);
+        let closing = tokio::spawn(async move {
+            let (exit, step, _) = child
+                .close_with_signals_observed(
+                    Duration::from_secs(15),
+                    Duration::from_secs(2),
+                    rx,
+                    async move {
+                        let _ = close_rx.wait_for(|done| *done).await;
+                    },
+                    move |id, s| seen.lock().unwrap().push((id, s)),
+                )
+                .await;
+            (exit, step)
+        });
+        (pid, stdin, handle, observed, close_tx, closing)
+    }
+
+    async fn verify_racing_or_post_reap(
+        phase: SignalPhase,
+        sig: Signal,
+        pid: u32,
+        handle: &SignalHandle,
+        observed: &ObservedSignals,
+        closing: tokio::task::JoinHandle<(Exit, Step)>,
+    ) {
+        match phase {
+            SignalPhase::RacingExit => {
+                let mut senders = Vec::new();
+                for _ in 0..8 {
+                    let h = handle.clone();
+                    senders.push(tokio::spawn(async move { h.send(sig).await }));
+                }
+                let (exit, _) = timeout(Duration::from_secs(5), closing)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if sig == Signal::KILL && !observed.lock().unwrap().is_empty() {
+                    assert!(matches!(exit, Exit::Code(0) | Exit::Signal(9)));
+                } else {
+                    assert_eq!(exit, Exit::Code(0));
+                }
+                let mut ok_count = 0;
+                for task in senders {
+                    if task.await.unwrap().is_ok() {
+                        ok_count += 1;
+                    }
+                }
+                let calls = observed.lock().unwrap().clone();
+                assert_eq!(calls.len(), ok_count);
+                assert!(calls.iter().all(|&(id, s)| id == Some(pid) && s == sig));
+            }
+            SignalPhase::DuringPostReapStderrDrain => {
+                let wait_reap = Instant::now() + Duration::from_secs(3);
+                while crate::worker::attempt::birth(pid).await.unwrap().is_some() {
+                    assert!(Instant::now() < wait_reap, "child not reaped in time");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert!(!closing.is_finished());
+                assert!(handle.send(sig).await.is_err());
+                assert_eq!(observed.lock().unwrap().len(), 0);
+                let (exit, step) = timeout(Duration::from_secs(5), closing)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!((exit, step), (Exit::Code(0), Step::Input));
+                assert_eq!(observed.lock().unwrap().len(), 0);
+            }
+            SignalPhase::AfterClose => {
+                let (exit, step) = timeout(Duration::from_secs(5), closing)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!((exit, step), (Exit::Code(0), Step::Input));
+                assert_eq!(observed.lock().unwrap().len(), 0);
+                assert!(handle.send(sig).await.is_err());
+                assert_eq!(observed.lock().unwrap().len(), 0);
+            }
+            SignalPhase::BeforeClose | SignalPhase::DuringCloseWait => {}
+        }
+    }
+
+    async fn run_signal_phase_case(phase: SignalPhase, sig: Signal) {
+        let (pid, _stdin, handle, observed, close_tx, closing) =
+            spawn_observed_close(phase_script(phase, sig)).await;
+        match phase {
+            SignalPhase::BeforeClose => {
+                handle.send(sig).await.unwrap();
+                let (exit, step) = timeout(Duration::from_secs(5), closing)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let expected = if sig == Signal::TERM {
+                    (Exit::Code(0), Step::Term)
+                } else {
+                    (Exit::Signal(9), Step::Kill)
+                };
+                assert_eq!((exit, step), expected);
+                assert_eq!(*observed.lock().unwrap(), vec![(Some(pid), sig)]);
+            }
+            SignalPhase::DuringCloseWait => {
+                close_tx.send(true).unwrap();
+                tokio::task::yield_now().await;
+                let started = std::time::Instant::now();
+                if sig == Signal::KILL {
+                    handle.send(Signal::TERM).await.unwrap();
+                }
+                handle.send(sig).await.unwrap();
+                let (exit, step) = timeout(Duration::from_secs(5), closing)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(started.elapsed() < Duration::from_secs(5));
+                if sig == Signal::TERM {
+                    assert_eq!((exit, step), (Exit::Code(0), Step::Term));
+                    assert_eq!(*observed.lock().unwrap(), vec![(Some(pid), Signal::TERM)]);
+                } else {
+                    assert_eq!((exit, step), (Exit::Signal(9), Step::Kill));
+                    assert_eq!(
+                        *observed.lock().unwrap(),
+                        vec![(Some(pid), Signal::TERM), (Some(pid), Signal::KILL)]
+                    );
+                }
+            }
+            SignalPhase::RacingExit
+            | SignalPhase::DuringPostReapStderrDrain
+            | SignalPhase::AfterClose => {
+                verify_racing_or_post_reap(phase, sig, pid, &handle, &observed, closing).await;
+            }
+        }
+        let before = observed.lock().unwrap().len();
+        assert!(handle.send(Signal::TERM).await.is_err());
+        assert!(handle.send(Signal::KILL).await.is_err());
+        assert_eq!(observed.lock().unwrap().len(), before);
+    }
+
+    /// A sender that got its place in the queue just before the owner dropped the receiver queues a
+    /// request nobody reads or drops: it is refused, not awaited for ever. An answer the owner gave
+    /// before it left still counts.
+    #[tokio::test]
+    async fn a_signal_queued_as_the_owner_leaves_is_refused() {
+        for answered in [false, true, true, false] {
+            let (handle, mut receiver) = signal_channel();
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            let place = handle.0.reserve().await.unwrap();
+            if answered {
+                place.send((Signal::TERM, reply));
+                let (_, reply) = receiver.next().await;
+                reply.send(Ok(())).unwrap();
+                drop(receiver);
+            } else {
+                drop(receiver);
+                place.send((Signal::TERM, reply));
+            }
+            let got = timeout(Duration::from_secs(5), handle.answer(answer))
+                .await
+                .unwrap();
+            assert_eq!(got.is_ok(), answered, "{got:?}");
+            assert!(handle.send(Signal::KILL).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn unix_attached_owner_serializes_signals_with_reap_across_phases() {
+        let phases = [
+            SignalPhase::BeforeClose,
+            SignalPhase::DuringCloseWait,
+            SignalPhase::RacingExit,
+            SignalPhase::DuringPostReapStderrDrain,
+            SignalPhase::AfterClose,
+        ];
+        for reverse in [false, true] {
+            let mut cases = Vec::new();
+            for phase in phases {
+                for sig in [Signal::TERM, Signal::KILL] {
+                    cases.push((phase, sig));
+                }
+            }
+            if reverse {
+                cases.reverse();
+            }
+            for (phase, sig) in cases {
+                run_signal_phase_case(phase, sig).await;
+            }
+        }
     }
 }

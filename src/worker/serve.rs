@@ -34,6 +34,9 @@ use crate::sys::paths::Paths;
 
 /// After end of input before TERM (HOST-20).
 const CLOSE_WAIT: Duration = Duration::from_secs(15);
+/// After an OMP's reap and the copy of its last stdout, its channel has this long for the hub's
+/// credit to queue those bytes before the exit acknowledgement. Windows also bounds that copy by it.
+const OUTPUT_DRAIN: Duration = Duration::from_secs(2);
 /// An older `serve` for the same hub gets this long to end after TERM (design 2.4).
 const TAKEOVER: Duration = Duration::from_secs(30);
 /// OMP child stderr kept per spawn.
@@ -267,10 +270,13 @@ pub(crate) struct Worker {
     pub(crate) bridge_exe: PathBuf,
 }
 
-/// A spawned OMP: its PID, Windows job authority, and its attempt token.
+/// A spawned OMP: its recorded PID for attempt queries, its platform signal authority while
+/// unreaped, and its attempt token.
 pub(crate) struct Child {
     pid: Option<u32>,
     attempt: String,
+    #[cfg(unix)]
+    signal: command::SignalHandle,
     #[cfg(windows)]
     input: tokio::task::AbortHandle,
     #[cfg(windows)]
@@ -825,21 +831,12 @@ async fn handle(
                 serde_json::from_value(params).map_err(|e| format!("bad parameters: {e}"))?;
             prepare_superkit(worker, params).await
         }
+        #[cfg(unix)]
+        method::SIGNAL => signal(worker, &parse(params)?).await,
+        #[cfg(windows)]
         method::SIGNAL => signal(worker, &parse(params)?),
         method::ATTEMPTS => attempts(worker, parse(params)?).await,
-        method::FORGET_ATTEMPTS => {
-            let p: AttemptsParams = parse(params)?;
-            if p.attempts.len() > attempt::QUERY_MAX {
-                return Err("too many attempt tokens".into());
-            }
-            for token in p.attempts {
-                if worker.live(&token).is_some() {
-                    return Err("attempt is still running; kept".into());
-                }
-                worker.attempts.forget(&token).await?;
-            }
-            Ok(json!({}))
-        }
+        method::FORGET_ATTEMPTS => forget_attempts(worker, parse(params)?).await,
         method::READ | method::STAT | method::WRITE => {
             let p: FileParams = parse(params)?;
             let (worker, name) = (Arc::clone(worker), name.to_string());
@@ -1249,23 +1246,7 @@ async fn spawn(
         Err(e) => return Ok(failed(&mut record, not_spawned(), &e.to_string())),
     };
     let pid = child.pid();
-    let pipes = match record.spawned(pid).await {
-        Ok(()) => match (child.take_stdin(), child.take_stdout()) {
-            (Some(stdin), Some(stdout)) => Ok((stdin, stdout)),
-            _ => Err("OMP's pipes are not available".to_string()),
-        },
-        Err(e) => Err(format!("the OMP child's identity was not recorded: {e}")),
-    };
-    let opened = match pipes {
-        Ok(pipes) => {
-            let header = json!({ "kind": "spawn", "pid": pid, "attempt": p.attempt });
-            tokio::select! {
-                () = mux.closed() => Err("the worker stream is closed".to_string()),
-                open = mux.open(&header) => open.map(|(channel, stream)| (pipes, channel, stream)),
-            }
-        }
-        Err(e) => Err(e),
-    };
+    let opened = open_spawn_channel(&mut child, &mut record, mux, pid, &p.attempt).await;
     let ((mut stdin, mut stdout), channel, stream) = match opened {
         Ok(opened) => opened,
         Err(e) => {
@@ -1278,36 +1259,42 @@ async fn spawn(
     let input = tokio::spawn(async move {
         let _ = tokio::io::copy(&mut from_hub, &mut stdin).await;
     });
+    #[cfg(unix)]
+    let (signal_tx, signal_rx) = command::signal_channel();
     worker.children().insert(
         channel,
         Child {
             pid,
             attempt: p.attempt.clone(),
+            #[cfg(unix)]
+            signal: signal_tx,
             #[cfg(windows)]
             input: input.abort_handle(),
             #[cfg(windows)]
             kill: child.kill_handle(),
         },
     );
+    // A process that left its stdout to a survivor ends this copy only when told to.
+    let (stop_output, output_stopped) = tokio::sync::oneshot::channel::<()>();
     let output = tokio::spawn(async move {
-        let _ = tokio::io::copy(&mut stdout, &mut to_hub).await;
+        tokio::select! {
+            _ = tokio::io::copy(&mut stdout, &mut to_hub) => {}
+            _ = output_stopped => {}
+        }
         let _ = to_hub.shutdown().await;
     });
     let (worker2, mux2) = (Arc::clone(worker), mux.clone());
     crate::sys::spawn_detached(async move {
-        // The hub's end of input closes the child; so do the end of its output (it exited or was
-        // killed) and the worker stream's end.
-        let (mut input, mut output) = (input, output);
-        let output_ended = tokio::select! {
-            _ = &mut input => false,
-            _ = &mut output => true,
-            () = mux2.closed() => false,
-        };
-        input.abort();
-        let (exit, _) = child.close(CLOSE_WAIT, KILL_GRACE).await;
-        if !output_ended {
-            let _ = tokio::time::timeout(Duration::from_secs(2), output).await;
-        }
+        let exit = supervise_child(
+            child,
+            input,
+            output,
+            stop_output,
+            &mux2,
+            #[cfg(unix)]
+            signal_rx,
+        )
+        .await;
         let lease = record
             .session()
             .filter(|_| !mux2.is_closed())
@@ -1321,6 +1308,92 @@ async fn spawn(
         "attempt": p.attempt,
         "stderr": stderr.display().to_string(),
     }))
+}
+
+/// Records the spawned PID and opens its mux channel before handing its pipes over.
+async fn open_spawn_channel(
+    child: &mut command::Attached,
+    record: &mut attempt::Attempt,
+    mux: &Mux,
+    pid: Option<u32>,
+    attempt: &str,
+) -> Result<
+    (
+        (tokio::process::ChildStdin, tokio::process::ChildStdout),
+        u32,
+        tokio::io::DuplexStream,
+    ),
+    String,
+> {
+    record
+        .spawned(pid)
+        .await
+        .map_err(|e| format!("the OMP child's identity was not recorded: {e}"))?;
+    let pipes = match (child.take_stdin(), child.take_stdout()) {
+        (Some(stdin), Some(stdout)) => (stdin, stdout),
+        _ => return Err("OMP's pipes are not available".into()),
+    };
+    let header = json!({ "kind": "spawn", "pid": pid, "attempt": attempt });
+    tokio::select! {
+        () = mux.closed() => Err("the worker stream is closed".into()),
+        open = mux.open(&header) => open.map(|(channel, stream)| (pipes, channel, stream)),
+    }
+}
+
+/// Closes the child when hub input ends, child output ends, or the worker stream closes, then
+/// drains remaining stdout and stops the copy, so nothing a survivor writes later reaches the
+/// channel. On Unix, the single child owner serialises signals and reap, and stdout and stderr
+/// share the one deadline it set at the reap.
+async fn supervise_child(
+    child: command::Attached,
+    mut input: tokio::task::JoinHandle<()>,
+    mut output: tokio::task::JoinHandle<()>,
+    stop_output: tokio::sync::oneshot::Sender<()>,
+    mux: &Mux,
+    #[cfg(unix)] signals: command::SignalReceiver,
+) -> command::Exit {
+    #[cfg(unix)]
+    let (exit, output_ended, drain_until) = {
+        let mut output_ended = false;
+        let (exit, _, drain_until) = child
+            .close_with_signals(CLOSE_WAIT, KILL_GRACE, signals, async {
+                let input_ended = tokio::select! {
+                    _ = &mut input => true,
+                    _ = &mut output => {
+                        output_ended = true;
+                        false
+                    }
+                    () = mux.closed() => false,
+                };
+                if !input_ended {
+                    input.abort();
+                    let _ = (&mut input).await;
+                }
+            })
+            .await;
+        input.abort();
+        (exit, output_ended, drain_until)
+    };
+    #[cfg(windows)]
+    let (exit, output_ended, drain_until) = {
+        let output_ended = tokio::select! {
+            _ = &mut input => false,
+            _ = &mut output => true,
+            () = mux.closed() => false,
+        };
+        input.abort();
+        let (exit, _) = child.close(CLOSE_WAIT, KILL_GRACE).await;
+        let drain_until = tokio::time::Instant::now() + OUTPUT_DRAIN;
+        (exit, output_ended, drain_until)
+    };
+    if !output_ended {
+        let drained = tokio::time::timeout_at(drain_until, &mut output).await;
+        if drained.is_err() {
+            drop(stop_output);
+            let _ = output.await;
+        }
+    }
+    exit
 }
 
 fn not_spawned() -> AttemptState {
@@ -1365,16 +1438,24 @@ async fn acknowledge(
     state: AttemptState,
 ) {
     let state = record_end(record, state);
-    // Once the hub can see the acknowledgement, a subsequent query must not see this
-    // connection's live entry shadowing the durable end.
-    worker.children().remove(&channel);
     let report = Report {
         attempt: record.token().to_string(),
         state,
     };
     if let Ok(value) = serde_json::to_value(&report) {
-        let _ = mux.exit(channel, &value).await;
+        mux.finish(channel, OUTPUT_DRAIN).await;
+        // The live entry ends together with the acknowledgement's queuing. Until then a query finds
+        // the attempt running and its record is kept; after it, the durable end answers.
+        let _ = mux
+            .exit(channel, &value, || {
+                let mut children = worker.children();
+                children.remove(&channel);
+                children
+            })
+            .await;
     }
+    // A stream that ended first takes no acknowledgement; `serve` still waits for this entry.
+    worker.children().remove(&channel);
 }
 
 /// The `spawn` answer of an attempt that failed after it was recorded: the reason, and the state
@@ -1467,24 +1548,33 @@ async fn attempts(worker: &Worker, p: AttemptsParams) -> Result<Value, String> {
     Ok(json!({ "attempts": states }))
 }
 
-/// TERM or KILL to one of this connection's own Unix children.
+async fn forget_attempts(worker: &Worker, p: AttemptsParams) -> Result<Value, String> {
+    if p.attempts.len() > attempt::QUERY_MAX {
+        return Err("too many attempt tokens".into());
+    }
+    for token in p.attempts {
+        if worker.live(&token).is_some() {
+            return Err("attempt is still running; kept".into());
+        }
+        worker.attempts.forget(&token).await?;
+    }
+    Ok(json!({}))
+}
+
+/// TERM or KILL to one of this connection's own unreaped Unix children.
 #[cfg(unix)]
-fn signal(worker: &Worker, p: &SignalParams) -> Result<Value, String> {
+async fn signal(worker: &Worker, p: &SignalParams) -> Result<Value, String> {
     let sig = match p.signal.as_str() {
         "TERM" => rustix::process::Signal::TERM,
         "KILL" => rustix::process::Signal::KILL,
         other => return Err(format!("signal {other} is not TERM or KILL")),
     };
-    let pid = worker
+    let handle = worker
         .children()
         .get(&p.channel)
-        .and_then(|c| c.pid)
+        .map(|c| c.signal.clone())
         .ok_or("no child of this hub on that channel")?;
-    let pid = i32::try_from(pid)
-        .ok()
-        .and_then(rustix::process::Pid::from_raw)
-        .ok_or("bad child PID")?;
-    rustix::process::kill_process(pid, sig).map_err(|e| e.to_string())?;
+    handle.send(sig).await?;
     Ok(json!({}))
 }
 
@@ -1664,7 +1754,8 @@ fn transcript(worker: &Worker, name: &str, params: &Value) -> Result<Value, Stri
     ))
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use super::*;
     use rustix::io::Errno;
@@ -1737,5 +1828,319 @@ mod tests {
         .unwrap();
         assert_eq!(attempts, 1);
         assert!(mux.is_closed());
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum WorkerSignalPhase {
+        BeforeReap,
+        DuringCloseWait,
+        PostReapCleanup,
+        AfterAck,
+    }
+
+    fn worker_phase_script(phase: WorkerSignalPhase, sig: &str) -> &'static str {
+        match (phase, sig) {
+            (WorkerSignalPhase::BeforeReap, _) => {
+                "trap 'exit 0' TERM; echo \"$$\"; while :; do sleep 0.02; done"
+            }
+            (WorkerSignalPhase::DuringCloseWait, "TERM") => {
+                "trap 'exit 0' TERM; echo \"$$\"; cat >/dev/null; echo eof; while :; do sleep 0.02; done"
+            }
+            (WorkerSignalPhase::DuringCloseWait, _) => {
+                "trap '' TERM; echo \"$$\"; cat >/dev/null; echo eof; while :; do sleep 0.02; done"
+            }
+            (WorkerSignalPhase::PostReapCleanup | WorkerSignalPhase::AfterAck, _) => {
+                "echo \"$$\"; exit 0"
+            }
+        }
+    }
+
+    async fn verify_post_reap_cleanup(
+        link: &super::super::link::Link,
+        root: &Path,
+        attempt: &mut super::super::link::Spawned,
+        token: &str,
+        session_id: &str,
+        pid: u32,
+        sig: &str,
+    ) {
+        let entered = root.join(format!("lease-in-{session_id}"));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !entered.exists() || attempt::birth(pid).await.unwrap().is_some() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "post-reap lease cleanup was not reached"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(
+            link.attempts(&[token]).await.unwrap()[token],
+            AttemptState::Running { pid }
+        );
+        let forget_err = link.forget_attempts(&[token]).await.unwrap_err();
+        assert!(forget_err.contains("still running"), "{forget_err}");
+        let signal_err = link.signal(attempt.channel, sig).await.unwrap_err();
+        assert!(
+            signal_err.contains("no child of this hub on that channel"),
+            "{signal_err}"
+        );
+        std::fs::write(root.join(format!("lease-go-{session_id}")), "").unwrap();
+        let expected = AttemptState::Reaped {
+            exit: attempt::Reaped::Code(0),
+            lease: Lease::Free,
+        };
+        let ended = tokio::time::timeout(Duration::from_secs(5), attempt.exit.wait())
+            .await
+            .unwrap();
+        assert_eq!(ended, expected);
+        assert_eq!(link.attempts(&[token]).await.unwrap()[token], expected);
+        assert!(link.signal(attempt.channel, sig).await.is_err());
+        link.forget_attempts(&[token]).await.unwrap();
+        assert!(!root.join("attempts").join(format!("{token}.json")).exists());
+    }
+
+    async fn verify_active_signal(
+        link: &super::super::link::Link,
+        attempt: &mut super::super::link::Spawned,
+        token: &str,
+        pid: u32,
+        phase: WorkerSignalPhase,
+        sig: &str,
+    ) {
+        if !matches!(phase, WorkerSignalPhase::DuringCloseWait) {
+            assert_eq!(
+                link.attempts(&[token]).await.unwrap()[token],
+                AttemptState::Running { pid }
+            );
+        }
+        let started = std::time::Instant::now();
+        if matches!(phase, WorkerSignalPhase::DuringCloseWait) && sig == "KILL" {
+            link.signal(attempt.channel, "TERM").await.unwrap();
+            assert_eq!(
+                link.attempts(&[token]).await.unwrap()[token],
+                AttemptState::Running { pid }
+            );
+        }
+        link.signal(attempt.channel, sig).await.unwrap();
+        let exit = if sig == "TERM" {
+            attempt::Reaped::Code(0)
+        } else {
+            attempt::Reaped::Signal(9)
+        };
+        let expected = AttemptState::Reaped {
+            exit,
+            lease: Lease::Free,
+        };
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), attempt.exit.wait())
+                .await
+                .unwrap(),
+            expected
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(link.attempts(&[token]).await.unwrap()[token], expected);
+        assert!(link.signal(attempt.channel, sig).await.is_err());
+    }
+
+    async fn run_worker_signal_case(
+        link: &Arc<super::super::link::Link>,
+        root: &Path,
+        idx: usize,
+        phase: WorkerSignalPhase,
+        sig: &str,
+    ) {
+        use tokio::io::AsyncBufReadExt as _;
+
+        let token = format!("tok-{idx}");
+        let session_id = format!("sess-{idx}");
+        if !matches!(phase, WorkerSignalPhase::PostReapCleanup) {
+            std::fs::write(root.join(format!("lease-go-{session_id}")), "").unwrap();
+        }
+        let argv = vec![
+            "omp".to_string(),
+            "-c".into(),
+            worker_phase_script(phase, sig).into(),
+        ];
+        let cwd = root.display().to_string();
+        let mut attempt = link
+            .spawn(&argv, &cwd, &[], &token, Some(&session_id), None)
+            .await
+            .unwrap();
+        let mut reader = BufReader::new(&mut attempt.stream);
+        let mut first = String::new();
+        reader.read_line(&mut first).await.unwrap();
+        let pid: u32 = first.trim().parse().unwrap();
+
+        match phase {
+            WorkerSignalPhase::BeforeReap | WorkerSignalPhase::DuringCloseWait => {
+                if matches!(phase, WorkerSignalPhase::DuringCloseWait) {
+                    reader.get_mut().shutdown().await.unwrap();
+                    let mut eof_line = String::new();
+                    reader.read_line(&mut eof_line).await.unwrap();
+                    assert_eq!(eof_line.trim(), "eof");
+                }
+                drop(reader);
+                verify_active_signal(link, &mut attempt, &token, pid, phase, sig).await;
+            }
+            WorkerSignalPhase::PostReapCleanup => {
+                drop(reader);
+                verify_post_reap_cleanup(link, root, &mut attempt, &token, &session_id, pid, sig)
+                    .await;
+            }
+            WorkerSignalPhase::AfterAck => {
+                let expected = AttemptState::Reaped {
+                    exit: attempt::Reaped::Code(0),
+                    lease: Lease::Free,
+                };
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(5), attempt.exit.wait())
+                        .await
+                        .unwrap(),
+                    expected
+                );
+                let err = link.signal(attempt.channel, sig).await.unwrap_err();
+                assert!(
+                    err.contains("no child of this hub on that channel"),
+                    "{err}"
+                );
+            }
+        }
+    }
+
+    /// More than a channel's credit and the hub's 64 KiB of buffer, so a hub that reads nothing
+    /// leaves the last bytes waiting for credit; little enough for the worker's buffers and a pipe
+    /// to hold the rest, so OMP still exits.
+    const FLOOD: usize = (1024 + 80) * 1024;
+
+    /// An OMP that writes [`FLOOD`] bytes and exits.
+    async fn flood(
+        link: &Arc<super::super::link::Link>,
+        root: &Path,
+        token: &str,
+    ) -> super::super::link::Spawned {
+        let argv = [
+            "omp".to_string(),
+            "-c".into(),
+            format!("head -c {FLOOD} /dev/zero"),
+        ];
+        let cwd = root.display().to_string();
+        link.spawn(&argv, &cwd, &[], token, None, None)
+            .await
+            .unwrap()
+    }
+
+    /// Waits until the end of attempt `token` is on record.
+    async fn recorded_end(root: &Path, token: &str) {
+        let path = root.join("attempts").join(format!("{token}.json"));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            if record["ended"].is_object() {
+                return;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{record}");
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    }
+
+    fn exited() -> AttemptState {
+        AttemptState::Reaped {
+            exit: attempt::Reaped::Code(0),
+            lease: Lease::Unknown,
+        }
+    }
+
+    /// While the last bytes wait for the hub's credit, the recorded attempt still counts as running
+    /// and its evidence cannot be forgotten; once acknowledged, the record answers. A hub that reads
+    /// gets every byte first.
+    #[tokio::test]
+    async fn an_attempt_is_kept_until_its_acknowledgement_is_queued() {
+        let root = crate::sys::fs::tests::scratch("worker-ack-order");
+        let (link, serving) = super::super::link::tests::served(&root);
+        for (idx, hub_reads) in [false, true, true, false].into_iter().enumerate() {
+            let token = format!("ack-{idx}");
+            let token = token.as_str();
+            let mut attempt = flood(&link, &root, token).await;
+            if hub_reads {
+                let mut output = Vec::new();
+                attempt.stream.read_to_end(&mut output).await.unwrap();
+                assert_eq!(output.len(), FLOOD, "{token}");
+            } else {
+                recorded_end(&root, token).await;
+                let state = link.attempts(&[token]).await.unwrap()[token].clone();
+                assert!(matches!(state, AttemptState::Running { .. }), "{state:?}");
+                let refused = link.forget_attempts(&[token]).await.unwrap_err();
+                assert!(refused.contains("still running"), "{refused}");
+            }
+            let ended = tokio::time::timeout(Duration::from_secs(10), attempt.exit.wait())
+                .await
+                .unwrap();
+            assert_eq!(ended, exited(), "{token}");
+            assert_eq!(link.attempts(&[token]).await.unwrap()[token], exited());
+            link.forget_attempts(&[token]).await.unwrap();
+        }
+        link.mux.close();
+        assert_eq!(serving.await.unwrap(), crate::cli::exit::OK);
+    }
+
+    /// A stream lost while the acknowledgement waits ends the wait and `serve` at once; the record
+    /// answers for the attempt on the next connection.
+    #[tokio::test]
+    async fn a_stream_lost_before_the_acknowledgement_leaves_the_recorded_end() {
+        let root = crate::sys::fs::tests::scratch("worker-ack-lost");
+        let (link, serving) = super::super::link::tests::served(&root);
+        let mut attempt = flood(&link, &root, "lost").await;
+        recorded_end(&root, "lost").await;
+        link.mux.close();
+        let code = tokio::time::timeout(Duration::from_secs(5), serving)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(code, crate::cli::exit::OK);
+        assert!(matches!(
+            attempt.exit.wait().await,
+            AttemptState::Unknown { .. }
+        ));
+        let (link, serving) = super::super::link::tests::served(&root);
+        assert_eq!(link.attempts(&["lost"]).await.unwrap()["lost"], exited());
+        link.mux.close();
+        assert_eq!(serving.await.unwrap(), crate::cli::exit::OK);
+    }
+
+    #[tokio::test]
+    async fn unix_worker_separates_channel_attempt_evidence_from_child_signal_authority() {
+        let root = crate::sys::fs::tests::scratch("worker-signal-lifetime");
+        std::fs::write(
+            root.join("session"),
+            "#!/bin/sh\nid=\"$4\"\ntouch \"lease-in-$id\"\n\
+             while [ ! -f \"lease-go-$id\" ]; do sleep 0.02; done\n\
+             printf '{\"held\":[],\"unknown\":[]}\\n'\n",
+        )
+        .unwrap();
+        let (link, serving) = super::super::link::tests::served(&root);
+        let phases = [
+            WorkerSignalPhase::BeforeReap,
+            WorkerSignalPhase::DuringCloseWait,
+            WorkerSignalPhase::PostReapCleanup,
+            WorkerSignalPhase::AfterAck,
+        ];
+        let mut idx = 0;
+        for reverse in [false, true] {
+            let mut cases = Vec::new();
+            for phase in phases {
+                for sig in ["TERM", "KILL"] {
+                    cases.push((phase, sig));
+                }
+            }
+            if reverse {
+                cases.reverse();
+            }
+            for (phase, sig) in cases {
+                run_worker_signal_case(&link, &root, idx, phase, sig).await;
+                idx += 1;
+            }
+        }
+        link.mux.close();
+        assert_eq!(serving.await.unwrap(), crate::cli::exit::OK);
     }
 }

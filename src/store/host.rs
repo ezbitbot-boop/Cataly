@@ -19,7 +19,7 @@ const RECEIPT_CAP: i64 = 512;
 /// row is gone) and no relay hand-off still reads it again. No-inbox receipts stay while their
 /// lane is fenced: they may include the uncertain steering request.
 const SETTLED_RECEIPT: &str = "(r.inbox_id IS NULL OR NOT EXISTS (SELECT 1 FROM inbox i \
-     WHERE i.id = r.inbox_id AND i.state <> 'delivered')) \
+     WHERE i.id = r.inbox_id AND i.created_ms = r.created_ms AND i.state <> 'delivered')) \
      AND NOT EXISTS (SELECT 1 FROM handoffs h WHERE h.target = r.target \
      AND h.request_id = r.request_id AND h.state = 'handed') \
      AND (r.inbox_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM lanes l \
@@ -148,6 +148,8 @@ pub(crate) enum Admitted {
     Mismatch,
     /// The stable identity is pending or was delivered within 30 days.
     Seen,
+    /// The work allocation disappeared between the Discord hand-off and inbox admission.
+    RouteLost,
 }
 
 /// One inbox row.
@@ -663,6 +665,21 @@ pub(super) fn admit(tx: &Transaction<'_>, a: &Admit, now: i64) -> rusqlite::Resu
                 Admitted::Mismatch
             });
         }
+        // A rollback can commit after the relay records the route but before it reaches
+        // this writer. Do not let an in-flight delivery recreate the retired input.
+        if a.owner
+            && a.target != crate::host::inbox::LEAD
+            && rid.starts_with("discord:")
+            && !tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM handoffs h JOIN lanes l ON l.key = h.target \
+                 WHERE h.target = ?1 AND h.request_id = ?2 AND h.state = 'handed' \
+                 AND (h.thread_owner_text IS NULL OR l.thread = 'discord:' || h.room))",
+                params![a.target, rid],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Ok(Admitted::RouteLost);
+        }
     }
     let workflow = workflow_target(&a.target);
     let target = if sender_workflow(&a.sender).is_some() {
@@ -773,7 +790,8 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
     tx.execute(
         &format!(
             "DELETE FROM receipts AS r WHERE created_ms < ?1 \
-             AND (inbox_id IS NULL OR inbox_id NOT IN (SELECT id FROM inbox)) AND {SETTLED_RECEIPT}"
+             AND NOT EXISTS (SELECT 1 FROM inbox i WHERE i.id = r.inbox_id \
+                             AND i.created_ms = r.created_ms) AND {SETTLED_RECEIPT}"
         ),
         [finished],
     )?;
@@ -787,11 +805,17 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
          AND NOT EXISTS (SELECT 1 FROM lead_bindings b WHERE b.handle = s.handle)",
         [now - ONCE_KEEP_MS],
     )?;
-    // Receipts go with their session record (HOST req. 60), unless still open.
+    // Work session handles have no row in sessions. Keep a confirmed thread receipt
+    // through normal retention, still subject to the per-session cap (HOST req. 59-60).
     tx.execute(
         &format!(
             "DELETE FROM receipts AS r WHERE r.session IS NOT NULL \
-             AND NOT EXISTS (SELECT 1 FROM sessions WHERE handle = r.session) AND {SETTLED_RECEIPT}"
+             AND NOT EXISTS (SELECT 1 FROM sessions WHERE handle = r.session) AND {SETTLED_RECEIPT} \
+             AND ((r.target, r.request_id) NOT IN (\
+                 SELECT target, request_id FROM handoffs \
+                 WHERE state = 'delivered' AND thread_owner_text IS NOT NULL) \
+             OR NOT EXISTS (SELECT 1 FROM inbox i WHERE i.id = r.inbox_id AND i.target = r.target \
+                            AND i.created_ms = r.created_ms AND i.state = 'delivered'))"
         ),
         [],
     )
@@ -1673,7 +1697,7 @@ mod receipt_cap {
                     target: "lead".into(),
                     request_id: rid(n),
                     digest: format!("d-{n}"),
-                    owed: None,
+                    words: None,
                 }
             });
             relay_all(&store, handed.collect()).await;

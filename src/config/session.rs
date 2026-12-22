@@ -212,6 +212,8 @@ pub(crate) struct LeadSettings {
     pub(crate) session_id: Option<String>,
     /// Owner-only file with the role instructions (`--append-system-prompt`).
     pub(crate) instructions: Option<PathBuf>,
+    /// More files `guidance.review` covers and `guidance.apply` may change (`hub::guidance`).
+    pub(crate) guidance_files: Vec<PathBuf>,
     /// Start the lead when the hub starts (default true).
     pub(crate) autostart: bool,
     /// Select the lead's private lexical worker-memory sink (default false).
@@ -562,6 +564,33 @@ fn idle_sleep(errors: &mut Vec<ConfigError>, l: &mut Section<'_>) -> Option<Idle
     Some(IdleSleep { after, with_work })
 }
 
+/// `[cataly] guidance_files`: at most this many.
+const GUIDANCE_FILES_MAX: usize = 16;
+
+/// `[cataly] guidance_files`: absolute paths, none named twice or already the instructions.
+fn guidance_files(
+    errors: &mut Vec<ConfigError>,
+    l: &mut Section<'_>,
+    instructions: Option<&PathBuf>,
+) -> Vec<PathBuf> {
+    const KEY: &str = "guidance_files";
+    let named = l.strings(errors, KEY).unwrap_or_default();
+    if named.len() > GUIDANCE_FILES_MAX {
+        errors.push(l.error(KEY, &format!("at most {GUIDANCE_FILES_MAX} files")));
+    }
+    let mut files = Vec::new();
+    for name in &named {
+        let Some(path) = absolute(errors, l, KEY, name) else {
+            continue;
+        };
+        if files.contains(&path) || instructions == Some(&path) {
+            errors.push(l.error(KEY, "names a file twice, or the instructions file"));
+        }
+        files.push(path);
+    }
+    files
+}
+
 /// `[cataly]`: `None` without a valid model.
 fn lead_section(
     errors: &mut Vec<ConfigError>,
@@ -590,6 +619,7 @@ fn lead_section(
     let instructions = l
         .string(errors, "instructions")
         .and_then(|v| absolute(errors, &l, "instructions", v));
+    let guidance_files = guidance_files(errors, &mut l, instructions.as_ref());
     let session_id = l
         .string(errors, "session_id")
         .filter(|v| !v.trim().is_empty())
@@ -617,6 +647,7 @@ fn lead_section(
         cwd,
         session_id,
         instructions,
+        guidance_files,
         autostart,
         worker_memory,
         idle_sleep,
@@ -819,6 +850,38 @@ mod tests {
         )
         .unwrap_err();
         assert!(errors.iter().any(|e| e.path == "lead.instructions"));
+    }
+
+    #[test]
+    fn guidance_files_are_absolute_and_named_once() {
+        let root = if cfg!(windows) { "C:" } else { "" };
+        let parse = |files: &[String]| {
+            let files: Vec<_> = files.iter().map(|f| format!("{f:?}")).collect();
+            crate::config::parse(&format!(
+                "[cataly]\nmodel = \"p/m\"\ninstructions = \"{root}/own.md\"\nguidance_files = [{}]\n",
+                files.join(", ")
+            ))
+        };
+        let names = |n: usize| (0..n).map(|i| format!("{root}/{i}.md")).collect::<Vec<_>>();
+        for n in [0, 1, 16] {
+            let kept = parse(&names(n)).unwrap().lead.unwrap().guidance_files;
+            assert_eq!(kept, names(n).iter().map(PathBuf::from).collect::<Vec<_>>());
+        }
+        let twice = [names(1), names(1)].concat();
+        for bad in [
+            names(17),
+            twice,
+            vec![format!("{root}/own.md")],
+            vec!["a.md".into()],
+        ] {
+            let errors = parse(&bad).unwrap_err();
+            assert!(
+                errors.iter().all(|e| e.path == "cataly.guidance_files"),
+                "{errors:?}"
+            );
+        }
+        let unset = crate::config::parse("[cataly]\nmodel = \"p/m\"\n").unwrap();
+        assert_eq!(unset.lead.unwrap().guidance_files, Vec::<PathBuf>::new());
     }
 
     #[test]

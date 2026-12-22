@@ -596,7 +596,7 @@ mod tests {
                 target: relay::SUPERKIT_TARGET.into(),
                 request_id: "control".into(),
                 digest: "digest".into(),
-                owed: None,
+                words: None,
             },
             11,
         );

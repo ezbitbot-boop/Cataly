@@ -9,6 +9,7 @@ pub(crate) mod bridge;
 mod category;
 pub(crate) mod decisions;
 pub(crate) mod dispatch;
+mod guidance;
 #[cfg(test)]
 mod maintenance_tests;
 mod memory;
@@ -96,6 +97,7 @@ pub(crate) struct Hub {
     streams: Arc<streams::Streams>,
     timers: Arc<timers::Timers>,
     decisions: Arc<decisions::Decisions>,
+    guidance: tokio::sync::Mutex<Vec<guidance::Proposal>>,
     phone: Arc<phone::Phone>,
     #[cfg(feature = "voice")]
     pub(crate) voice: Arc<voice::Voice<Hosted>>,
@@ -769,6 +771,7 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
         streams: Arc::clone(&streams),
         timers,
         decisions,
+        guidance: tokio::sync::Mutex::new(Vec::new()),
         phone: phone::Phone::new(&paths.state_dir),
         #[cfg(feature = "voice")]
         voice: relays.voice,

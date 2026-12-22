@@ -9,6 +9,7 @@
 #                               lease-stall delays the next check past its deadline; each
 #                               check consumes one line, then lease.json answers as usual
 #   omp config get modelRoles --json -> omp-data/model-roles.json; exit 1 when absent
+#   omp models --json        -> omp-data/models.json; exit 1 when absent
 #   rpc mode (--mode rpc-ui) -> exit 3 (no rpc-ui in this fake) unless omp-data/rpc exists; then a
 #                               minimal rpc-ui peer: the ready frame, every command answered with
 #                               success, get_state naming the session it created (--session-dir) or
@@ -675,6 +676,14 @@ config)
         cat "$dir/model-roles.json"
     else
         echo 'fake omp: no model roles' >&2
+        exit 1
+    fi
+    ;;
+models)
+    if [ "$*" = "models --json" ] && [ -f "$dir/models.json" ]; then
+        cat "$dir/models.json"
+    else
+        echo 'fake omp: catalog unavailable' >&2
         exit 1
     fi
     ;;

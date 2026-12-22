@@ -372,3 +372,205 @@ fn empty_workspace_reopen_preserves_a_stop_with_unconfirmed_exit() {
     assert_ne!(reopened["run_id"], before["run_id"]);
     assert!(hub.stop().success());
 }
+
+fn install_drop_on_eof_omp(worker: &WorkerBox, hub_id: &str) -> PathBuf {
+    let bin = worker.root.join("bin");
+    let ctl = bin.join("drop-ctl");
+    fs::create_dir_all(&ctl).unwrap();
+    fs::rename(bin.join("omp"), bin.join("omp-real")).unwrap();
+    let host_env = worker.data_file("");
+    let serve_lock = worker
+        .root
+        .join(format!("state/cataly/worker/{hub_id}/serve.lock"));
+    let script = format!(
+        "#!/bin/sh\n\
+         real=\"$(dirname \"$0\")/omp-real\"\n\
+         ctl=\"$(dirname \"$0\")/drop-ctl\"\n\
+         is_rpc=no\n\
+         for arg do\n\
+             [ \"$arg\" = \"rpc-ui\" ] && is_rpc=yes\n\
+         done\n\
+         if [ \"$is_rpc\" = \"yes\" ]; then\n\
+             \"$real\" \"$@\"\n\
+             status=$?\n\
+             if mv \"$ctl/arm\" \"$ctl/armed-$$\" 2>/dev/null; then\n\
+                 mv '{}' '{}.down'\n\
+                 echo \"$$\" >> \"$ctl/orphans\"\n\
+                 kill -KILL \"$(cat '{}')\"\n\
+                 while [ ! -f \"$ctl/release\" ]; do sleep 0.05; done\n\
+             fi\n\
+             exit \"$status\"\n\
+         fi\n\
+         exec \"$real\" \"$@\"\n",
+        host_env.display(),
+        host_env.display(),
+        serve_lock.display(),
+    );
+    let omp = bin.join("omp");
+    fs::write(&omp, script).unwrap();
+    fs::set_permissions(&omp, std::fs::Permissions::from_mode(0o700)).unwrap();
+    ctl
+}
+
+fn drop_during_close(hub: &TestHub, ctl: &Path, op: &str, request: &Value) {
+    fs::write(ctl.join("arm"), "").unwrap();
+    let why = hub.until(WAIT, || match lane(hub, op, request) {
+        Ok(done) => panic!("{op} unexpectedly succeeded without exit proof: {done}"),
+        Err(why) if why.contains("undelivered or the work session is busy") => None,
+        Err(why) => Some(why),
+    });
+    assert!(why.contains("writer's exit is unconfirmed"), "{why}");
+}
+
+fn wait_orphans_gone(hub: &TestHub, ctl: &Path) {
+    let orphans = fs::read_to_string(ctl.join("orphans")).unwrap_or_default();
+    for pid in orphans.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        hub.until(WAIT, || {
+            let alive = Command::new("kill")
+                .args(["-0", pid])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success();
+            (!alive).then_some(())
+        });
+    }
+}
+
+fn release_orphans_and_reconnect(hub: &TestHub, worker: &WorkerBox, ctl: &Path, name: &str) {
+    fs::write(ctl.join("release"), "").unwrap();
+    wait_orphans_gone(hub, ctl);
+    let env = worker.data_file("");
+    fs::rename(worker.data_file(".down"), env).unwrap();
+    let doctor = hub.cli(&["worker", "doctor", name]);
+    assert!(doctor.status.success(), "{doctor:?}");
+}
+
+fn assert_pending_close_holds_while_writer_runs(
+    hub: &TestHub,
+    worker: &WorkerBox,
+    running_session: &Value,
+) {
+    fs::rename(worker.data_file(".down"), worker.data_file("")).unwrap();
+    assert!(hub.cli(&["worker", "doctor", "box"]).status.success());
+    hub.until(WAIT, || {
+        (worker.tokens(running_session).len() >= 2).then_some(())
+    });
+    let running_back = running(hub, "box-running");
+    assert_eq!(record(hub, "box-closing")["state"], "closing");
+    let history_key = json!({ "key": "box-closing" });
+    let history_len = lane(hub, "history", &history_key)
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .len();
+    lane(
+        hub,
+        "send",
+        &json!({ "key": "box-running", "text": "nudge another sweep" }),
+    )
+    .unwrap();
+    hub.until(WAIT, || {
+        remote_text(&running_back)
+            .contains("nudge another sweep")
+            .then_some(())
+    });
+    assert_eq!(
+        lane(hub, "history", &history_key)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        history_len
+    );
+    assert_eq!(record(hub, "other-closing")["state"], "closing");
+}
+
+#[test]
+fn empty_workspace_pending_close_finishes_on_worker_reconnect_after_exit_proof() {
+    let mut hub = workspace_hub(None);
+    let worker = WorkerBox::new(&hub, "box", 22);
+    let other = WorkerBox::new(&hub, "other", 22);
+    let hub_id = enrol(&hub, &worker, "dev@box", &["--work", "3"]);
+    let other_hub_id = enrol(&hub, &other, "dev@other", &[]);
+    let box_ctl = install_drop_on_eof_omp(&worker, &hub_id);
+    let other_ctl = install_drop_on_eof_omp(&other, &other_hub_id);
+    start(&mut hub);
+
+    let mut other_open = open_input("other-closing");
+    other_open["worker"] = json!("other");
+    lane(&hub, "open", &other_open).unwrap();
+    let other_before = hub.until(WAIT, || {
+        let rec = record(&hub, "other-closing");
+        (rec["live"] == true && rec["state"] == "running").then_some(rec)
+    });
+    let other_sentinel = Path::new(other_before["cwd"].as_str().unwrap()).join("retain.txt");
+    fs::write(&other_sentinel, "keep other").unwrap();
+    fs::write(other_ctl.join("release"), "").unwrap();
+    drop_during_close(
+        &hub,
+        &other_ctl,
+        "close",
+        &json!({ "key": "other-closing", "note": "other done" }),
+    );
+    wait_orphans_gone(&hub, &other_ctl);
+
+    lane(&hub, "open", &open_input("box-running")).unwrap();
+    let running_before = running(&hub, "box-running");
+    lane(&hub, "open", &open_input("box-closing")).unwrap();
+    let closing_before = running(&hub, "box-closing");
+    let box_lanes = worker_lanes(&worker, &hub_id);
+    let closing_sentinel =
+        workspace_dir(&closing_before, &box_lanes, "box-closing").join("retain.txt");
+    fs::write(&closing_sentinel, "keep this").unwrap();
+
+    drop_during_close(
+        &hub,
+        &box_ctl,
+        "close",
+        &json!({ "key": "box-closing", "note": "done" }),
+    );
+    let stored_closing = stored_lane(&hub, "box-closing");
+    assert_eq!(stored_closing["state"], "closing", "{stored_closing}");
+    assert!(stored_closing["lost"].is_null(), "{stored_closing}");
+
+    assert_pending_close_holds_while_writer_runs(&hub, &worker, &running_before["session_id"]);
+
+    // Also leave a pending stop on box, then let both writers exit and reconnect box once.
+    lane(&hub, "open", &open_input("box-stopping")).unwrap();
+    let stopping_before = running(&hub, "box-stopping");
+    let stopping_sentinel =
+        workspace_dir(&stopping_before, &box_lanes, "box-stopping").join("retain.txt");
+    fs::write(&stopping_sentinel, "keep stopped").unwrap();
+    drop_during_close(
+        &hub,
+        &box_ctl,
+        "stop",
+        &json!({ "key": "box-stopping", "reason": "pause for review" }),
+    );
+    assert!(stored_lane(&hub, "box-stopping")["lost"].is_null());
+
+    release_orphans_and_reconnect(&hub, &worker, &box_ctl, "box");
+
+    let closed = hub.until(WAIT, || {
+        let rec = record(&hub, "box-closing");
+        (rec["state"] == "closed").then_some(rec)
+    });
+    assert_eq!(closed["outcome"], "completed", "{closed}");
+    let parked = hub.until(WAIT, || {
+        let rec = record(&hub, "box-stopping");
+        (rec["state"] == "closed").then_some(rec)
+    });
+    assert_eq!(parked["outcome"], "parked", "{parked}");
+    running(&hub, "box-running");
+    assert_eq!(worker.tokens(&closing_before["session_id"]).len(), 1);
+    assert_eq!(worker.tokens(&stopping_before["session_id"]).len(), 1);
+    assert_eq!(fs::read_to_string(&closing_sentinel).unwrap(), "keep this");
+    assert_eq!(
+        fs::read_to_string(&stopping_sentinel).unwrap(),
+        "keep stopped"
+    );
+    assert_eq!(record(&hub, "other-closing")["state"], "closing");
+    assert_eq!(fs::read_to_string(&other_sentinel).unwrap(), "keep other");
+    assert!(hub.stop().success());
+}

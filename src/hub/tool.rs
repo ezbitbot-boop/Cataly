@@ -59,7 +59,10 @@ const DESCRIPTION: &str = "Cataly's records and watches. op is one of: answer (m
     room?: discord:<room> where you asked it, if elsewhere; it must be watched by Discord intake): one message per decision, \
     the same key updates it; decision.close (key, message: original Discord owner message on the reply route after the latest ask): \
     deletes it only when the cited words settle it. [event decision.replied] is an activity hint, not an answer; the hub never closes one; \
-    digest (since?); inbox (your inbox, numbered as `cataly chat inbox` lists it), inbox.confirm (index: an \
+    digest (since?); guidance.review (the files of your standing guidance and how to review them; changes nothing); \
+    guidance.propose (message: his fresh “show guidance here” request, path and digest from guidance.review, edits: list of {old, new}): \
+    posts the numbered replacements and approval command to the owner; no file change. \
+    inbox (your inbox, numbered as `cataly chat inbox` lists it), inbox.confirm (index: an \
     entry in doubt; recorded delivered only when your session file shows its batch, never sent again from here); \
     relay.recover (room: <relay>:<room>, no message needed: releases a room held only for a hand-off in doubt or \
     a transcript that could not be searched, its messages left queued and none resent; any other hold stays for \
@@ -88,6 +91,8 @@ const DESCRIPTION: &str = "Cataly's records and watches. op is one of: answer (m
     decimal ID and model provider/id; honor explicit selectors and ask which if ambiguous. \
     persona.set (name?: a name his message says, text?: whole sentences or whole lines of personality copied word for word from his message, not a fragment; at least one; message), \
     avatar.set (message: his message with one JPEG, PNG or GIF image attached; you name no address), \
+    guidance.apply (message only: his later standalone “approve guidance ID 1,2” reply to a proposal; \
+    the hub takes the file and numbered edits from that reply, once), \
     worker.add (host, name?, host_key?, repo?, work?, tailscale?, message), omp.reset (message, reset?: \
     omit reset to list saved resets; for a spend explicitly requested by the owner use the same message \
     and a listed provider/numeric ID. Respect exclusions, ask only about ambiguous names and spend \
@@ -117,6 +122,8 @@ const DESCRIPTION: &str = "Cataly's records and watches. op is one of: answer (m
     work.stop (key, message: the owner's request, reason?), work.submit (key, evidence?), \
     work.close (key, note?, message?: close on owner's word despite unsent work or failing checks), \
     work.reopen (key, note?, message?: restart now even while live, keeping the session and work), \
+    for stop, close and reopen only, message may also cite the owner's own request delivered \
+    directly to that work session in its thread, never a category assignment or another session; \
     work.clean (key, message: the owner's word; removes a closed session's kept worktree when only ignored files \
     such as build caches remain, deleting them with it), \
     work.send (key, text, id?, steer?, workflow?), work.read (key, count?), work.answer (key, dialog, answer). \
@@ -152,6 +159,7 @@ pub(crate) fn definition(name: &str) -> Value {
         // Answers wait for the messenger to post (at most `relay::intake::ANSWER_WAIT`);
         // `avatar.set` and `omp.reset` wait past the hub's own deadlines.
         "op_timeout_ms": { "answer": ANSWER_TIMEOUT_MS, "hub.restart.result": ANSWER_TIMEOUT_MS,
+            "guidance.propose": ANSWER_TIMEOUT_MS,
             "avatar.set": super::avatar::BRIDGE_WAIT_MS, "omp.reset": super::owner::RESET_BRIDGE_WAIT_MS },
         // The op the bridge names when it stops waiting for a call.
         "result_op": CALL_RESULT,
@@ -291,6 +299,8 @@ pub(crate) async fn call(hub: &Arc<Hub>, input: &Value) -> Result<String, String
         "answer" => answer(hub, input, false).await,
         "hub.restart.result" => answer(hub, input, true).await,
         "digest" => digest(hub, input).await,
+        "guidance.review" => super::guidance::review(hub),
+        "guidance.propose" => Box::pin(super::guidance::propose(hub, input)).await,
         "category.list" => {
             let name = p::NAME.text(input);
             Box::pin(super::category::list(hub, name, p::MODEL.text(input))).await

@@ -26,7 +26,7 @@ use crate::jobs::ops::render::LeadState;
 use crate::log;
 pub(crate) use crate::relay::intake::Shared;
 use crate::relay::intake::{Stop, supervise};
-use crate::relay::pipeline::{Arrival, Pipeline, Step};
+use crate::relay::pipeline::{Arrival, HandoffSource, Pipeline, Step};
 use crate::relay::superkit::Command;
 use crate::relay::text::{self, Checks, DISCORD_LIMIT};
 use crate::relay::{Facts, Inbound, PartOutcome, Relay};
@@ -1877,10 +1877,18 @@ impl<T: Runtime> Intake<T> {
         let away = crate::jobs::duration_ms(self.settings().away);
         // A stop word is no return: it would wake Cataly with a digest right after stopping it.
         let stop_word = self.pipeline.core.stop_word(&inbound);
+        // A configured work session can claim any snowflake. Only Discord's watch
+        // scope can attest that it really names a thread, including a listed one.
+        let source =
+            if Snowflake::parse(&row.room).is_some_and(|c| self.watches_command_room(c, true)) {
+                HandoffSource::Thread
+            } else {
+                HandoffSource::Room
+            };
         let step = self
             .pipeline
             .core
-            .hand_off(row, &inbound, read_at, None)
+            .hand_off(row, &inbound, read_at, source)
             .await;
         if let Some(previous) = previous
             && !stop_word

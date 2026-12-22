@@ -510,7 +510,7 @@ async fn post(store: &Store, source: &str, to: &str, text: &str, confirm: bool) 
             target: crate::host::inbox::LEAD.into(),
             request_id: format!("discord:channel:{message}"),
             digest: "d".into(),
-            owed: None,
+            words: None,
         })
         .await
         .unwrap();

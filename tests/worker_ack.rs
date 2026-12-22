@@ -27,7 +27,9 @@ use support::{BIN, TestHub, path_without_omp, patience};
 
 const OPEN: u8 = 1;
 const DATA: u8 = 2;
+const CREDIT: u8 = 3;
 const EOF: u8 = 4;
+const CLOSE: u8 = 5;
 const PING: u8 = 6;
 const EXIT: u8 = 7;
 
@@ -354,6 +356,24 @@ impl Stream {
         serde_json::from_slice(&frame.payload).unwrap()
     }
 
+    /// Holds every frame that arrives within `span`.
+    fn collect(&mut self, span: Duration) {
+        let deadline = Instant::now() + span;
+        while let Ok(frame) = self
+            .frames
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            self.keep(frame);
+        }
+    }
+
+    /// Whether the exit acknowledgement on `channel` arrived and nobody took it yet.
+    fn holds_exit(&self, channel: u32) -> bool {
+        self.held
+            .iter()
+            .any(|f| f.channel == channel && f.kind == EXIT)
+    }
+
     /// Whether no further acknowledgement arrives on `channel` for `quiet`.
     fn no_more_exits(&mut self, channel: u32, quiet: Duration) -> bool {
         let deadline = Instant::now() + quiet;
@@ -665,6 +685,115 @@ fn each_attempt_is_acknowledged_once_with_its_exit() {
     );
     assert_eq!(states["never"]["state"], "unknown", "{states}");
     assert!(e.root().join("attempts/a1.json").exists());
+}
+
+/// An OMP that exits while a process it started keeps its stdout is acknowledged once, as the
+/// channel's last frame: its output and end come first, and what the survivor writes after the
+/// drain never follows the acknowledgement.
+#[test]
+fn the_acknowledgement_stays_last_while_a_survivor_holds_stdout() {
+    let e = Enrolled::new();
+    let written = e.worker.join("survivor-wrote");
+    std::fs::write(
+        e.worker.join("bin/omp"),
+        format!(
+            "#!/bin/sh\n(sleep 6; : > '{}'; echo late) 2>/dev/null &\necho early\nexit 0\n",
+            written.display()
+        ),
+    )
+    .unwrap();
+    let mut s = Stream::connect(&e);
+    let (channel, _) = s.spawn("c1", "rpc-ui", None);
+    assert_eq!(
+        s.exit_of(channel),
+        json!({ "attempt": "c1", "state": "reaped", "exit": { "code": 0 }, "lease": "unknown" })
+    );
+    let before: Vec<Frame> = s.held.extract_if(.., |f| f.channel == channel).collect();
+    let kinds: Vec<u8> = before.iter().map(|f| f.kind).collect();
+    let (last, data) = kinds.split_last().unwrap();
+    assert!(*last == EOF && data.iter().all(|k| *k == DATA), "{kinds:?}");
+    let text: Vec<u8> = before.iter().flat_map(|f| f.payload.clone()).collect();
+    assert_eq!(String::from_utf8_lossy(&text), "early\n");
+
+    // Input that meets the ended channel is answered by nothing either.
+    s.send(channel, DATA, b"late input\n");
+    let deadline = Instant::now() + wait();
+    while !written.exists() {
+        assert!(Instant::now() < deadline, "the survivor never wrote");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(s.no_more_exits(channel, Duration::from_secs(1)));
+    let after: Vec<u8> = s
+        .held
+        .iter()
+        .filter(|f| f.channel == channel)
+        .map(|f| f.kind)
+        .collect();
+    let ended = [DATA, CREDIT, EOF, CLOSE];
+    assert!(!after.iter().any(|k| ended.contains(k)), "{after:?}");
+}
+
+/// A survivor may hold the exited OMP's stdout, its stderr or both. The worker waits for them
+/// together, not in turn, so what a survivor writes 3 s after the exit reaches no channel. Attempts
+/// side by side, in either order, each end with their one acknowledgement.
+#[test]
+fn a_survivor_holding_both_outputs_gets_one_drain_after_the_exit() {
+    let e = Enrolled::new();
+    let written = e.worker.join("survivor-wrote");
+    std::fs::write(
+        e.worker.join("bin/omp"),
+        format!(
+            r#"#!/bin/sh
+late() {{ sleep 3; echo "$1" >> '{}'; echo late; echo late >&2; sleep 3; }}
+case "$2" in
+both) late "$2" & ;;
+stdout) late "$2" 2>/dev/null & ;;
+stderr) late "$2" >/dev/null & ;;
+esac
+echo early
+exit 0
+"#,
+            written.display()
+        ),
+    )
+    .unwrap();
+    let mut s = Stream::connect(&e);
+    let forward = ["both", "stdout", "stderr"];
+    let reverse = ["stderr", "stdout", "both"];
+    for (round, order) in [forward, reverse].into_iter().enumerate() {
+        let _ = std::fs::remove_file(&written);
+        let channels = order.map(|held| {
+            let (channel, _) = s.spawn(&format!("d{round}-{held}"), held, None);
+            (held, channel)
+        });
+        let deadline = Instant::now() + wait();
+        let all_wrote = || {
+            std::fs::read_to_string(&written).is_ok_and(|text| text.lines().count() == order.len())
+        };
+        while !(all_wrote() && channels.iter().all(|(_, c)| s.holds_exit(*c))) {
+            assert!(Instant::now() < deadline, "a survivor or exit is missing");
+            s.collect(Duration::from_millis(50));
+        }
+        for (_, channel) in channels {
+            s.send(channel, DATA, b"late input\n");
+        }
+        s.collect(Duration::from_secs(1));
+        for (held, channel) in channels {
+            let frames: Vec<Frame> = s.held.extract_if(.., |f| f.channel == channel).collect();
+            let kinds: Vec<u8> = frames.iter().map(|f| f.kind).collect();
+            assert!(kinds.ends_with(&[DATA, EOF, EXIT]), "{held}: {kinds:?}");
+            let (exit, output) = frames.split_last().unwrap();
+            let text: Vec<u8> = output.iter().flat_map(|f| f.payload.clone()).collect();
+            assert_eq!(String::from_utf8_lossy(&text), "early\n", "{held}");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&exit.payload).unwrap(),
+                json!({
+                    "attempt": format!("d{round}-{held}"), "state": "reaped",
+                    "exit": { "code": 0 }, "lease": "unknown"
+                })
+            );
+        }
+    }
 }
 
 /// A drop before the acknowledgement leaves the hub nothing but the token; the reconnected worker

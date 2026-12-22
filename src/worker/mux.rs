@@ -203,6 +203,9 @@ struct Shared {
     /// Where each accepted channel's exit acknowledgement goes, until it arrives or its receiver
     /// is dropped. Kept apart from the table: the acknowledgement may follow the channel's close.
     exits: Mutex<HashMap<u32, oneshot::Sender<Value>>>,
+    /// Each channel that may still queue frames: until both its pumps stopped or its exit
+    /// acknowledgement was queued. The receiver ends once the channel's own bytes are all queued.
+    sending: Mutex<HashMap<u32, watch::Receiver<()>>>,
 }
 
 impl Shared {
@@ -212,6 +215,29 @@ impl Shared {
 
     fn exits(&self) -> std::sync::MutexGuard<'_, HashMap<u32, oneshot::Sender<Value>>> {
         self.exits.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn sending(&self) -> std::sync::MutexGuard<'_, HashMap<u32, watch::Receiver<()>>> {
+        self.sending.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Queues a frame of channel `id`; `false` after a close, exit acknowledgement or stream end.
+    /// [`Mux::exit`] ends the channel under the same lock, so no pump frame follows it.
+    async fn queue(&self, id: u32, kind: Kind, payload: Vec<u8>) -> bool {
+        let Ok(slot) = self.out.reserve().await else {
+            return false;
+        };
+        let mut sending = self.sending();
+        let open = if kind == Kind::Close {
+            // A dropped bridge can still have a sender waiting for a queue slot.
+            sending.remove(&id).is_some()
+        } else {
+            sending.contains_key(&id)
+        };
+        if open {
+            slot.send(Frame::new(id, kind, payload));
+        }
+        open
     }
 
     /// Ends the stream: every channel sees its end, every waiter wakes, and no acknowledgement
@@ -268,9 +294,10 @@ impl Mux {
             closed: watch::channel(false).0,
             accept,
             exits: Mutex::new(HashMap::new()),
+            sending: Mutex::new(HashMap::new()),
         });
         let mux = Self { shared };
-        let control = mux.attach(CONTROL);
+        let control = mux.attach(CONTROL, false);
         crate::sys::spawn_detached(writer(write, out_rx, Arc::clone(&mux.shared), timing.ping));
         crate::sys::spawn_detached(reader(read, Arc::clone(&mux.shared), timing.silent));
         (mux, control, accept_rx)
@@ -283,7 +310,9 @@ impl Mux {
         }
         let id = self.shared.next.fetch_add(1, Ordering::Relaxed);
         let payload = serde_json::to_vec(header).map_err(|e| e.to_string())?;
-        let stream = self.attach(id);
+        // Only the worker's OMP output has a bounded drain in `finish` before its exit.
+        let drain_output = header.get("kind").and_then(Value::as_str) == Some("spawn");
+        let stream = self.attach(id, drain_output);
         self.shared
             .out
             .send(Frame::new(id, Kind::Open, payload))
@@ -292,17 +321,58 @@ impl Mux {
         Ok((id, stream))
     }
 
-    /// Sends the exit acknowledgement of channel `id`, the last frame of a spawned OMP's channel.
-    pub(crate) async fn exit(&self, id: u32, report: &Value) -> Result<(), String> {
+    /// Queues the exit acknowledgement of channel `id`, the last frame of a spawned OMP's channel:
+    /// what its pumps would still queue is dropped. `retire` runs only once the acknowledgement has
+    /// its place, and what it returns is held until the acknowledgement is queued, so nobody waiting
+    /// for that guard sees the channel retired before.
+    pub(crate) async fn exit<G>(
+        &self,
+        id: u32,
+        report: &Value,
+        retire: impl FnOnce() -> G,
+    ) -> Result<(), String> {
         let payload = serde_json::to_vec(report).map_err(|e| e.to_string())?;
         if id == CONTROL || payload.len() > MAX_PAYLOAD {
             return Err("not an acknowledgement this stream carries".into());
         }
-        self.shared
-            .out
-            .send(Frame::new(id, Kind::Exit, payload))
-            .await
-            .map_err(|_| "the worker stream is closed".to_string())
+        let slot = tokio::select! {
+            biased;
+            () = self.closed() => None,
+            slot = self.shared.out.reserve() => slot.ok(),
+        };
+        let slot = slot.ok_or("the worker stream is closed")?;
+        let _retired = retire();
+        self.shared.sending().remove(&id);
+        slot.send(Frame::new(id, Kind::Exit, payload));
+        self.shared.forget(id);
+        Ok(())
+    }
+
+    /// Waits until channel `id` queued its last frame, so an `exit` sent next follows its bytes and
+    /// its end. The caller shut its end of the channel down first. Bytes the other side gives no
+    /// credit for within `bound` are dropped and the channel closes instead; a closed stream ends
+    /// the wait, since nothing reaches the other side any more.
+    pub(crate) async fn finish(&self, id: u32, bound: Duration) {
+        let Some(mut sent) = self.shared.sending().get(&id).cloned() else {
+            return;
+        };
+        let finished = async {
+            if tokio::time::timeout(bound, sent.changed()).await.is_ok() {
+                return;
+            }
+            // Closed credit stops the sender at its next frame.
+            self.shared.forget(id);
+            let _ = sent.changed().await;
+            let _ = self
+                .shared
+                .out
+                .send(Frame::new(id, Kind::Close, Vec::new()))
+                .await;
+        };
+        tokio::select! {
+            () = finished => {}
+            () = self.closed() => {}
+        }
     }
 
     /// Whether the stream has ended.
@@ -327,7 +397,7 @@ impl Mux {
     }
 
     /// Registers channel `id` and starts its two pumps; returns the user's end.
-    fn attach(&self, id: u32) -> DuplexStream {
+    fn attach(&self, id: u32, drain_output: bool) -> DuplexStream {
         let (user, far) = tokio::io::duplex(CHUNK);
         let (far_read, far_write) = tokio::io::split(far);
         let (inbound, inbound_rx) = mpsc::unbounded_channel();
@@ -343,14 +413,25 @@ impl Mux {
         );
         // Each direction's end counts once; the second removes the channel.
         let ends = Arc::new(AtomicU8::new(0));
-        crate::sys::spawn_detached(deliver(
-            id,
-            inbound_rx,
-            far_write,
-            (Arc::clone(&self.shared), unread),
-            Arc::clone(&ends),
-        ));
-        crate::sys::spawn_detached(send(id, far_read, Arc::clone(&self.shared), credit, ends));
+        let (sent, sending) = watch::channel(());
+        self.shared.sending().insert(id, sending);
+        let shared = Arc::clone(&self.shared);
+        crate::sys::spawn_detached(async move {
+            let delivering = deliver(
+                id,
+                inbound_rx,
+                far_write,
+                (Arc::clone(&shared), unread),
+                Arc::clone(&ends),
+                drain_output,
+            );
+            let sending = async {
+                send(id, far_read, Arc::clone(&shared), credit, ends).await;
+                drop(sent);
+            };
+            tokio::join!(delivering, sending);
+            shared.sending().remove(&id);
+        });
         user
     }
 }
@@ -369,23 +450,26 @@ async fn deliver(
     mut far: tokio::io::WriteHalf<DuplexStream>,
     (shared, unread): (Arc<Shared>, Arc<AtomicU32>),
     ends: Arc<AtomicU8>,
+    drain_output: bool,
 ) {
     while let Some(item) = inbound.recv().await {
         match item {
             Inbound::Data(bytes) => {
                 let n = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
-                if far.write_all(&bytes).await.is_err() {
-                    // The user dropped its end: the other side stops sending.
-                    let _ = shared
-                        .out
-                        .send(Frame::new(id, Kind::Close, Vec::new()))
-                        .await;
+                if far.write_all(&bytes).await.is_err()
+                    && (!drain_output || ends.load(Ordering::Acquire) > 0)
+                {
+                    // A bridge must cancel even when its sender cannot get credit. Only discard
+                    // late input while a spawned OMP's final output can still drain.
+                    shared.queue(id, Kind::Close, Vec::new()).await;
                     shared.forget(id);
                     return;
                 }
                 unread.fetch_sub(n, Ordering::AcqRel);
-                let credit = Frame::new(id, Kind::Credit, n.to_be_bytes().to_vec());
-                if shared.out.send(credit).await.is_err() {
+                if !shared
+                    .queue(id, Kind::Credit, n.to_be_bytes().to_vec())
+                    .await
+                {
                     break;
                 }
             }
@@ -396,7 +480,7 @@ async fn deliver(
             }
         }
     }
-    // The channel was closed, or the stream ended: the user reads the end.
+    // The channel was closed or acknowledged, or the stream ended: the user reads the end.
     let _ = far.shutdown().await;
 }
 
@@ -412,7 +496,7 @@ async fn send(
     loop {
         let n = match far.read(&mut buf).await {
             Ok(0) | Err(_) => {
-                let _ = shared.out.send(Frame::new(id, Kind::Eof, Vec::new())).await;
+                shared.queue(id, Kind::Eof, Vec::new()).await;
                 ended(&shared, id, &ends);
                 return;
             }
@@ -422,17 +506,13 @@ async fn send(
             .acquire_many(u32::try_from(n).unwrap_or(u32::MAX))
             .await
         else {
-            // The channel or the stream is gone.
+            // The channel or the stream is gone, or the other side's OMP was reaped.
+            ended(&shared, id, &ends);
             return;
         };
         permits.forget();
         let data = buf.get(..n).unwrap_or_default().to_vec();
-        if shared
-            .out
-            .send(Frame::new(id, Kind::Data, data))
-            .await
-            .is_err()
-        {
+        if !shared.queue(id, Kind::Data, data).await {
             return;
         }
     }
@@ -510,7 +590,7 @@ async fn dispatch(shared: &Arc<Shared>, frame: Frame) -> bool {
             let mux = Mux {
                 shared: Arc::clone(shared),
             };
-            let stream = mux.attach(channel);
+            let stream = mux.attach(channel, false);
             let (exit_tx, exit) = oneshot::channel();
             {
                 // Channels whose user dropped the receiver (a bridge) never hold a slot for long.
@@ -578,6 +658,10 @@ async fn dispatch(shared: &Arc<Shared>, frame: Frame) -> bool {
             let Ok(report) = serde_json::from_slice::<Value>(&payload) else {
                 return false;
             };
+            // The reaped OMP reads nothing more and no credit follows: this side stops sending.
+            if let Some(chan) = shared.table().get(&channel) {
+                chan.credit.close();
+            }
             // One acknowledgement per channel: a repeat, or one for a channel this side never
             // accepted, finds no slot.
             if let Some(tx) = shared.exits().remove(&channel) {
@@ -739,13 +823,16 @@ mod tests {
         got.stream.read_to_string(&mut text).await.unwrap();
         drop(got.stream);
         assert_eq!(text, "last");
-        worker.exit(id, &json!({ "attempt": "a1" })).await.unwrap();
         worker
-            .exit(id, &json!({ "attempt": "again" }))
+            .exit(id, &json!({ "attempt": "a1" }), || ())
+            .await
+            .unwrap();
+        worker
+            .exit(id, &json!({ "attempt": "again" }), || ())
             .await
             .unwrap();
         assert_eq!(got.exit.await.unwrap(), json!({ "attempt": "a1" }));
-        assert!(worker.exit(CONTROL, &json!({})).await.is_err());
+        assert!(worker.exit(CONTROL, &json!({}), || ()).await.is_err());
         let (_, _second) = worker.open(&json!({ "kind": "spawn" })).await.unwrap();
         let pending = accepted.recv().await.unwrap();
         hub.close();
@@ -753,6 +840,317 @@ mod tests {
             pending.exit.await.is_err(),
             "no acknowledgement arrives after the end"
         );
+    }
+
+    /// The frames of channel `id` up to and including its first `last` frame.
+    async fn frames_until(peer: &mut DuplexStream, id: u32, last: Kind) -> Vec<Frame> {
+        let mut frames = Vec::new();
+        loop {
+            let frame = read_frame(peer).await.unwrap().unwrap();
+            if frame.channel != id {
+                continue;
+            }
+            let done = frame.kind == last;
+            frames.push(frame);
+            if done {
+                return frames;
+            }
+        }
+    }
+
+    /// The frames of channel `id` up to and including its exit acknowledgement.
+    async fn frames_until_exit(peer: &mut DuplexStream, id: u32) -> Vec<Frame> {
+        frames_until(peer, id, Kind::Exit).await
+    }
+
+    fn kinds(frames: &[Frame]) -> Vec<Kind> {
+        frames.iter().map(|f| f.kind).collect()
+    }
+
+    /// The other side sends `count` full data frames on channel `id`, then a control byte whose
+    /// credit shows that all of them were dispatched. Returns what channel `id` sent until then.
+    async fn send_data(peer: &mut DuplexStream, id: u32, count: usize) -> Vec<Frame> {
+        let mut bytes = Vec::new();
+        for _ in 0..count {
+            encode(&Frame::new(id, Kind::Data, vec![9; CHUNK]), &mut bytes).unwrap();
+        }
+        encode(&Frame::new(CONTROL, Kind::Data, vec![1]), &mut bytes).unwrap();
+        peer.write_all(&bytes).await.unwrap();
+        let mut frames = Vec::new();
+        loop {
+            let frame = read_frame(peer).await.unwrap().unwrap();
+            if frame.channel == CONTROL && frame.kind == Kind::Credit {
+                return frames;
+            }
+            if frame.channel == id {
+                frames.push(frame);
+            }
+        }
+    }
+
+    /// What channel `id` still sends until the stream is quiet.
+    async fn late_kinds(peer: &mut DuplexStream, id: u32) -> Vec<Kind> {
+        let mut late = Vec::new();
+        while let Ok(frame) =
+            tokio::time::timeout(Duration::from_millis(300), read_frame(peer)).await
+        {
+            let frame = frame.unwrap().unwrap();
+            if frame.channel == id {
+                late.push(frame.kind);
+            }
+        }
+        late
+    }
+
+    /// When the other side's bytes for a channel meet the end of its OMP.
+    #[derive(Clone, Copy, Debug)]
+    enum LateInput {
+        /// They arrive after the end of output: the refusal goes out before the acknowledgement.
+        BeforeExit,
+        /// They arrive after the acknowledgement: they are ignored.
+        AfterExit,
+        /// They wait on a user that takes them only after the acknowledgement.
+        Buffered,
+    }
+
+    /// Input that arrives late never puts a close or a credit after the acknowledgement, and the
+    /// stream goes on.
+    #[tokio::test]
+    async fn late_input_puts_no_frame_after_the_acknowledgement() {
+        let (a, mut peer) = tokio::io::duplex(4 * 1024 * 1024);
+        let (read, write) = tokio::io::split(a);
+        let (mux, _control, _) = Mux::start(read, write, Timing::STANDARD);
+        let mut cases = vec![
+            LateInput::BeforeExit,
+            LateInput::AfterExit,
+            LateInput::Buffered,
+        ];
+        cases.extend(cases.clone().into_iter().rev());
+        tokio::time::timeout(Duration::from_secs(20), async {
+            for case in cases {
+                let (id, mut opened) = mux.open(&json!({ "kind": "spawn" })).await.unwrap();
+                opened.write_all(b"last").await.unwrap();
+                opened.shutdown().await.unwrap();
+                let user = matches!(case, LateInput::Buffered).then_some(opened);
+                let output = frames_until(&mut peer, id, Kind::Eof).await;
+                assert_eq!(
+                    kinds(&output),
+                    [Kind::Open, Kind::Data, Kind::Eof],
+                    "{case:?}"
+                );
+                let mut before = match case {
+                    LateInput::BeforeExit => kinds(&send_data(&mut peer, id, 1).await),
+                    LateInput::AfterExit => Vec::new(),
+                    LateInput::Buffered => kinds(&send_data(&mut peer, id, 2).await),
+                };
+                mux.finish(id, Duration::from_secs(60)).await;
+                mux.exit(id, &json!({ "attempt": "a1" }), || ())
+                    .await
+                    .unwrap();
+                before.extend(kinds(&frames_until_exit(&mut peer, id).await));
+                assert_eq!(before.pop(), Some(Kind::Exit), "{case:?}");
+                assert!(
+                    before.len() <= 1
+                        && before
+                            .iter()
+                            .all(|k| [Kind::Close, Kind::Credit].contains(k)),
+                    "{case:?}: {before:?}"
+                );
+                if let Some(mut user) = user {
+                    let mut taken = Vec::new();
+                    user.read_to_end(&mut taken).await.unwrap();
+                    assert!(taken.len() >= CHUNK, "{case:?}: {}", taken.len());
+                }
+                let mut late = kinds(&send_data(&mut peer, id, 1).await);
+                late.extend(late_kinds(&mut peer, id).await);
+                assert!(late.is_empty(), "{case:?}: {late:?}");
+                assert!(!mux.is_closed(), "{case:?}");
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Neither end of a bridge has an OMP drain deadline. Once delivery fails, it must cancel
+    /// the peer without waiting for more outbound credit or granting credit for dropped input.
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_bridge_closes_even_when_out_of_credit() {
+        for accepting in [false, true] {
+            let (a, mut peer) = tokio::io::duplex(2 * CREDIT as usize);
+            let (read, write) = tokio::io::split(a);
+            let (mux, _control, mut accepted) = Mux::start(read, write, Timing::STANDARD);
+            let header = json!({ "kind": "bridge" });
+            let (id, mut stream) = if accepting {
+                let mut bytes = Vec::new();
+                let open = Frame::new(1, Kind::Open, serde_json::to_vec(&header).unwrap());
+                encode(&open, &mut bytes).unwrap();
+                peer.write_all(&bytes).await.unwrap();
+                let got = accepted.recv().await.unwrap();
+                (got.channel, got.stream)
+            } else {
+                let opened = mux.open(&header).await.unwrap();
+                let frame = read_frame(&mut peer).await.unwrap().unwrap();
+                assert_eq!(frame.kind, Kind::Open);
+                opened
+            };
+            stream
+                .write_all(&vec![7; CREDIT as usize + CHUNK])
+                .await
+                .unwrap();
+            drop(stream);
+            let mut sent = 0;
+            while sent < CREDIT as usize {
+                let frame = read_frame(&mut peer).await.unwrap().unwrap();
+                assert_eq!((frame.channel, frame.kind), (id, Kind::Data));
+                sent += frame.payload.len();
+            }
+            assert_eq!(sent, CREDIT as usize);
+            let mut bytes = Vec::new();
+            encode(&Frame::new(id, Kind::Data, vec![1]), &mut bytes).unwrap();
+            peer.write_all(&bytes).await.unwrap();
+            assert_eq!(
+                read_frame(&mut peer).await.unwrap().unwrap(),
+                Frame::new(id, Kind::Close, Vec::new())
+            );
+            assert_eq!(send_data(&mut peer, id, 1).await, Vec::<Frame>::new());
+            assert!(!mux.is_closed());
+        }
+    }
+
+    /// Input that meets a user which left while its last bytes wait for credit does not cut them
+    /// off: they follow once credit comes back.
+    #[tokio::test]
+    async fn late_input_does_not_cut_off_output_waiting_for_credit() {
+        let (a, mut peer) = tokio::io::duplex(4 * 1024 * 1024);
+        let (read, write) = tokio::io::split(a);
+        let (mux, _control, _) = Mux::start(read, write, Timing::STANDARD);
+        let total = CREDIT as usize + CHUNK;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (id, mut opened) = mux.open(&json!({ "kind": "spawn" })).await.unwrap();
+            opened.write_all(&vec![7; total]).await.unwrap();
+            drop(opened);
+            let mut frames = send_data(&mut peer, id, 1).await;
+            let more = u32::try_from(CHUNK).unwrap().to_be_bytes().to_vec();
+            let mut bytes = Vec::new();
+            encode(&Frame::new(id, Kind::Credit, more), &mut bytes).unwrap();
+            peer.write_all(&bytes).await.unwrap();
+            frames.extend(frames_until(&mut peer, id, Kind::Eof).await);
+            assert!(!kinds(&frames).contains(&Kind::Close));
+            let sent: usize = frames
+                .iter()
+                .filter(|f| f.kind == Kind::Data)
+                .map(|f| f.payload.len())
+                .sum();
+            assert_eq!(sent, total);
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A hub user still writing when its OMP ended waits for credit that no longer comes: the
+    /// acknowledgement ends that wait.
+    #[tokio::test]
+    async fn the_acknowledgement_ends_a_writer_waiting_for_credit() {
+        let ((worker, _wc), (_hub, _hc), mut accepted) = pair(Timing::STANDARD);
+        let (id, mut opened) = worker.open(&json!({ "kind": "spawn" })).await.unwrap();
+        let got = accepted.recv().await.unwrap();
+        let mut stream = got.stream;
+        let input = vec![7; 2 * CREDIT as usize];
+        let writer = tokio::spawn(async move { stream.write_all(&input).await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!writer.is_finished(), "the writer waits for credit");
+        opened.shutdown().await.unwrap();
+        worker.finish(id, Duration::from_secs(60)).await;
+        let report = json!({ "attempt": "a1" });
+        worker.exit(id, &report, || ()).await.unwrap();
+        assert_eq!(got.exit.await.unwrap(), report);
+        let written = tokio::time::timeout(Duration::from_secs(5), writer)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(written.is_err());
+        drop(opened);
+    }
+
+    /// While the stream takes no frame, an acknowledgement waits for its place and retires nothing;
+    /// the stream's end ends that wait.
+    #[tokio::test]
+    async fn an_acknowledgement_without_room_ends_with_the_stream() {
+        let (a, _peer) = tokio::io::duplex(16);
+        let (read, write) = tokio::io::split(a);
+        let (mux, _control, _) = Mux::start(read, write, Timing::STANDARD);
+        let none = json!({});
+        let bound = Duration::from_millis(100);
+        while tokio::time::timeout(bound, mux.open(&none)).await.is_ok() {}
+        let mut retired = false;
+        {
+            let mut exit = std::pin::pin!(mux.exit(1, &none, || retired = true));
+            assert!(tokio::time::timeout(bound, exit.as_mut()).await.is_err());
+            mux.close();
+            assert!(
+                tokio::time::timeout(Duration::from_secs(5), exit)
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
+        }
+        assert!(!retired);
+    }
+
+    /// After `finish`, the acknowledgement follows the channel's last bytes and its end. A peer
+    /// that returns no credit holds it only for the bound, and the channel closes before the
+    /// acknowledgement; a closed stream ends the wait at once.
+    #[tokio::test]
+    async fn finish_puts_the_acknowledgement_after_the_channel_end_within_a_bound() {
+        let (a, mut peer) = tokio::io::duplex(4 * 1024 * 1024);
+        let (read, write) = tokio::io::split(a);
+        let (mux, _control, _) = Mux::start(read, write, Timing::STANDARD);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (id, mut opened) = mux.open(&json!({})).await.unwrap();
+            opened.write_all(b"last").await.unwrap();
+            opened.shutdown().await.unwrap();
+            mux.finish(id, Duration::from_secs(60)).await;
+            mux.exit(id, &json!({ "attempt": "a1" }), || ())
+                .await
+                .unwrap();
+            let frames = frames_until_exit(&mut peer, id).await;
+            let kinds: Vec<Kind> = frames.iter().map(|f| f.kind).collect();
+            assert_eq!(kinds, [Kind::Open, Kind::Data, Kind::Eof, Kind::Exit]);
+            assert_eq!(frames[1].payload, b"last");
+
+            let (starved, mut opened) = mux.open(&json!({})).await.unwrap();
+            opened
+                .write_all(&vec![7; CREDIT as usize + CHUNK])
+                .await
+                .unwrap();
+            drop(opened);
+            let before_finish = std::time::Instant::now();
+            mux.finish(starved, Duration::from_millis(300)).await;
+            assert!(before_finish.elapsed() >= Duration::from_millis(300));
+            mux.exit(starved, &json!({ "attempt": "a2" }), || ())
+                .await
+                .unwrap();
+            let frames = frames_until_exit(&mut peer, starved).await;
+            let data: Vec<&Frame> = frames.iter().filter(|f| f.kind == Kind::Data).collect();
+            let mut expected = vec![Kind::Open];
+            expected.extend(std::iter::repeat_n(Kind::Data, data.len()));
+            expected.extend([Kind::Close, Kind::Exit]);
+            let kinds: Vec<Kind> = frames.iter().map(|f| f.kind).collect();
+            assert_eq!(kinds, expected);
+            let sent: usize = data.iter().map(|f| f.payload.len()).sum();
+            assert!(sent > 0 && sent <= CREDIT as usize, "{sent}");
+
+            let (held, mut opened) = mux.open(&json!({})).await.unwrap();
+            opened
+                .write_all(&vec![7; CREDIT as usize + CHUNK])
+                .await
+                .unwrap();
+            drop(opened);
+            mux.close();
+            mux.finish(held, Duration::from_secs(60)).await;
+        })
+        .await
+        .unwrap();
     }
 
     /// A reader that takes nothing holds the sender at 1 MiB on that channel, while another

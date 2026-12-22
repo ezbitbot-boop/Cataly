@@ -609,6 +609,22 @@ impl<R: Runtime> Lanes<R> {
         Ok(())
     }
 
+    /// Once the lane retains the proof across retries, release the worker update hold.
+    /// The journal outlives the close, so this must succeed before the close can finish.
+    fn record_close_exit(&self, rec: &Record, intent: &Intent) -> Result<(), String> {
+        if rec.empty_workspace.is_some()
+            && let (Some(worker), Some(handle)) = (&rec.worker, &rec.handle)
+        {
+            crate::host::lead::ownership::record_worker_exit(
+                &self.env.state_dir,
+                handle,
+                worker,
+                intent.quiescence,
+            )?;
+        }
+        Ok(())
+    }
+
     /// The close steps after the intent, each recorded; a crash resumes from the step reached
     /// (LANE req. 51, 58-62).
     pub(super) async fn finish_close(
@@ -639,6 +655,7 @@ impl<R: Runtime> Lanes<R> {
             rec.intent = Some(intent.clone());
             rev = self.save(&rec, Some(rev), None).await?;
         }
+        self.record_close_exit(&rec, &intent)?;
         if intent.step == "gone" {
             let spend = self.read_spend(&rec);
             intent.receipt.push(match &spend {

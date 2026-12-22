@@ -37,6 +37,11 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
+    /// The underlying file, independent of its spelling or which link led to it.
+    pub(crate) fn file_id(&self) -> Option<(u64, u64)> {
+        self.identity.map(|(volume, file, ..)| (volume, file))
+    }
+
     pub(crate) fn digest(&self) -> String {
         self.bytes
             .as_deref()
@@ -59,6 +64,11 @@ fn size_error(path: &Path, limit: u64) -> String {
     } else {
         format!("{} is larger than {limit} bytes", path.display())
     }
+}
+
+/// Whether a result fits the bound its file was read under.
+pub(crate) fn check_fits(path: &Path, before: &Snapshot, bytes: &[u8]) -> Result<(), String> {
+    check_size(path, bytes, before.limit)
 }
 
 fn check_size(path: &Path, bytes: &[u8], limit: u64) -> Result<(), String> {

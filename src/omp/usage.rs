@@ -646,6 +646,15 @@ pub(crate) async fn chat_models(omp: &Path) -> Vec<String> {
     parse_chat_models(&bytes)
 }
 
+/// Whether OMP's catalog is readable and lacks `selector`. A literal ID wins over an effort
+/// suffix. An empty catalog proves nothing, so the selector is still allowed.
+pub(crate) fn unlisted(models: &[String], selector: &str) -> bool {
+    let listed = |name: &str| models.iter().any(|m| m == name);
+    !models.is_empty()
+        && !listed(selector)
+        && !crate::config::session::thinking_suffix(selector).is_some_and(|(base, _)| listed(base))
+}
+
 fn parse_chat_models(bytes: &[u8]) -> Vec<String> {
     let Ok(catalog) = serde_json::from_slice::<Value>(bytes) else {
         return Vec::new();
@@ -1270,6 +1279,18 @@ pub(crate) mod tests {
         );
         assert_eq!(parse_chat_models(br#"{"models":[]}"#), Vec::<String>::new());
         assert_eq!(parse_chat_models(b"invalid"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn only_a_readable_catalog_rejects_a_missing_model() {
+        let models = ["a/one".to_string(), "a/two:high".to_string()];
+        for listed in ["a/one", "a/one:high", "a/two:high"] {
+            assert!(!unlisted(&models, listed), "{listed}");
+        }
+        for missing in ["a/three", "b/one", "a/two", "a/two:low", "a/one:unknown"] {
+            assert!(unlisted(&models, missing), "{missing}");
+        }
+        assert!(!unlisted(&[], "a/three"));
     }
 
     #[test]
