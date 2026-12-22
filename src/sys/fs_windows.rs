@@ -4,7 +4,7 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -20,7 +20,7 @@ use windows_permissions::wrappers::{
 };
 use windows_permissions::{LocalBox, SecurityDescriptor, Sid};
 
-use super::FsError;
+use super::{FsError, Publication};
 
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -641,34 +641,6 @@ pub(crate) fn open_append_private(path: &Path) -> Result<File, FsError> {
     private_result(path, opened())
 }
 
-/// Overwrites an existing validated file in place, or creates a protected file with `bytes`.
-/// Unlike [`super::write_atomic`], this avoids `MoveFileExW` so an open handle to a log file
-/// does not cause `ERROR_ACCESS_DENIED`.
-pub(crate) fn overwrite_private(path: &Path, bytes: &[u8]) -> Result<(), FsError> {
-    let written = || {
-        let path = local_path(path)?;
-        let _parents = pin_directories(parent_path(&path)?, false)?;
-        let open = || file_options().read(true).write(true).open(&path);
-        let mut file = match open() {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let canonical = canonical_leaf(&path)?;
-                match cigar_windows_ipc::create_owner_only_credential_file(&canonical) {
-                    Ok(created) => drop(created),
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                    Err(e) => return Err(e),
-                }
-                open()?
-            }
-            result => result?,
-        };
-        check_file(&file)?;
-        file.set_len(0)?;
-        file.write_all(bytes)?;
-        file.sync_all()
-    };
-    private_result(path, written())
-}
-
 pub(super) fn publication_path(
     path: &Path,
     replace: bool,
@@ -689,11 +661,13 @@ pub(super) fn publication_path(
     private_result(path, prepare())
 }
 
-pub(super) fn publish_move(src: &Path, dst: &Path, replace: bool) -> io::Result<()> {
-    if replace {
-        atomicwrites::replace_atomic(src, dst)
-    } else {
-        atomicwrites::move_atomic(src, dst)
+pub(super) fn publish_move(src: &Path, dst: &Path, mode: Publication) -> io::Result<()> {
+    match mode {
+        Publication::Create => atomicwrites::move_atomic(src, dst),
+        Publication::Replace => atomicwrites::replace_atomic(src, dst),
+        // Unlike MoveFileEx alone, Rust's rename retries access denied with FileRenameInfoEx
+        // and POSIX replacement semantics. The staged file is already private and synced.
+        Publication::Log => fs::rename(src, dst),
     }
 }
 
@@ -947,17 +921,35 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn windows_overwrite_private_succeeds_while_handle_is_open() {
-        let root = scratch("win-overwrite-open");
+    fn windows_new_log_keeps_the_previous_reader_and_writer_together() {
+        use std::io::{Read as _, Write as _};
+
+        use super::super::{read_private, start_private_log};
+
+        let root = scratch("win-log-open");
         let path = root.join("update.log");
-        overwrite_private(&path, b"first\n").unwrap();
-        let held = OpenOptions::new().append(true).open(&path).unwrap();
-        overwrite_private(&path, b"second\n").unwrap();
-        drop(held);
-        assert_eq!(
-            super::super::read_private(&path, 64).unwrap().unwrap(),
-            b"second\n"
-        );
+        start_private_log(&path, b"first\n").unwrap();
+        let mut reader = File::open(&path).unwrap();
+        let mut writer = open_append_private(&path).unwrap();
+        start_private_log(&path, b"second\n").unwrap();
+        writer.write_all(b"first result\n").unwrap();
+        let mut old = String::new();
+        reader.read_to_string(&mut old).unwrap();
+        assert_eq!(old, "first\nfirst result\n");
+        assert_eq!(read_private(&path, 64).unwrap().unwrap(), b"second\n");
+    }
+
+    #[test]
+    fn windows_new_log_refuses_a_non_private_destination_without_losing_it() {
+        let root = scratch("win-log-permissions");
+        let path = root.join("update.log");
+        super::super::start_private_log(&path, b"first\n").unwrap();
+        grant_world_read(&path);
+        assert!(matches!(
+            super::super::start_private_log(&path, b"second\n"),
+            Err(FsError::NotPrivate { .. })
+        ));
+        assert_eq!(fs::read(&path).unwrap(), b"first\n");
+        assert_eq!(fs::read_dir(&*root).unwrap().count(), 1);
     }
 }
-

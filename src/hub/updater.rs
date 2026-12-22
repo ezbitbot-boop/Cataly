@@ -171,7 +171,7 @@ async fn run(head: &str, log: &Path, service: bool, tag: Option<&str>) -> Ended 
         Ok(exe) => exe,
         Err(e) => return Ended::NotStarted(e),
     };
-    if let Err(e) = crate::sys::fs::overwrite_private(log, head.as_bytes()) {
+    if let Err(e) = crate::sys::fs::start_private_log(log, head.as_bytes()) {
         return Ended::NotStarted(e.to_string());
     }
     let env = update_env(|k| std::env::var_os(k));
@@ -426,4 +426,3 @@ mod tests {
         assert_eq!(last_line(&log), "held: lane a is working");
     }
 }
-
