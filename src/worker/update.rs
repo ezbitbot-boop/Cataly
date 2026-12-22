@@ -135,7 +135,7 @@ impl Workers {
     ) -> watch::Receiver<Pass> {
         let (tx, rx) = watch::channel(Pass::default());
         let workers = Arc::clone(self);
-        tokio::spawn(async move {
+        crate::sys::spawn_detached(async move {
             for name in names {
                 let update = workers.update(&name, &tag).await;
                 tx.send_modify(|p| p.results.push((name, update)));
@@ -160,7 +160,7 @@ impl Workers {
                 let (tx, rx) = watch::channel(None);
                 updating.insert(name.to_string(), rx.clone());
                 let (workers, name, tag) = (Arc::clone(self), name.to_string(), tag.to_string());
-                tokio::spawn(async move {
+                crate::sys::spawn_detached(async move {
                     let outcome = workers.update_once(&name, &tag, &tx).await;
                     crate::log::info(
                         "worker update",

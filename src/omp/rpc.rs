@@ -370,7 +370,7 @@ impl Rpc {
         let physical = frames.physical;
         let pending: Pending = Arc::default();
         let dropped_events = Arc::new(AtomicU64::new(0));
-        let reader = tokio::spawn(read_loop(
+        let reader = crate::sys::spawn(read_loop(
             frames,
             Arc::clone(&pending),
             events,

@@ -372,7 +372,17 @@ pub(crate) async fn call(
     base: &Base,
     req: &Request<'_>,
     policy: Policy,
-    mut observe: impl FnMut(&Response),
+    mut observe: impl FnMut(&Response) + Send,
+) -> Outcome {
+    send_with_retries(base, req, policy, &mut observe).await
+}
+
+// Keep one retry state machine for all observers, including Discord's rate-limit tracker.
+async fn send_with_retries(
+    base: &Base,
+    req: &Request<'_>,
+    policy: Policy,
+    observe: &mut (dyn FnMut(&Response) + Send),
 ) -> Outcome {
     let started = Instant::now();
     let mut backoff = Backoff::new(Duration::from_secs(1), Duration::MAX);
@@ -516,10 +526,10 @@ pub(crate) async fn download(url: &str, cap: usize) -> Result<Vec<u8>, String> {
 pub(crate) async fn download_from(
     url: &str,
     cap: usize,
-    allowed: impl Fn(&Base) -> bool,
+    allowed: impl Fn(&Base) -> bool + Sync,
 ) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
-    download_into(url, cap, allowed, &mut |chunk| {
+    download_into(url, cap, &allowed, &mut |chunk| {
         bytes.extend_from_slice(chunk);
         Ok(())
     })
@@ -534,7 +544,7 @@ type ChunkSink<'a> = dyn FnMut(&[u8]) -> Result<(), String> + Send + 'a;
 pub(crate) async fn download_into(
     url: &str,
     cap: usize,
-    allowed: impl Fn(&Base) -> bool,
+    allowed: &(dyn Fn(&Base) -> bool + Sync),
     sink: &mut ChunkSink<'_>,
 ) -> Result<(), String> {
     let mut url = url.to_string();
@@ -1004,7 +1014,7 @@ pub(crate) mod tests {
         .await;
         let url = format!("http://{}/large", asset.authority());
         let mut saved = Vec::new();
-        let result = download_into(&url, 2, Base::is_loopback, &mut |chunk| {
+        let result = download_into(&url, 2, &Base::is_loopback, &mut |chunk| {
             saved.extend_from_slice(chunk);
             Ok(())
         })

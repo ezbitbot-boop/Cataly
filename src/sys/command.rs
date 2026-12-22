@@ -178,8 +178,8 @@ pub(crate) fn spawn(spec: &Spec<'_>) -> Result<Running, CommandError> {
         pid,
         deadline: Instant::now() + spec.timeout,
         kill_grace: spec.kill_grace,
-        stdout: tokio::spawn(pump(stdout, out_sink)),
-        stderr: tokio::spawn(pump(stderr, err_sink)),
+        stdout: crate::sys::spawn(pump(stdout, out_sink)),
+        stderr: crate::sys::spawn(pump(stderr, err_sink)),
         child,
     })
 }
@@ -493,7 +493,7 @@ pub(crate) fn attach(
     Ok(Attached {
         stdin,
         stdout,
-        stderr: tokio::spawn(pump(stderr, sink)),
+        stderr: crate::sys::spawn(pump(stderr, sink)),
         child,
         #[cfg(windows)]
         job,

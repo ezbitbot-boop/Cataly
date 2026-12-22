@@ -192,7 +192,7 @@ impl Live {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .watch();
-        let task = tokio::spawn(async move {
+        let task = crate::sys::spawn(async move {
             loop {
                 tokio::select! {
                     r = changes.changed() => if r.is_err() { break },

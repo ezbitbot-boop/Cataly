@@ -44,11 +44,24 @@ pub(crate) mod fault {
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Share Tokio's task machinery across detached jobs. Box once per task, not per poll.
-/// Tasks whose caller joins or aborts them keep their own handle instead.
+/// Share Tokio's task machinery across futures with the same output. Box once per task,
+/// not per poll. A `JoinSet` takes this future directly so it still owns cancellation.
+pub(crate) fn boxed_task<T: 'static>(
+    task: impl Future<Output = T> + Send + 'static,
+) -> futures_util::future::BoxFuture<'static, T> {
+    Box::pin(task)
+}
+
+/// Keep the original join and abort handle for a background task.
+pub(crate) fn spawn<T: Send + 'static>(
+    task: impl Future<Output = T> + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    tokio::spawn(boxed_task(task))
+}
+
+/// Only for jobs that nobody joins or aborts.
 pub(crate) fn spawn_detached(task: impl Future<Output = ()> + Send + 'static) {
-    let task: futures_util::future::BoxFuture<'static, ()> = Box::pin(task);
-    tokio::spawn(task);
+    drop(spawn(task));
 }
 
 /// The one decision class every error carries (DESIGN 9.5).

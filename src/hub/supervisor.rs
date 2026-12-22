@@ -91,7 +91,7 @@ impl Supervisor {
         // An async block capturing a future and awaiting it reserves space for
         // both the capture and the suspended future in every long-lived task.
         let factory: Factory = Box::new(move || Box::pin(factory().map_err(|e| e.to_string())));
-        tokio::spawn(supervise(Arc::clone(&self.0), name, factory));
+        crate::sys::spawn_detached(supervise(Arc::clone(&self.0), name, factory));
     }
 }
 

@@ -102,7 +102,7 @@ pub(super) async fn install(
     }
     tokio::time::timeout(
         Duration::from_secs(600),
-        http::download_into(url, cap, github, &mut |chunk| {
+        http::download_into(url, cap, &github, &mut |chunk| {
             stage.write(chunk)?;
             if show && let Some(percent) = transfer.advance(chunk.len(), cap) {
                 progress(&format!("omp-download {percent}"))?;

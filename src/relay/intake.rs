@@ -445,7 +445,7 @@ impl<R: Relay, T: Runtime> Round<R, T> {
                 return Stop::Again;
             }
             let (halt, halted) = watch::channel(false);
-            (current.clone(), halt, tokio::spawn(source(halted)))
+            (current.clone(), halt, crate::sys::spawn(source(halted)))
         };
         drop(started);
         let _notices = self.pipeline.promise_notices();

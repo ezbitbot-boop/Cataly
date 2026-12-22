@@ -951,7 +951,7 @@ impl<T: Runtime> Intake<T> {
             let me = Arc::clone(&self);
             let stop = shutdown.clone();
             AbortOnDrop(
-                tokio::spawn(async move {
+                crate::sys::spawn(async move {
                     let end = gateway.run(&me, stop).await;
                     let _ = fatal_tx.send(end);
                 }),

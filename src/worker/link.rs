@@ -1705,7 +1705,7 @@ impl Workers {
             return None;
         }
         let queued = Queued(Arc::clone(self), name);
-        Some(tokio::spawn(async move {
+        Some(crate::sys::spawn(async move {
             let workers = &queued.0;
             let _turn = workers.turn.lock().await;
             workers.check(&queued.1).await;

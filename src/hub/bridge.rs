@@ -455,7 +455,7 @@ pub(crate) async fn serve<R, W>(
             port.is_some(),
         );
     }
-    let writer_task = tokio::spawn(pump(writer, rx));
+    let writer_task = crate::sys::spawn(pump(writer, rx));
     loop {
         let line = match tokio::time::timeout(SILENT, read_line(reader)).await {
             Ok(Line::Text(line)) => line,

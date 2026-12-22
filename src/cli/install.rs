@@ -132,7 +132,11 @@ pub(super) fn block_on<T>(work: impl Future<Output = T>) -> T {
         .enable_all()
         .build()
     {
-        Ok(rt) => rt.block_on(work),
+        Ok(rt) => {
+            // Share the runtime driver by result type without allocating the command future.
+            let work: std::pin::Pin<&mut dyn Future<Output = T>> = std::pin::pin!(work);
+            rt.block_on(work)
+        }
         Err(e) => {
             out::error_line(&format!("cataly: no runtime: {e}"));
             std::process::exit(i32::from(exit::INTERNAL));

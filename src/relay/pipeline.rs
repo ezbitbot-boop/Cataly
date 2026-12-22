@@ -565,7 +565,9 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
     pub(crate) fn promise_notices(&self) -> tokio::task::JoinSet<()> {
         let mut task = tokio::task::JoinSet::new();
         let core = Arc::clone(&self.core);
-        task.spawn(async move { core.promise_notices().await });
+        task.spawn(crate::sys::boxed_task(async move {
+            core.promise_notices().await;
+        }));
         task
     }
 }

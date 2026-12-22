@@ -428,7 +428,7 @@ where
     let (mux, control, _accepted) = Mux::start(read, write, timing);
     let bridge = listener.map(|listener| {
         let mux = mux.clone();
-        tokio::spawn(async move { bridges(mux, || accept_bridge(&listener)).await })
+        crate::sys::spawn(async move { bridges(mux, || accept_bridge(&listener)).await })
     });
     let (mut requests, replies) = dispatch(&worker, &workspace, &mux, control, stop).await;
     mux.close();
@@ -465,7 +465,7 @@ async fn dispatch(
 ) -> (JoinSet<()>, tokio::task::JoinHandle<()>) {
     let (read, mut write) = tokio::io::split(control);
     let (tx, mut rx) = mpsc::channel::<Response>(64);
-    let replies = tokio::spawn(async move {
+    let replies = crate::sys::spawn(async move {
         while let Some(reply) = rx.recv().await {
             let line = reply.to_line();
             if write.write_all(line.as_bytes()).await.is_err() {
@@ -734,9 +734,9 @@ where
         let Ok((_, mut channel)) = opened else {
             break;
         };
-        connections.spawn(async move {
+        connections.spawn(crate::sys::boxed_task(async move {
             let _ = tokio::io::copy_bidirectional(&mut stream, &mut channel).await;
-        });
+        }));
     }
     connections.shutdown().await;
 }
@@ -1256,7 +1256,7 @@ async fn spawn(
         }
     };
     let (mut from_hub, mut to_hub) = tokio::io::split(stream);
-    let input = tokio::spawn(async move {
+    let input = crate::sys::spawn(async move {
         let _ = tokio::io::copy(&mut from_hub, &mut stdin).await;
     });
     #[cfg(unix)]
@@ -1276,7 +1276,7 @@ async fn spawn(
     );
     // A process that left its stdout to a survivor ends this copy only when told to.
     let (stop_output, output_stopped) = tokio::sync::oneshot::channel::<()>();
-    let output = tokio::spawn(async move {
+    let output = crate::sys::spawn(async move {
         tokio::select! {
             _ = tokio::io::copy(&mut stdout, &mut to_hub) => {}
             _ = output_stopped => {}

@@ -165,7 +165,7 @@ async fn connect(plan: &Plan, token: &str, log: &std::path::Path) -> Result<(Str
             let (tx, arrivals) = mpsc::channel(1);
             if let Some(incoming) = &plan.incoming {
                 // An answered incoming call: its media URL is already known.
-                let relay = tokio::spawn(koreaaitel::answer(
+                let relay = crate::sys::spawn(koreaaitel::answer(
                     kat.base().clone(),
                     incoming.media_url.clone(),
                     tx,
@@ -181,7 +181,8 @@ async fn connect(plan: &Plan, token: &str, log: &std::path::Path) -> Result<(Str
             let sid = kat
                 .create(&plan.to, &plan.from, plan.ring.as_secs(), &plan.id)
                 .await?;
-            let relay = tokio::spawn(koreaaitel::relay(agent, events, sid.clone(), tx, !resident));
+            let relay =
+                crate::sys::spawn(koreaaitel::relay(agent, events, sid.clone(), tx, !resident));
             Ok((sid, Way::KoreaAiTel { arrivals, relay }))
         }
     }

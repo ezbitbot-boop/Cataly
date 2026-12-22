@@ -52,7 +52,7 @@ pub(crate) async fn bind(token: String) -> Result<Listener, String> {
         .port();
     let (tx, streams) = mpsc::channel(1);
     let claimed = Arc::new(AtomicBool::new(false));
-    let task = tokio::spawn(async move {
+    let task = crate::sys::spawn(async move {
         let token = Arc::new(token);
         loop {
             let Ok((conn, _)) = tcp.accept().await else {

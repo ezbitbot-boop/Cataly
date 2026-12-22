@@ -1399,7 +1399,9 @@ impl<T: Runtime> Intake<T> {
         let me = Arc::clone(self);
         let id = dialog.to_string();
         let timer =
-            tokio::spawn(async move { me.recommended_after(&id, message, index, quiet).await });
+            crate::sys::spawn(
+                async move { me.recommended_after(&id, message, index, quiet).await },
+            );
         self.cards.timer(dialog, timer);
     }
 
