@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- On Windows, an update asked for in chat no longer fails with "Access is denied" on
+  `update.log` when an earlier update left that log behind.
+
 ## 0.2.32 (2026-12-21)
 
 - `cataly status` and `cataly health` now distinguish a connected Discord Gateway from

@@ -171,8 +171,8 @@ async fn run(head: &str, log: &Path, service: bool, tag: Option<&str>) -> Ended 
         Ok(exe) => exe,
         Err(e) => return Ended::NotStarted(e),
     };
-    if let Err(e) = crate::sys::fs::write_atomic(log, head.as_bytes()) {
-        return Ended::NotStarted(e.to_string());
+    if let Err(e) = start_log(log, head) {
+        return Ended::NotStarted(e);
     }
     let env = update_env(|k| std::env::var_os(k));
     let ended = if service {
@@ -184,6 +184,19 @@ async fn run(head: &str, log: &Path, service: bool, tag: Option<&str>) -> Ended 
         Ok(code) => Ended::KeptRunning(code, last_line(log)),
         Err(e) => e,
     }
+}
+
+/// Starts a new log with `head`. The hub may still hold the previous one open to read its outcome
+/// (`jobs::update`), and Windows refuses to replace an open file: removing it first frees the
+/// name, while that handle keeps reading the old log.
+fn start_log(log: &Path, head: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    if let Err(e) = std::fs::remove_file(log)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(format!("{}: {e}", log.display()));
+    }
+    crate::sys::fs::write_atomic(log, head.as_bytes()).map_err(|e| e.to_string())
 }
 
 /// The environment the update runs with, read through `var`: the hub's pass-through lists, and
@@ -413,6 +426,21 @@ mod tests {
             None,
         );
         assert!(!argv.iter().any(|a| a.contains(RELEASE_KEY_ENV)));
+    }
+
+    /// The hub keeps the previous update's log open; the next update still gets a new one.
+    #[test]
+    fn a_new_log_starts_while_the_previous_one_is_open() {
+        use std::io::Read as _;
+        let dir = crate::sys::fs::tests::scratch("update-log-open");
+        let log = dir.join("update.log");
+        start_log(&log, "first\n").unwrap();
+        let mut held = std::fs::File::open(&log).unwrap();
+        start_log(&log, "second\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "second\n");
+        let mut previous = String::new();
+        held.read_to_string(&mut previous).unwrap();
+        assert_eq!(previous, "first\n");
     }
 
     #[test]
