@@ -76,7 +76,7 @@ pub(crate) async fn run(
     let started = Instant::now();
     // Keep the old log open: a new owner request replaces it atomically and reports its own
     // outcome. The old updater may still append its final result after this hub starts.
-    let mut outcome_log = std::fs::File::open(&jobs.ctx().update_log).ok();
+    let mut outcome_log = previous_log(&jobs.ctx().update_log);
     let mut memory = load(&jobs).await?;
     // Only this task records release attempts. Keep just its deadline between polls, not
     // the notice memory: post_outcome can change that even with release checks disabled.
@@ -221,6 +221,17 @@ fn check_wait(config: &Config, elapsed: Duration, next: i64, now: i64) -> Durati
     let start = config.update.first_after.saturating_sub(elapsed);
     let day = Duration::from_millis(u64::try_from(next.saturating_sub(now)).unwrap_or(0));
     start.max(day).min(LOOK)
+}
+
+/// Only a checked log can supply an owner notice or disable retries of an automatic update.
+fn previous_log(path: &std::path::Path) -> Option<std::fs::File> {
+    match crate::sys::fs::private_reader(path) {
+        Ok(opened) => opened.map(|(file, _)| file),
+        Err(e) => {
+            log::warn("previous update log not read", &[("error", &e)]);
+            None
+        }
+    }
 }
 
 /// Send the old updater's failure through the existing post-update route and notice memory.
@@ -1187,6 +1198,49 @@ mod tests {
         assert!(!manual_only(&memory, &release("v100.0.0").version));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn an_untrusted_log_cannot_supply_a_rollback_notice() {
+        let dir = crate::sys::fs::tests::scratch("update-untrusted-log");
+        let other = dir.join("other");
+        crate::sys::fs::write_atomic(&other, b"cataly: switched back: unrelated\n").unwrap();
+        let path = dir.join("update.log");
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        assert!(previous_log(&path).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_late_rollback_stays_with_its_update_when_the_owner_starts_another() {
+        use crate::sys::fs::{open_append_private, start_private_log};
+        use std::io::Write as _;
+
+        let (ctx, _stop, _dir) =
+            crate::jobs::tests::ctx_with("[update]\ncheck = false\n", "update-overlap");
+        let jobs = crate::jobs::tests::jobs_of(&ctx);
+        let path = &ctx.update_log;
+        let head = format!("{AUTO_HEAD}99.0.0: cataly update --tag v99.0.0\n");
+        start_private_log(path, head.as_bytes()).unwrap();
+        let mut writer = open_append_private(path).unwrap();
+        let mut old = previous_log(path);
+        post_outcome(&jobs, &mut old).await.unwrap();
+
+        let next = b"update started on the owner's message discord:7/8: update cataly\n";
+        start_private_log(path, next).unwrap();
+        writer
+            .write_all(b"cataly: switched back: failed\n")
+            .unwrap();
+        post_outcome(&jobs, &mut old).await.unwrap();
+        let events = ctx.store.read(|r| r.events_after(0, 10)).await.unwrap();
+        let [event] = events.as_slice() else {
+            panic!("expected one result: {events:?}");
+        };
+        assert_eq!(event.kind, "update.auto");
+        assert!(event.text.contains("99.0.0"), "{}", event.text);
+        let memory = load(&jobs).await.unwrap();
+        assert!(manual_only(&memory, &release("v99.0.0").version));
+        assert_eq!(std::fs::read(path).unwrap(), next);
+    }
+
     /// A switch-back after an `auto` update is told as that update, not as an owner's request.
     #[test]
     fn an_auto_updates_switch_back_is_told_as_the_auto_update() {
@@ -1239,8 +1293,9 @@ mod tests {
                 format!("update started on the owner's message {message}: update cataly\n");
             let ending =
                 format!("cataly: {outcome}: the replacement did not start; check the service\n");
-            std::fs::write(log, format!("{header}{}\n", "진행".repeat(20_000))).unwrap();
-            let mut writer = std::fs::OpenOptions::new().append(true).open(log).unwrap();
+            let text = format!("{header}{}\n", "진행".repeat(20_000));
+            crate::sys::fs::start_private_log(log, text.as_bytes()).unwrap();
+            let mut writer = crate::sys::fs::open_append_private(log).unwrap();
             let mut appended = !late;
             if appended {
                 writer.write_all(ending.as_bytes()).unwrap();
