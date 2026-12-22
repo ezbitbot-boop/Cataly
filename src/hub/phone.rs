@@ -17,6 +17,7 @@ use tokio::sync::watch;
 
 use super::Hub;
 use crate::config::Config;
+use crate::config::file::{PublishError, Snapshot};
 use crate::config::phone::Carrier;
 use crate::config::phone::{PhoneSettings, Tier, Window, e164};
 use crate::jobs::event::{Emit, EventKind, Severity};
@@ -69,6 +70,9 @@ struct State {
 pub(crate) struct Phone {
     dir: PathBuf,
     state: Mutex<State>,
+    /// One `phone.setup` at a time, from its plan through its reload, so each plans on what the
+    /// one before it saved.
+    setup_turn: tokio::sync::Mutex<()>,
 }
 
 /// What the hours allow now.
@@ -510,6 +514,7 @@ impl Phone {
                 pending,
                 ..State::default()
             }),
+            setup_turn: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -1055,17 +1060,24 @@ async fn twilio_checks(s: &PhoneSettings, file: &std::path::Path) -> Vec<String>
     out
 }
 
-/// Writes one owner-only secret file.
-fn write_secret(path: &std::path::Path, text: &str) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        crate::sys::fs::ensure_private_dir(dir).map_err(|e| e.to_string())?;
-    }
-    let written = if path.exists() {
-        crate::sys::fs::write_atomic(path, text.as_bytes())
-    } else {
-        crate::sys::fs::create_atomic(path, text.as_bytes())
-    };
-    written.map_err(|e| format!("{}: {e}", path.display()))
+/// Limit shared with `relay::intake::read_secret`.
+const SECRET_MAX: u64 = 64 * 1024;
+
+struct SecretWrite {
+    label: &'static str,
+    path: PathBuf,
+    before: Snapshot,
+    bytes: Vec<u8>,
+    secret: String,
+}
+
+struct SetupPlan {
+    secrets: Vec<SecretWrite>,
+    reported_keys: Vec<&'static str>,
+    changed_keys: Vec<&'static str>,
+    config_before: Snapshot,
+    config_text: String,
+    config_changed: bool,
 }
 
 /// The windows of one hours list, checked.
@@ -1079,20 +1091,158 @@ fn windows(name: &str, lines: &[String]) -> Result<String, String> {
     Ok(crate::config::file::string_list(&checked))
 }
 
-/// `phone.setup`: on the owner's word, saves what he gave and reports what is still missing.
-#[allow(clippy::too_many_lines)]
-async fn setup(hub: &Hub, input: &Value) -> Result<String, String> {
-    let word = super::owner::word(&hub.store, input).await?;
+struct SetupKeys {
+    entries: Vec<(&'static str, String)>,
+    explicit_enabled: Option<bool>,
+}
+
+fn setup_keys(input: &Value) -> Result<SetupKeys, String> {
     let given_zone = given_zone(input)?;
-    let config = hub.config();
-    let s = &config.phone.settings;
-    let file = hub.paths.config_file.clone();
-    let mut saved = Vec::new();
-    // Keys first, into their owner-only files; their values never reach the config or a reply.
+    let mut entries = Vec::new();
+    if let Some(provider) = p::PROVIDER.text(input) {
+        let provider = carrier_provider(provider)?;
+        entries.push(("provider", crate::config::file::toml_string(provider)));
+    }
+    for (param, key) in [(&p::TO, "to"), (&p::FROM, "from")] {
+        if let Some(n) = param.text(input) {
+            let n = normalized_number(n);
+            if !e164(&n) {
+                return Err(format!(
+                    "{key}: expected an E.164 number such as +15555550100 (country code first)"
+                ));
+            }
+            entries.push((key, crate::config::file::toml_string(&n)));
+        }
+    }
+    for (param, key) in [
+        (&p::CALL_HOURS, "call_hours"),
+        (&p::AVOID_HOURS, "avoid_hours"),
+        (&p::NEVER_HOURS, "never_hours"),
+    ] {
+        if param.raw(input).is_some() {
+            entries.push((key, windows(key, &param.list(input))?));
+        }
+    }
+    for (param, key) in [(&p::CALL_FOR, "call_for"), (&p::SKIP_FOR, "skip_for")] {
+        if param.raw(input).is_some() {
+            entries.push((key, crate::config::file::string_list(&param.list(input))));
+        }
+    }
+    if let Some(z) = given_zone {
+        jiff::tz::TimeZone::get(z).map_err(|_| format!("zone: {z} is not an IANA time zone"))?;
+        entries.push(("zone", crate::config::file::toml_string(z)));
+    }
+    if let Some(d) = p::ESCALATE_AFTER.text(input) {
+        crate::config::parse_duration(d)
+            .filter(|d| *d <= Duration::from_hours(24))
+            .ok_or("escalate_after: a duration such as 30m, 1h or 0s (at once), at most 24h")?;
+        entries.push(("escalate_after", crate::config::file::toml_string(d)));
+    }
+    if p::INBOUND.raw(input).is_some() {
+        let on = if p::INBOUND.flag(input) {
+            "true"
+        } else {
+            "false"
+        };
+        entries.push(("inbound", on.to_string()));
+    }
+    let explicit_enabled = p::ENABLED.raw(input).map(|_| p::ENABLED.flag(input));
+    Ok(SetupKeys {
+        entries,
+        explicit_enabled,
+    })
+}
+
+struct StagedSecret {
+    label: &'static str,
+    path: PathBuf,
+    before: Snapshot,
+    file_text: String,
+    secret: String,
+}
+
+fn open_secret(probe: &Config, field: &str, path: &std::path::Path) -> Result<Snapshot, String> {
+    if probe.phone.refused.iter().any(|e| e.path == field) {
+        return Err(crate::config::describe(&probe.phone.refused));
+    }
+    crate::config::file::snapshot_bounded(path, SECRET_MAX)
+}
+
+/// Where a write to `path` lands, so two spellings of one file compare equal. A part that does not
+/// exist yet stays as written: setup creates it as a real folder, so a `..` after it leads back.
+fn destination(path: &std::path::Path) -> PathBuf {
+    use std::path::Component;
+
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        if part == Component::ParentDir {
+            out.pop();
+            continue;
+        }
+        out.push(part);
+        if !matches!(part, Component::Prefix(_))
+            && let Ok(real) = std::fs::canonicalize(&out)
+        {
+            out = real;
+        }
+    }
+    out
+}
+
+/// Plans one key file, unless its write would land on the config or on another key's configured
+/// file, whether or not this setup gives that key or its carrier is the chosen one.
+fn push_secret(
+    file: &std::path::Path,
+    ps: &PhoneSettings,
+    secrets: &mut Vec<SecretWrite>,
+    staged: StagedSecret,
+) -> Result<(), String> {
+    let target = destination(&staged.path);
+    let key_files = [
+        ("Twilio key", ps.twilio_path(file)),
+        ("한국AI통신 key", ps.koreaaitel_path(file)),
+        ("OpenAI key", ps.key_path(file)),
+    ];
+    if destination(file) == target
+        || key_files
+            .iter()
+            .any(|(label, path)| *label != staged.label && destination(path) == target)
+    {
+        return Err(format!(
+            "{} is configured for more than one phone file",
+            staged.path.display()
+        ));
+    }
+    let bytes = staged.file_text.into_bytes();
+    staged.before.check_size(&staged.path, &bytes)?;
+    secrets.push(SecretWrite {
+        label: staged.label,
+        path: staged.path,
+        before: staged.before,
+        bytes,
+        secret: staged.secret,
+    });
+    Ok(())
+}
+
+fn plan_secrets(
+    file: &std::path::Path,
+    input: &Value,
+    openai_key: Option<&str>,
+    probe: &Config,
+) -> Result<Vec<SecretWrite>, String> {
+    let ps = &probe.phone.settings;
+    let mut secrets = Vec::new();
     let sid = p::ACCOUNT_SID.text(input);
     let token = p::AUTH_TOKEN.text(input);
     if sid.is_some() || token.is_some() {
-        let old = twilio::Credentials::read(&s.twilio_path(&file)).ok();
+        let path = ps.twilio_path(file);
+        let before = open_secret(probe, "phone.twilio_file", &path)?;
+        let old = before
+            .bytes
+            .is_some()
+            .then(|| twilio::Credentials::read(&path).ok())
+            .flatten();
         let sid = sid
             .or(old.as_ref().map(|c| c.account_sid.as_str()))
             .ok_or("account_sid is needed with auth_token (Twilio console, Account Info)")?;
@@ -1103,104 +1253,321 @@ async fn setup(hub: &Hub, input: &Value) -> Result<String, String> {
                 e
             }
         })?;
-        write_secret(&s.twilio_path(&file), &creds.file_text())?;
-        saved.push("Twilio key");
+        let staged = StagedSecret {
+            label: "Twilio key",
+            path,
+            before,
+            file_text: creds.file_text(),
+            secret: token.unwrap_or_default().to_string(),
+        };
+        push_secret(file, ps, &mut secrets, staged)?;
     }
     let kat_id = p::ACCOUNT_ID.text(input);
     let kat_key = p::API_KEY.text(input);
     if kat_id.is_some() || kat_key.is_some() {
-        let old = koreaaitel::Credentials::read(&s.koreaaitel_path(&file)).ok();
+        let path = ps.koreaaitel_path(file);
+        let before = open_secret(probe, "phone.koreaaitel_file", &path)?;
+        let old = before
+            .bytes
+            .is_some()
+            .then(|| koreaaitel::Credentials::read(&path).ok())
+            .flatten();
         let id = kat_id
             .or(old.as_ref().map(|c| c.account_id.as_str()))
             .ok_or("account_id is needed with api_key (한국AI통신 console, Developer, API keys)")?;
         let key = kat_key
             .ok_or("api_key is needed with account_id (한국AI통신 console, Developer, API keys)")?;
         let creds = koreaaitel::Credentials::new(id, key)?;
-        write_secret(&s.koreaaitel_path(&file), &creds.file_text())?;
-        saved.push("한국AI통신 key");
+        let staged = StagedSecret {
+            label: "한국AI통신 key",
+            path,
+            before,
+            file_text: creds.file_text(),
+            secret: key.to_string(),
+        };
+        push_secret(file, ps, &mut secrets, staged)?;
     }
-    if let Some(key) = p::OPENAI_KEY.text(input) {
-        if !key.starts_with("sk-") || key.contains(char::is_whitespace) {
+    if let Some(key) = openai_key {
+        let path = ps.key_path(file);
+        let before = open_secret(probe, "phone.key_file", &path)?;
+        let staged = StagedSecret {
+            label: "OpenAI key",
+            path,
+            before,
+            file_text: format!("{key}\n"),
+            secret: key.to_string(),
+        };
+        push_secret(file, ps, &mut secrets, staged)?;
+    }
+    Ok(secrets)
+}
+
+fn parse_candidate(text: &str) -> Result<Config, String> {
+    crate::config::parse(text).map_err(|e| {
+        format!(
+            "the result would not be a valid config: {}",
+            crate::config::describe(&e)
+        )
+    })
+}
+
+/// The config's refusals of fields this setup gave (`provider` answers for `inbound` too, whose
+/// check needs both), so a value the config only refuses never reaches a file. Refusals of
+/// fields left as they were, such as one still missing, stay for the status report.
+fn refused_given(probe: &Config, given: &[&str]) -> Result<(), String> {
+    let caused: Vec<String> = probe
+        .phone
+        .refused
+        .iter()
+        .filter(|e| {
+            let field = e.path.strip_prefix("phone.").unwrap_or(&e.path);
+            let field = field.split('[').next().unwrap_or(field);
+            given.contains(&field) || (field == "inbound" && given.contains(&"provider"))
+        })
+        .map(ToString::to_string)
+        .collect();
+    if caused.is_empty() {
+        Ok(())
+    } else {
+        Err(caused.join("; "))
+    }
+}
+
+/// Whether `key`, given or read from its file, has the shape of an `OpenAI` API key.
+fn is_openai_key(key: &str) -> bool {
+    key.starts_with("sk-") && !key.contains(char::is_whitespace)
+}
+
+/// Validates every credential, setting, target TOML and size bound before anything is written.
+fn plan_setup(file: &std::path::Path, input: &Value) -> Result<SetupPlan, String> {
+    let openai_key = match p::OPENAI_KEY.text(input) {
+        Some(key) if !is_openai_key(key) => {
             return Err("openai_key: expected an OpenAI API key (sk-…)".into());
         }
-        write_secret(&s.key_path(&file), &format!("{key}\n"))?;
-        saved.push("OpenAI key");
-    }
-    let mut keys: Vec<(&str, String)> = Vec::new();
-    if let Some(provider) = p::PROVIDER.text(input) {
-        let provider = carrier_provider(provider)?;
-        keys.push(("provider", crate::config::file::toml_string(provider)));
-    }
-    for (param, key) in [(&p::TO, "to"), (&p::FROM, "from")] {
-        if let Some(n) = param.text(input) {
-            let n = normalized_number(n);
-            if !e164(&n) {
-                return Err(format!(
-                    "{key}: expected an E.164 number such as +15555550100 (country code first)"
-                ));
-            }
-            keys.push((key, crate::config::file::toml_string(&n)));
+        other => other,
+    };
+    let parsed = setup_keys(input)?;
+    let config_before = crate::config::file::snapshot(file)?;
+    let current = match &config_before.bytes {
+        Some(b) => {
+            String::from_utf8(b.clone()).map_err(|_| format!("{} is not UTF-8", file.display()))?
+        }
+        None => String::new(),
+    };
+    let mut text = current.clone();
+    let mut reported_keys = Vec::with_capacity(parsed.entries.len() + 1);
+    let mut changed_keys = Vec::with_capacity(parsed.entries.len() + 1);
+    for (key, rendered) in &parsed.entries {
+        reported_keys.push(*key);
+        let next = crate::config::file::set_phone_setting(&text, key, rendered)?;
+        if next != text {
+            changed_keys.push(*key);
+            text = next;
         }
     }
-    for (param, key) in [
-        (&p::CALL_HOURS, "call_hours"),
-        (&p::AVOID_HOURS, "avoid_hours"),
-        (&p::NEVER_HOURS, "never_hours"),
-    ] {
-        if param.raw(input).is_some() {
-            keys.push((key, windows(key, &param.list(input))?));
-        }
+    let probe = parse_candidate(&text)?;
+    if probe.phone.refused.iter().any(|e| e.path == "phone") {
+        return Err("[phone] must be a table".into());
     }
-    for (param, key) in [(&p::CALL_FOR, "call_for"), (&p::SKIP_FOR, "skip_for")] {
-        if param.raw(input).is_some() {
-            keys.push((key, crate::config::file::string_list(&param.list(input))));
-        }
-    }
-    if let Some(z) = given_zone {
-        jiff::tz::TimeZone::get(z).map_err(|_| format!("zone: {z} is not an IANA time zone"))?;
-        keys.push(("zone", crate::config::file::toml_string(z)));
-    }
-    if let Some(d) = p::ESCALATE_AFTER.text(input) {
-        crate::config::parse_duration(d)
-            .filter(|d| *d <= Duration::from_hours(24))
-            .ok_or("escalate_after: a duration such as 30m, 1h or 0s (at once), at most 24h")?;
-        keys.push(("escalate_after", crate::config::file::toml_string(d)));
-    }
-    if p::INBOUND.raw(input).is_some() {
-        let on = if p::INBOUND.flag(input) {
-            "true"
-        } else {
-            "false"
+    refused_given(&probe, &reported_keys)?;
+    let secrets = plan_secrets(file, input, openai_key, &probe)?;
+    let ps = &probe.phone.settings;
+
+    // Phone turns on once it can work: numbers, hours and both keys (unless he said off). A key
+    // this setup writes stands for its file; otherwise the file there must read as that key, so an
+    // empty, damaged or unreadable file, or one holding other text, is not one.
+    let valid_key =
+        |field: &str, label: &str, path: &std::path::Path, reads: fn(&std::path::Path) -> bool| {
+            !probe.phone.refused.iter().any(|e| e.path == field)
+                && (secrets.iter().any(|s| s.label == label) || reads(path))
         };
-        keys.push(("inbound", on.to_string()));
+    let carrier_ready = match ps.carrier {
+        Carrier::Twilio => valid_key(
+            "phone.twilio_file",
+            "Twilio key",
+            &ps.twilio_path(file),
+            |path| twilio::Credentials::read(path).is_ok(),
+        ),
+        Carrier::KoreaAiTel => valid_key(
+            "phone.koreaaitel_file",
+            "한국AI통신 key",
+            &ps.koreaaitel_path(file),
+            |path| koreaaitel::Credentials::read(path).is_ok(),
+        ),
+    };
+    let ready = ps.to.is_some()
+        && ps.from.is_some()
+        && ps.hours.call.is_some()
+        && carrier_ready
+        && valid_key("phone.key_file", "OpenAI key", &ps.key_path(file), |path| {
+            crate::relay::intake::read_secret(path).is_ok_and(|key| is_openai_key(&key))
+        });
+    let on = parsed.explicit_enabled.unwrap_or(ready || ps.enabled);
+    if on != ps.enabled || parsed.explicit_enabled.is_some() {
+        reported_keys.push("enabled");
+        let next = crate::config::file::set_phone_setting(
+            &text,
+            "enabled",
+            if on { "true" } else { "false" },
+        )?;
+        if next != text {
+            changed_keys.push("enabled");
+            text = next;
+        }
+        parse_candidate(&text)?;
     }
-    let explicit = p::ENABLED.raw(input).map(|_| p::ENABLED.flag(input));
-    let edited = crate::config::file::edit(&file, "", |text| {
-        let mut text = text.to_string();
-        for (key, rendered) in &keys {
-            text = crate::config::file::set_rendered(&text, "phone", key, rendered);
+    let config_changed = text != current;
+    if config_changed {
+        config_before.check_size(file, text.as_bytes())?;
+    }
+    Ok(SetupPlan {
+        secrets,
+        reported_keys,
+        changed_keys,
+        config_before,
+        config_text: text,
+        config_changed,
+    })
+}
+
+fn with_changed(changed: &[&str], unconfirmed: &[&str], error: &str) -> String {
+    let mut out = String::new();
+    if !changed.is_empty() {
+        let _ = write!(out, "saved before failure: {}; ", changed.join(", "));
+    }
+    if !unconfirmed.is_empty() {
+        let _ = write!(out, "unconfirmed: {}; ", unconfirmed.join(", "));
+    }
+    out + &crate::sys::secrets::mask_all(error)
+}
+
+/// Publishes one planned file. Once its write began, a failure names it by what the file now
+/// holds: the bytes it had (not named), the planned bytes (saved) or anything else (unconfirmed),
+/// so another writer's edit or an unreadable file is never reported as this save.
+fn publish_planned(
+    publish: &impl Fn(&std::path::Path, &Snapshot, &[u8]) -> Result<(), PublishError>,
+    path: &std::path::Path,
+    before: &Snapshot,
+    bytes: &[u8],
+    labels: &[&'static str],
+    changed: &mut Vec<&'static str>,
+) -> Result<(), String> {
+    let error = match publish(path, before, bytes) {
+        Ok(()) => {
+            changed.extend_from_slice(labels);
+            return Ok(());
         }
-        // Phone turns on once it can work: numbers, hours and both keys (unless he said off).
-        let probe = crate::config::parse(&text).map_err(|e| crate::config::describe(&e))?;
-        let ps = &probe.phone.settings;
-        let ready = ps.to.is_some()
-            && ps.from.is_some()
-            && ps.hours.call.is_some()
-            && ps.carrier_path(&file).exists()
-            && ps.key_path(&file).exists();
-        let on = explicit.unwrap_or(ready || ps.enabled);
-        if on != ps.enabled || explicit.is_some() {
-            text = crate::config::file::set_rendered(
-                &text,
-                "phone",
-                "enabled",
-                if on { "true" } else { "false" },
-            );
+        Err(PublishError::Refused(error)) => return Err(with_changed(changed, &[], &error)),
+        Err(PublishError::Unconfirmed(error)) => error,
+    };
+    match before.reread(path) {
+        Ok(now) if now == *before => Err(with_changed(changed, &[], &error)),
+        Ok(now) if now.bytes.as_deref() == Some(bytes) => {
+            changed.extend_from_slice(labels);
+            Err(with_changed(changed, &[], &error))
         }
-        Ok(text)
-    })?;
-    let _ = edited;
-    hub.jobs.reload().await?;
+        _ => Err(with_changed(changed, labels, &error)),
+    }
+}
+
+/// Publishes the planned files atomically, stopping on the first failure and naming what changed.
+fn apply_setup(
+    file: &std::path::Path,
+    plan: &SetupPlan,
+    publish: impl Fn(&std::path::Path, &Snapshot, &[u8]) -> Result<(), PublishError>,
+    changed: &mut Vec<&'static str>,
+) -> Result<(), String> {
+    for secret in &plan.secrets {
+        if secret.before.bytes.as_deref() == Some(secret.bytes.as_slice()) {
+            crate::config::file::check_unchanged(&secret.path, &secret.before)
+                .map_err(|e| with_changed(changed, &[], &e))?;
+        } else {
+            // Learned before the write so any error naming the value is masked too.
+            if !secret.secret.is_empty() {
+                crate::sys::secrets::learn(&secret.secret);
+            }
+            publish_planned(
+                &publish,
+                &secret.path,
+                &secret.before,
+                &secret.bytes,
+                &[secret.label],
+                changed,
+            )?;
+        }
+    }
+    if plan.config_changed {
+        publish_planned(
+            &publish,
+            file,
+            &plan.config_before,
+            plan.config_text.as_bytes(),
+            &plan.changed_keys,
+            changed,
+        )?;
+    } else {
+        crate::config::file::check_unchanged(file, &plan.config_before)
+            .map_err(|e| with_changed(changed, &[], &e))?;
+    }
+    Ok(())
+}
+
+async fn commit_setup<F, Fut>(
+    file: &std::path::Path,
+    plan: &SetupPlan,
+    reload: F,
+) -> Result<(), String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<usize, String>>,
+{
+    let mut changed = Vec::new();
+    apply_setup(
+        file,
+        plan,
+        crate::config::file::publish_reporting,
+        &mut changed,
+    )?;
+    if let Err(e) = reload().await {
+        let e = crate::sys::secrets::mask_all(&e);
+        return Err(if plan.config_changed {
+            format!("saved: {}; reload failed: {e}", changed.join(", "))
+        } else if changed.is_empty() {
+            format!("reload failed: {e}")
+        } else {
+            format!(
+                "saved: {} (config unchanged); reload failed: {e}",
+                changed.join(", ")
+            )
+        });
+    }
+    Ok(())
+}
+
+/// Plans and commits one setup in `turn`, so a concurrent setup that gives the other key plans
+/// only after this one's files and reload, and turns phone on once both keys are there.
+async fn save_setup<F, Fut>(
+    turn: &tokio::sync::Mutex<()>,
+    file: &std::path::Path,
+    input: &Value,
+    reload: F,
+) -> Result<SetupPlan, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<usize, String>>,
+{
+    let _turn = turn.lock().await;
+    let plan = plan_setup(file, input).map_err(|e| crate::sys::secrets::mask_all(&e))?;
+    commit_setup(file, &plan, reload).await?;
+    Ok(plan)
+}
+
+/// `phone.setup`: on the owner's word, saves what he gave and reports what is still missing.
+async fn setup(hub: &Hub, input: &Value) -> Result<String, String> {
+    let word = super::owner::word(&hub.store, input).await?;
+    let file = hub.paths.config_file.clone();
+    let plan = save_setup(&hub.phone.setup_turn, &file, input, || hub.jobs.reload()).await?;
+    let saved: Vec<&str> = plan.secrets.iter().map(|s| s.label).collect();
     let mut out = format!(
         "saved on {}: {}{}",
         word.tag(),
@@ -1209,10 +1576,10 @@ async fn setup(hub: &Hub, input: &Value) -> Result<String, String> {
         } else {
             format!("{} (owner-only files); ", saved.join(", "))
         },
-        if keys.is_empty() {
+        if plan.reported_keys.is_empty() {
             "no settings".to_string()
         } else {
-            keys.iter().map(|(k, _)| *k).collect::<Vec<_>>().join(", ")
+            plan.reported_keys.join(", ")
         }
     );
     if !saved.is_empty() {
@@ -1375,7 +1742,15 @@ pub(crate) async fn op(hub: &Arc<Hub>, op: &str, input: &Value) -> Result<String
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+
+    const FAKE_SID: &str = concat!("AC", "0123456789abcdef", "0123456789abcdef");
+    const FAKE_TOKEN: &str = "fedcba9876543210fedcba9876543210";
+    const FAKE_KAT_ID: &str = "acc_fake_0000";
+    const FAKE_KAT_KEY: &str = "kat-fake-secret-0000";
+    const FAKE_OPENAI: &str = "sk-fake-openai-phone-key-00000000";
 
     fn settings(call: &[&str], avoid: &[&str], never: &[&str]) -> PhoneSettings {
         let all = |l: &[&str]| l.iter().map(|w| Window::parse(w).unwrap()).collect();
@@ -1665,5 +2040,1359 @@ mod tests {
             Ok("koreaaitel")
         );
         assert_eq!(room_of(" Discord : 12345 "), Some("discord:12345".into()));
+    }
+
+    fn assert_no_secret_leak(text: &str) {
+        for secret in [
+            FAKE_SID,
+            FAKE_TOKEN,
+            FAKE_KAT_ID,
+            FAKE_KAT_KEY,
+            FAKE_OPENAI,
+            "bad-openai-secret",
+        ] {
+            assert!(!text.contains(secret), "leaked {secret} in: {text}");
+        }
+    }
+
+    fn ordered<T>(items: &[T], reverse: bool) -> Vec<&T> {
+        if reverse {
+            items.iter().rev().collect()
+        } else {
+            items.iter().collect()
+        }
+    }
+
+    fn write_case_config(root: &std::path::Path, name: &str, initial: Option<&str>) -> PathBuf {
+        let case_dir = root.join(name);
+        crate::sys::fs::ensure_private_dir(&case_dir).unwrap();
+        let file = case_dir.join("config.toml");
+        if let Some(text) = initial {
+            crate::sys::fs::create_atomic(&file, text.as_bytes()).unwrap();
+        }
+        file
+    }
+
+    async fn assert_setup_preserves_spellings(dir: &std::path::Path) {
+        let valid_forms = [
+            (
+                Some("[phone] # head\nzone = \"UTC\" # tail\n"),
+                "[phone] # head",
+                Some("# tail"),
+                true,
+            ),
+            (
+                Some("[ phone ] # head\nzone = \"UTC\" # tail\n"),
+                "[ phone ] # head",
+                Some("# tail"),
+                false,
+            ),
+            (
+                Some("[\"phone\"] # head\r\n\"zone\" = 'UTC' # tail\r\n"),
+                "[\"phone\"] # head",
+                Some("# tail"),
+                false,
+            ),
+            (
+                Some("phone.zone = \"UTC\" # tail\n"),
+                "phone.",
+                Some("# tail"),
+                false,
+            ),
+            (
+                Some("phone = { zone = \"UTC\" } # tail\n"),
+                "phone = {",
+                Some("# tail"),
+                false,
+            ),
+            (None, "[phone]", None, true),
+        ];
+        let req = json!({
+            "zone": "Asia/Seoul",
+            "to": "+1 (555) 555-0100",
+            "openai_key": FAKE_OPENAI,
+        });
+        for reverse in [false, true] {
+            for (step, form) in ordered(&valid_forms, reverse).into_iter().enumerate() {
+                let &(initial, marker, comment, canonical_header) = form;
+                let name = format!("valid-{reverse}-{step}");
+                let file = write_case_config(dir, &name, initial);
+                let plan = plan_setup(&file, &req).unwrap();
+                commit_setup(&file, &plan, || async { Ok(0) })
+                    .await
+                    .unwrap();
+
+                let saved = std::fs::read_to_string(&file).unwrap();
+                let loaded = crate::config::load(&file).unwrap();
+                assert_eq!(loaded.phone.settings.zone.as_deref(), Some("Asia/Seoul"));
+                assert_eq!(loaded.phone.settings.to.as_deref(), Some("+15555550100"));
+                assert!(!loaded.phone.settings.enabled);
+                assert!(saved.contains(marker), "{saved}");
+                if let Some(comment) = comment {
+                    assert!(saved.contains(comment), "{saved}");
+                }
+                if !canonical_header {
+                    assert!(!saved.contains("[phone]"), "duplicate table in {saved}");
+                }
+                let key_path = file.parent().unwrap().join("secrets/phone-key");
+                let key_bytes = crate::sys::fs::read_private(&key_path, SECRET_MAX)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(key_bytes, format!("{FAKE_OPENAI}\n").into_bytes());
+
+                let retry = plan_setup(&file, &req).unwrap();
+                assert!(!retry.config_changed);
+                assert_eq!(retry.changed_keys.len(), 0, "{:?}", retry.changed_keys);
+                commit_setup(&file, &retry, || async { Ok(0) })
+                    .await
+                    .unwrap();
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
+            }
+        }
+    }
+
+    fn assert_setup_rejected(dir: &std::path::Path, cases: &[(Option<&str>, Value)]) {
+        for reverse in [false, true] {
+            for (step, (initial, req)) in ordered(cases, reverse).into_iter().enumerate() {
+                let name = format!("invalid-{reverse}-{step}");
+                let file = write_case_config(dir, &name, *initial);
+                let before = crate::config::file::snapshot(&file).unwrap();
+                let err = plan_setup(&file, req).err().unwrap();
+                assert_no_secret_leak(&err);
+                assert_eq!(crate::config::file::snapshot(&file).unwrap(), before);
+                assert!(
+                    !file.parent().unwrap().join("secrets").exists(),
+                    "case {step} wrote secrets"
+                );
+            }
+        }
+    }
+
+    fn assert_invalid_setup_writes_nothing(dir: &std::path::Path) {
+        const CONFIG_MAX: usize = 1024 * 1024;
+        let base = Some("[phone]\nzone = \"UTC\"\n");
+        let mut almost_full = String::from("[phone]\nzone = \"UTC\"\n#");
+        almost_full.extend(std::iter::repeat_n('x', CONFIG_MAX - almost_full.len() - 2));
+        let big_secret = format!("sk-{}", "a".repeat(65_536));
+        let with_zone = |extra: Value| {
+            let mut req = json!({"zone": "Asia/Seoul"});
+            for (k, v) in extra.as_object().unwrap() {
+                req[k] = v.clone();
+            }
+            req
+        };
+        let cases = [
+            (
+                Some("[phone\nzone = \"UTC\"\n"),
+                with_zone(json!({"account_sid": FAKE_SID, "auth_token": FAKE_TOKEN})),
+            ),
+            (
+                Some("[phone]\nunknown_key = 1\nzone = \"UTC\"\n"),
+                with_zone(json!({"openai_key": FAKE_OPENAI})),
+            ),
+            (
+                Some("phone = \"not-a-table\"\n"),
+                json!({"openai_key": FAKE_OPENAI}),
+            ),
+            (
+                Some("[phone]\ntwilio_file = \"relative/twilio\"\n"),
+                json!({"account_sid": FAKE_SID, "auth_token": FAKE_TOKEN}),
+            ),
+            (
+                Some("[ phone ]\nzone = \"UTC\"\n"),
+                json!({
+                    "account_sid": FAKE_SID,
+                    "auth_token": FAKE_TOKEN,
+                    "openai_key": FAKE_OPENAI,
+                    "zone": "Mars/Base",
+                }),
+            ),
+            (
+                Some("phone.zone = \"UTC\"\n"),
+                json!({"account_id": FAKE_KAT_ID, "api_key": FAKE_KAT_KEY, "to": "12345"}),
+            ),
+            (
+                Some("phone = { zone = \"UTC\" }\n"),
+                json!({"openai_key": FAKE_OPENAI, "call_hours": ["not a window"]}),
+            ),
+            (
+                base,
+                with_zone(json!({
+                    "account_sid": FAKE_SID,
+                    "auth_token": FAKE_TOKEN,
+                    "openai_key": "bad-openai-secret",
+                })),
+            ),
+            (
+                base,
+                with_zone(json!({
+                    "account_id": FAKE_KAT_ID,
+                    "api_key": FAKE_KAT_KEY,
+                    "openai_key": "sk-bad key",
+                })),
+            ),
+            (
+                base,
+                with_zone(json!({"account_sid": FAKE_SID, "openai_key": FAKE_OPENAI})),
+            ),
+            (
+                base,
+                with_zone(json!({"account_id": FAKE_KAT_ID, "openai_key": FAKE_OPENAI})),
+            ),
+            (
+                base,
+                with_zone(json!({
+                    "account_sid": FAKE_SID,
+                    "auth_token": FAKE_TOKEN,
+                    "openai_key": big_secret,
+                })),
+            ),
+            (
+                Some(almost_full.as_str()),
+                json!({"openai_key": FAKE_OPENAI, "to": "+15555550100"}),
+            ),
+        ];
+        assert_setup_rejected(dir, &cases);
+    }
+
+    #[tokio::test]
+    async fn phone_setup_preserves_toml_spellings_and_writes_nothing_when_validation_fails() {
+        let dir = crate::sys::fs::tests::scratch("phone-setup-spellings");
+        assert_setup_preserves_spellings(&dir).await;
+        assert_invalid_setup_writes_nothing(&dir);
+    }
+
+    /// A value the config only refuses (not a load error) fails the setup that gave it, before
+    /// any file is written; refusals of fields the setup left alone do not block the rest.
+    #[tokio::test]
+    async fn phone_setup_refuses_the_fields_it_made_invalid_and_nothing_else() {
+        let dir = crate::sys::fs::tests::scratch("phone-setup-refused");
+        let twilio_inbound = Some("[phone]\ninbound = true\n");
+        let kat_inbound = Some("[phone]\nprovider = \"koreaaitel\"\ninbound = true\n");
+        let long = format!("{FAKE_OPENAI}{}", "x".repeat(301));
+        let many: Vec<String> = (0..21).map(|i| format!("line {i}")).collect();
+        let rejected = [
+            (
+                None,
+                json!({"zone": "Asia/Seoul", "call_for": [long], "openai_key": FAKE_OPENAI}),
+                "phone.call_for",
+            ),
+            (
+                None,
+                json!({"skip_for": many, "openai_key": FAKE_OPENAI}),
+                "phone.skip_for",
+            ),
+            (
+                None,
+                json!({
+                    "skip_for": ["bell\u{7}"],
+                    "account_sid": FAKE_SID,
+                    "auth_token": FAKE_TOKEN,
+                }),
+                "phone.skip_for",
+            ),
+            (
+                None,
+                json!({"inbound": true, "openai_key": FAKE_OPENAI}),
+                "phone.inbound",
+            ),
+            (
+                twilio_inbound,
+                json!({"inbound": true, "openai_key": FAKE_OPENAI}),
+                "phone.inbound",
+            ),
+            (
+                kat_inbound,
+                json!({"provider": "twilio", "openai_key": FAKE_OPENAI}),
+                "phone.inbound",
+            ),
+        ];
+        let cases: Vec<(Option<&str>, Value)> =
+            rejected.iter().map(|(i, r, _)| (*i, r.clone())).collect();
+        assert_setup_rejected(&dir, &cases);
+        for (step, (initial, req, field)) in rejected.iter().enumerate() {
+            let file = write_case_config(&dir, &format!("named-{step}"), *initial);
+            let err = plan_setup(&file, req).err().unwrap();
+            assert!(err.starts_with(&format!("{field}: ")), "{err}");
+        }
+
+        let accepted: [(Option<&str>, Value, &[&str]); 2] = [
+            (
+                Some("[phone]\nenabled = true\nlanguage = \"fr\"\n"),
+                json!({
+                    "call_for": ["finished builds"],
+                    "skip_for": ["chit-chat"],
+                    "openai_key": FAKE_OPENAI,
+                }),
+                &["phone.language", "phone.to"],
+            ),
+            (
+                twilio_inbound,
+                json!({"zone": "Asia/Seoul", "openai_key": FAKE_OPENAI}),
+                &["phone.inbound"],
+            ),
+        ];
+        for (step, (initial, req, kept)) in accepted.iter().enumerate() {
+            let file = write_case_config(&dir, &format!("partial-{step}"), *initial);
+            let plan = plan_setup(&file, req).unwrap();
+            commit_setup(&file, &plan, || async { Ok(0) })
+                .await
+                .unwrap();
+            let loaded = crate::config::load(&file).unwrap();
+            for path in *kept {
+                assert!(
+                    loaded.phone.refused.iter().any(|e| e.path == *path),
+                    "{path} not kept: {:?}",
+                    loaded.phone.refused
+                );
+            }
+            let key_path = file.parent().unwrap().join("secrets/phone-key");
+            assert!(key_path.is_file(), "case {step} skipped the key");
+        }
+        let first = dir.join("partial-0").join("config.toml");
+        let s = crate::config::load(&first).unwrap().phone.settings;
+        assert_eq!(s.call_for, ["finished builds"]);
+        assert_eq!(s.skip_for, ["chit-chat"]);
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum CarrierKey {
+        Missing,
+        ExistingCurrent,
+        NewCurrent,
+        ExistingOther,
+        NewOther,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum KeyPresence {
+        Missing,
+        Existing,
+        New,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct AutoEnabledCase {
+        provider: Carrier,
+        carrier_key: CarrierKey,
+        openai_key: KeyPresence,
+        complete: bool,
+        explicit: Option<bool>,
+        initial_on: bool,
+    }
+
+    fn seed_auto_enabled_fixtures(root: &std::path::Path) {
+        let twilio_creds = twilio::Credentials::new(FAKE_SID, Some(FAKE_TOKEN), None)
+            .unwrap()
+            .file_text();
+        let kat_creds = koreaaitel::Credentials::new(FAKE_KAT_ID, FAKE_KAT_KEY)
+            .unwrap()
+            .file_text();
+        let openai_creds = format!("{FAKE_OPENAI}\n");
+        for mask in 0_u8..8 {
+            let folder = root.join(format!("layout-{mask}"));
+            let secrets_dir = folder.join("secrets");
+            crate::sys::fs::ensure_private_dir(&secrets_dir).unwrap();
+            for (bit, name, text) in [
+                (1_u8, "twilio", twilio_creds.as_str()),
+                (2_u8, "koreaaitel", kat_creds.as_str()),
+                (4_u8, "phone-key", openai_creds.as_str()),
+            ] {
+                if mask & bit != 0 {
+                    let path = secrets_dir.join(name);
+                    crate::sys::fs::create_atomic(&path, text.as_bytes()).unwrap();
+                }
+            }
+            for provider in [Carrier::Twilio, Carrier::KoreaAiTel] {
+                for complete in [false, true] {
+                    for initial_on in [false, true] {
+                        let name = format!(
+                            "cfg-{}-{}-{}.toml",
+                            provider.name(),
+                            u8::from(complete),
+                            u8::from(initial_on)
+                        );
+                        let mut text = format!(
+                            "[\"phone\"]\nenabled = {initial_on}\nprovider = \"{}\"\n\
+                             to = \"+15555550100\"\n",
+                            provider.name()
+                        );
+                        if complete {
+                            text.push_str(
+                                "from = \"+15555550111\"\ncall_hours = [\"daily 09:00-18:00\"]\n",
+                            );
+                        }
+                        let cfg_path = folder.join(name);
+                        crate::sys::fs::create_atomic(&cfg_path, text.as_bytes()).unwrap();
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_auto_enabled_case(root: &std::path::Path, c: AutoEnabledCase) {
+        let existing_twilio = matches!(
+            (c.provider, c.carrier_key),
+            (Carrier::Twilio, CarrierKey::ExistingCurrent)
+                | (Carrier::KoreaAiTel, CarrierKey::ExistingOther)
+        );
+        let existing_kat = matches!(
+            (c.provider, c.carrier_key),
+            (Carrier::KoreaAiTel, CarrierKey::ExistingCurrent)
+                | (Carrier::Twilio, CarrierKey::ExistingOther)
+        );
+        let existing_openai = matches!(c.openai_key, KeyPresence::Existing);
+        let mask = u8::from(existing_twilio)
+            | (u8::from(existing_kat) << 1)
+            | (u8::from(existing_openai) << 2);
+        let cfg_name = format!(
+            "cfg-{}-{}-{}.toml",
+            c.provider.name(),
+            u8::from(c.complete),
+            u8::from(c.initial_on)
+        );
+        let file = root.join(format!("layout-{mask}")).join(cfg_name);
+
+        let mut req = json!({"zone": "Asia/Seoul"});
+        let new_twilio = matches!(
+            (c.provider, c.carrier_key),
+            (Carrier::Twilio, CarrierKey::NewCurrent) | (Carrier::KoreaAiTel, CarrierKey::NewOther)
+        );
+        let new_kat = matches!(
+            (c.provider, c.carrier_key),
+            (Carrier::KoreaAiTel, CarrierKey::NewCurrent) | (Carrier::Twilio, CarrierKey::NewOther)
+        );
+        if new_twilio {
+            req["account_sid"] = json!(FAKE_SID);
+            req["auth_token"] = json!(FAKE_TOKEN);
+        }
+        if new_kat {
+            req["account_id"] = json!(FAKE_KAT_ID);
+            req["api_key"] = json!(FAKE_KAT_KEY);
+        }
+        if matches!(c.openai_key, KeyPresence::New) {
+            req["openai_key"] = json!(FAKE_OPENAI);
+        }
+        if let Some(flag) = c.explicit {
+            req["enabled"] = json!(flag);
+        }
+
+        let plan = plan_setup(&file, &req).unwrap();
+        let parsed = crate::config::parse(&plan.config_text).unwrap();
+        let has_carrier = matches!(
+            c.carrier_key,
+            CarrierKey::ExistingCurrent | CarrierKey::NewCurrent
+        );
+        let has_openai = matches!(c.openai_key, KeyPresence::Existing | KeyPresence::New);
+        let ready = c.complete && has_carrier && has_openai;
+        let expected = c.explicit.unwrap_or(c.initial_on || ready);
+        assert_eq!(parsed.phone.settings.enabled, expected, "{c:?}");
+    }
+
+    #[test]
+    fn phone_setup_auto_enabled_covers_all_key_provider_and_explicit_combinations() {
+        let root = crate::sys::fs::tests::scratch("phone-setup-matrix");
+        seed_auto_enabled_fixtures(&root);
+        let carrier_keys = [
+            CarrierKey::Missing,
+            CarrierKey::ExistingCurrent,
+            CarrierKey::NewCurrent,
+            CarrierKey::ExistingOther,
+            CarrierKey::NewOther,
+        ];
+        let openai_keys = [
+            KeyPresence::Missing,
+            KeyPresence::Existing,
+            KeyPresence::New,
+        ];
+        let mut cases = Vec::with_capacity(360);
+        for provider in [Carrier::Twilio, Carrier::KoreaAiTel] {
+            for carrier_key in carrier_keys {
+                for openai_key in openai_keys {
+                    for complete in [false, true] {
+                        for explicit in [None, Some(false), Some(true)] {
+                            for initial_on in [false, true] {
+                                cases.push(AutoEnabledCase {
+                                    provider,
+                                    carrier_key,
+                                    openai_key,
+                                    complete,
+                                    explicit,
+                                    initial_on,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases.len(), 360);
+        for reverse in [false, true] {
+            for &case in ordered(&cases, reverse) {
+                check_auto_enabled_case(&root, case);
+            }
+        }
+    }
+
+    /// Each key's `[phone]` path setting and default file name, in the order setup writes them.
+    const KEY_FILES: [(&str, &str); 3] = [
+        ("twilio_file", "twilio"),
+        ("koreaaitel_file", "koreaaitel"),
+        ("key_file", "phone-key"),
+    ];
+    /// The `OpenAI` key's place in `KEY_FILES`.
+    const OPENAI: usize = 2;
+
+    /// The chosen carrier's place in `KEY_FILES`.
+    fn carrier_key(provider: Carrier) -> usize {
+        match provider {
+            Carrier::Twilio => 0,
+            Carrier::KoreaAiTel => 1,
+        }
+    }
+
+    /// The text setup saves for one key.
+    fn key_text(key: usize) -> String {
+        match key {
+            0 => twilio::Credentials::new(FAKE_SID, Some(FAKE_TOKEN), None)
+                .unwrap()
+                .file_text(),
+            1 => koreaaitel::Credentials::new(FAKE_KAT_ID, FAKE_KAT_KEY)
+                .unwrap()
+                .file_text(),
+            _ => format!("{FAKE_OPENAI}\n"),
+        }
+    }
+
+    /// A setup that gives these keys.
+    fn key_request(keys: &[usize]) -> Value {
+        let mut req = json!({});
+        for key in keys {
+            match key {
+                0 => {
+                    req["account_sid"] = json!(FAKE_SID);
+                    req["auth_token"] = json!(FAKE_TOKEN);
+                }
+                1 => {
+                    req["account_id"] = json!(FAKE_KAT_ID);
+                    req["api_key"] = json!(FAKE_KAT_KEY);
+                }
+                _ => req["openai_key"] = json!(FAKE_OPENAI),
+            }
+        }
+        req
+    }
+
+    /// A config that lacks only the keys.
+    fn phone_text(provider: Carrier, on: bool) -> String {
+        format!(
+            "[phone]\nenabled = {on}\nprovider = \"{}\"\nto = \"+15555550100\"\n\
+             from = \"+15555550111\"\ncall_hours = [\"daily 09:00-18:00\"]\n",
+            provider.name()
+        )
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum OnDisk {
+        Valid,
+        Empty,
+        /// Not text.
+        Damaged,
+        /// Text that is no key.
+        WrongText,
+        /// Text that only starts like an `OpenAI` key.
+        SpacedKey,
+    }
+
+    const ON_DISK: [OnDisk; 5] = [
+        OnDisk::Valid,
+        OnDisk::Empty,
+        OnDisk::Damaged,
+        OnDisk::WrongText,
+        OnDisk::SpacedKey,
+    ];
+
+    impl OnDisk {
+        fn bytes(self, key: usize) -> Vec<u8> {
+            match self {
+                Self::Valid => key_text(key).into_bytes(),
+                Self::Empty => Vec::new(),
+                Self::Damaged => b"\xff\xfe\n".to_vec(),
+                Self::WrongText => b"not a key\n".to_vec(),
+                Self::SpacedKey => b"sk-bad key\n".to_vec(),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct KeyFileCase {
+        provider: Carrier,
+        carrier: OnDisk,
+        openai: OnDisk,
+        new_carrier: bool,
+        new_openai: bool,
+        explicit: Option<bool>,
+        initial_on: bool,
+    }
+
+    impl KeyFileCase {
+        /// Cases that differ only in what the setup gives share a folder: planning writes nothing.
+        fn config(self, root: &std::path::Path) -> PathBuf {
+            root.join(format!(
+                "{}-{:?}-{:?}",
+                self.provider.name(),
+                self.carrier,
+                self.openai
+            ))
+            .join(format!("on-{}.toml", self.initial_on))
+        }
+    }
+
+    fn key_file_cases() -> Vec<KeyFileCase> {
+        let mut cases = Vec::new();
+        for provider in [Carrier::Twilio, Carrier::KoreaAiTel] {
+            for carrier in ON_DISK {
+                for openai in ON_DISK {
+                    for (new_carrier, new_openai) in
+                        [(false, false), (true, false), (false, true), (true, true)]
+                    {
+                        for explicit in [None, Some(false), Some(true)] {
+                            for initial_on in [false, true] {
+                                cases.push(KeyFileCase {
+                                    provider,
+                                    carrier,
+                                    openai,
+                                    new_carrier,
+                                    new_openai,
+                                    explicit,
+                                    initial_on,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cases
+    }
+
+    fn seed_key_file_cases(root: &std::path::Path, cases: &[KeyFileCase]) {
+        for c in cases {
+            if c.new_carrier || c.new_openai || c.explicit.is_some() {
+                continue;
+            }
+            let file = c.config(root);
+            let secrets_dir = file.parent().unwrap().join("secrets");
+            crate::sys::fs::ensure_private_dir(&secrets_dir).unwrap();
+            let text = phone_text(c.provider, c.initial_on);
+            crate::sys::fs::create_atomic(&file, text.as_bytes()).unwrap();
+            if c.initial_on {
+                continue;
+            }
+            for (key, state) in [(carrier_key(c.provider), c.carrier), (OPENAI, c.openai)] {
+                let path = secrets_dir.join(KEY_FILES[key].1);
+                crate::sys::fs::create_atomic(&path, &state.bytes(key)).unwrap();
+            }
+        }
+    }
+
+    fn check_key_file_case(root: &std::path::Path, c: KeyFileCase) {
+        let file = c.config(root);
+        let mut given = Vec::new();
+        if c.new_carrier {
+            given.push(carrier_key(c.provider));
+        }
+        if c.new_openai {
+            given.push(OPENAI);
+        }
+        let mut req = key_request(&given);
+        if let Some(on) = c.explicit {
+            req["enabled"] = json!(on);
+        }
+        let plan = plan_setup(&file, &req).unwrap();
+        let planned: Vec<(PathBuf, Vec<u8>)> = plan
+            .secrets
+            .iter()
+            .map(|s| (s.path.clone(), s.bytes.clone()))
+            .collect();
+        let secrets_dir = file.parent().unwrap().join("secrets");
+        let wanted: Vec<(PathBuf, Vec<u8>)> = given
+            .iter()
+            .map(|&key| {
+                (
+                    secrets_dir.join(KEY_FILES[key].1),
+                    key_text(key).into_bytes(),
+                )
+            })
+            .collect();
+        assert_eq!(planned, wanted, "{c:?}");
+        let parsed = crate::config::parse(&plan.config_text).unwrap();
+        let ready = (c.new_carrier || c.carrier == OnDisk::Valid)
+            && (c.new_openai || c.openai == OnDisk::Valid);
+        let expected = c.explicit.unwrap_or(c.initial_on || ready);
+        assert_eq!(parsed.phone.settings.enabled, expected, "{c:?}");
+        if c.new_carrier && c.carrier == OnDisk::Valid {
+            // Giving the saved key again plans the bytes the file already holds.
+            assert!(
+                plan.secrets
+                    .iter()
+                    .any(|s| s.before.bytes.as_deref() == Some(s.bytes.as_slice())),
+                "{c:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn phone_setup_turns_on_only_for_keys_that_read_or_are_planned_at_their_own_path() {
+        let root = crate::sys::fs::tests::scratch("phone-setup-key-files");
+        let cases = key_file_cases();
+        assert_eq!(cases.len(), 1200);
+        seed_key_file_cases(&root, &cases);
+        for reverse in [false, true] {
+            for &case in ordered(&cases, reverse) {
+                check_key_file_case(&root, case);
+            }
+        }
+    }
+
+    /// Saves `req` and tells whether the hub was reloaded.
+    async fn save_once(file: &std::path::Path, req: &Value) -> (Result<(), String>, bool) {
+        let turn = tokio::sync::Mutex::new(());
+        let mut reloaded = false;
+        let saved = save_setup(&turn, file, req, || {
+            reloaded = true;
+            async { Ok(0) }
+        })
+        .await
+        .map(drop);
+        (saved, reloaded)
+    }
+
+    /// One key at a time, in both orders, over every pair of states the two files can be in: a
+    /// file that is no key stays as it is and keeps phone off until its own key replaces it.
+    #[tokio::test]
+    async fn phone_setup_saves_each_key_alone_and_turns_on_only_once_both_files_are_keys() {
+        let dir = crate::sys::fs::tests::scratch("phone-setup-one-key");
+        for provider in [Carrier::Twilio, Carrier::KoreaAiTel] {
+            for first_state in ON_DISK {
+                for second_state in ON_DISK {
+                    for reverse in [false, true] {
+                        let mut keys =
+                            [(carrier_key(provider), first_state), (OPENAI, second_state)];
+                        if reverse {
+                            keys.reverse();
+                        }
+                        let case =
+                            format!("{provider:?}-{first_state:?}-{second_state:?}-{reverse}");
+                        let text = phone_text(provider, false);
+                        let file = write_case_config(&dir, &case, Some(&text));
+                        let secrets_dir = file.parent().unwrap().join("secrets");
+                        crate::sys::fs::ensure_private_dir(&secrets_dir).unwrap();
+                        let paths = keys.map(|(key, _)| secrets_dir.join(KEY_FILES[key].1));
+                        for (path, (key, state)) in paths.iter().zip(keys) {
+                            crate::sys::fs::create_atomic(path, &state.bytes(key)).unwrap();
+                        }
+                        let [(first, _), (second, kept)] = keys;
+                        for (given, other, on) in [
+                            (first, kept.bytes(second), kept == OnDisk::Valid),
+                            (second, key_text(second).into_bytes(), true),
+                        ] {
+                            let (saved, reloaded) = save_once(&file, &key_request(&[given])).await;
+                            saved.unwrap();
+                            assert!(reloaded, "{case}");
+                            let now = paths.clone().map(|path| std::fs::read(path).unwrap());
+                            assert_eq!(now, [key_text(first).into_bytes(), other], "{case}");
+                            let loaded = crate::config::load(&file).unwrap();
+                            assert_eq!(loaded.phone.settings.enabled, on, "{case}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Two key paths that name one file: `field`'s setting names `other`'s default file.
+    #[derive(Clone, Copy, Debug)]
+    struct SharedFileCase {
+        provider: Carrier,
+        field: usize,
+        other: usize,
+        /// The setting reaches the file through a `..`.
+        dotted: bool,
+        /// What the file holds, and for which key; `None` when it is not there yet.
+        holds: Option<(OnDisk, usize)>,
+    }
+
+    /// Windows refuses every private path with a `..` before it compares them.
+    const SPELLINGS: &[bool] = if cfg!(windows) {
+        &[false]
+    } else {
+        &[false, true]
+    };
+
+    fn shared_file_cases() -> Vec<SharedFileCase> {
+        let mut cases = Vec::new();
+        for provider in [Carrier::Twilio, Carrier::KoreaAiTel] {
+            for (field, other) in [(0, 1), (0, 2), (1, 0), (1, 2), (2, 0), (2, 1)] {
+                for &dotted in SPELLINGS {
+                    for holds in [
+                        None,
+                        Some((OnDisk::Valid, field)),
+                        Some((OnDisk::Valid, other)),
+                        Some((OnDisk::Empty, field)),
+                        Some((OnDisk::Damaged, field)),
+                        Some((OnDisk::WrongText, field)),
+                        Some((OnDisk::SpacedKey, field)),
+                    ] {
+                        cases.push(SharedFileCase {
+                            provider,
+                            field,
+                            other,
+                            dotted,
+                            holds,
+                        });
+                    }
+                }
+            }
+        }
+        cases
+    }
+
+    /// The case's config file and the file both keys name.
+    fn seed_shared_file_case(
+        root: &std::path::Path,
+        index: usize,
+        c: SharedFileCase,
+    ) -> (PathBuf, PathBuf) {
+        let folder = root.join(format!("case-{index}"));
+        let secrets_dir = folder.join("secrets");
+        let name = KEY_FILES[c.other].1;
+        let shared = secrets_dir.join(name);
+        let named = if c.dotted {
+            secrets_dir.join("..").join("secrets").join(name)
+        } else {
+            shared.clone()
+        };
+        let text = format!(
+            "{}{} = {}\n",
+            phone_text(c.provider, false),
+            KEY_FILES[c.field].0,
+            crate::config::file::toml_string(&named.to_string_lossy())
+        );
+        let file = write_case_config(root, &format!("case-{index}"), Some(&text));
+        if let Some((state, key)) = c.holds {
+            crate::sys::fs::ensure_private_dir(&secrets_dir).unwrap();
+            crate::sys::fs::create_atomic(&shared, &state.bytes(key)).unwrap();
+        }
+        (file, shared)
+    }
+
+    async fn assert_shared_save_refused(
+        file: &std::path::Path,
+        shared: &std::path::Path,
+        req: &Value,
+    ) {
+        let bytes = || [file, shared].map(|path| std::fs::read(path).ok());
+        let secrets_dir = file.parent().unwrap().join("secrets");
+        let before = (bytes(), secrets_dir.exists());
+        let (saved, reloaded) = save_once(file, req).await;
+        let err = saved.unwrap_err();
+        assert!(err.contains("more than one phone file"), "{err}");
+        assert_no_secret_leak(&err);
+        assert!(!reloaded, "reload must not run after a refused save");
+        assert_eq!((bytes(), secrets_dir.exists()), before);
+    }
+
+    /// The key whose file nobody shares still saves, beside the shared file as it was.
+    async fn check_unshared_key_saves(
+        file: &std::path::Path,
+        shared: &std::path::Path,
+        c: SharedFileCase,
+    ) {
+        let kept = std::fs::read(shared).ok();
+        let third = 3 - c.field - c.other;
+        let (saved, reloaded) = save_once(file, &key_request(&[third])).await;
+        saved.unwrap();
+        assert!(reloaded, "{c:?}");
+        assert_eq!(std::fs::read(shared).ok(), kept, "{c:?}");
+        let third_path = file.parent().unwrap().join("secrets");
+        let third_path = third_path.join(KEY_FILES[third].1);
+        assert_eq!(
+            std::fs::read_to_string(third_path).unwrap(),
+            key_text(third)
+        );
+        let valid = |key: usize| key == third || c.holds == Some((OnDisk::Valid, key));
+        let loaded = crate::config::load(file).unwrap();
+        assert_eq!(
+            loaded.phone.settings.enabled,
+            valid(carrier_key(c.provider)) && valid(OPENAI),
+            "{c:?}"
+        );
+    }
+
+    /// Whichever of the two keys comes, alone or with the other, chosen carrier or not, nothing is
+    /// written to a file another key's path names, nor to the config.
+    #[tokio::test]
+    async fn phone_setup_never_writes_a_key_over_another_keys_file_or_the_config() {
+        let root = crate::sys::fs::tests::scratch("phone-setup-shared-file");
+        let cases: Vec<(SharedFileCase, PathBuf, PathBuf)> = shared_file_cases()
+            .into_iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let (file, shared) = seed_shared_file_case(&root, i, c);
+                (c, file, shared)
+            })
+            .collect();
+        assert_eq!(cases.len(), 84 * SPELLINGS.len());
+        for reverse in [false, true] {
+            for (c, file, shared) in ordered(&cases, reverse) {
+                let requests = [vec![c.field], vec![c.other], vec![c.field, c.other]];
+                for keys in ordered(&requests, reverse) {
+                    assert_shared_save_refused(file, shared, &key_request(keys)).await;
+                }
+                // A setup that gives no key changes nothing and does not take one file for both.
+                let before = [file, shared].map(|path| std::fs::read(path).ok());
+                let (saved, reloaded) = save_once(file, &json!({})).await;
+                saved.unwrap();
+                assert!(reloaded, "{c:?}");
+                let after = [file, shared].map(|path| std::fs::read(path).ok());
+                assert_eq!(after, before, "{c:?}");
+            }
+        }
+        for (c, file, shared) in &cases {
+            check_unshared_key_saves(file, shared, *c).await;
+        }
+
+        for (key, (field, _)) in KEY_FILES.iter().enumerate() {
+            for &dotted in SPELLINGS {
+                let file = write_case_config(&root, &format!("config-{key}-{dotted}"), None);
+                let named = if dotted {
+                    file.parent().unwrap().join("secrets/../config.toml")
+                } else {
+                    file.clone()
+                };
+                let named = crate::config::file::toml_string(&named.to_string_lossy());
+                let text = format!("[phone]\n{field} = {named}\n");
+                crate::sys::fs::create_atomic(&file, text.as_bytes()).unwrap();
+                assert_shared_save_refused(&file, &file, &key_request(&[key])).await;
+            }
+        }
+    }
+
+    async fn assert_partial_secret_failures(dir: &std::path::Path) {
+        let req = json!({
+            "account_sid": FAKE_SID,
+            "auth_token": FAKE_TOKEN,
+            "account_id": FAKE_KAT_ID,
+            "api_key": FAKE_KAT_KEY,
+            "openai_key": FAKE_OPENAI,
+            "zone": "Asia/Seoul",
+        });
+        let initial = "phone = { zone = 'UTC' }\n";
+        let twilio_text = twilio::Credentials::new(FAKE_SID, Some(FAKE_TOKEN), None)
+            .unwrap()
+            .file_text();
+        for (tag, same_first, fail_first, expected_prefix) in [
+            ("fail-first", false, true, None),
+            (
+                "fail-second",
+                false,
+                false,
+                Some("saved before failure: Twilio key;"),
+            ),
+            ("unchanged-first", true, false, None),
+        ] {
+            let file = write_case_config(dir, tag, Some(initial));
+            let secrets_dir = file.parent().unwrap().join("secrets");
+            crate::sys::fs::ensure_private_dir(&secrets_dir).unwrap();
+            if same_first {
+                let path = secrets_dir.join("twilio");
+                crate::sys::fs::create_atomic(&path, twilio_text.as_bytes()).unwrap();
+            }
+            let plan = plan_setup(&file, &req).unwrap();
+            let target = if fail_first { "twilio" } else { "koreaaitel" };
+            let raced = secrets_dir.join(target);
+            crate::sys::fs::write_atomic(&raced, b"other-edit\n").unwrap();
+
+            let mut reloaded = false;
+            let err = commit_setup(&file, &plan, || {
+                reloaded = true;
+                async { Ok(0) }
+            })
+            .await
+            .unwrap_err();
+            assert!(!reloaded, "reload must not run after a write failure");
+            assert_no_secret_leak(&err);
+            assert!(err.contains("changed meanwhile"), "{err}");
+            assert!(!err.contains("reload failed"), "{err}");
+            if let Some(prefix) = expected_prefix {
+                assert!(err.starts_with(prefix), "{err}");
+                assert!(!err.contains("한국AI통신 key"), "{err}");
+                assert!(!err.contains("OpenAI key"), "{err}");
+                assert!(!err.contains("zone"), "{err}");
+            } else {
+                assert!(!err.contains("saved before failure"), "{err}");
+            }
+            assert!(!secrets_dir.join("phone-key").exists());
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), initial);
+        }
+    }
+
+    async fn assert_config_race_and_reload_failures(dir: &std::path::Path) {
+        let race_file = write_case_config(dir, "config-race", Some("[ phone ]\nzone = \"UTC\"\n"));
+        let race_req = json!({"openai_key": FAKE_OPENAI, "zone": "Asia/Seoul"});
+        let race_plan = plan_setup(&race_file, &race_req).unwrap();
+        let theirs = "[ phone ]\nzone = \"Europe/London\"\n";
+        crate::sys::fs::write_atomic(&race_file, theirs.as_bytes()).unwrap();
+        let mut reloaded = false;
+        let race_err = commit_setup(&race_file, &race_plan, || {
+            reloaded = true;
+            async { Ok(0) }
+        })
+        .await
+        .unwrap_err();
+        assert!(!reloaded);
+        assert_no_secret_leak(&race_err);
+        assert!(
+            race_err.starts_with("saved before failure: OpenAI key;")
+                && race_err.contains("changed meanwhile")
+                && !race_err.contains("reload failed"),
+            "{race_err}"
+        );
+        assert_eq!(std::fs::read_to_string(&race_file).unwrap(), theirs);
+
+        let reload_cases = [
+            (
+                "config-and-key",
+                json!({"openai_key": FAKE_OPENAI, "zone": "Asia/Seoul"}),
+                "saved: OpenAI key, zone; reload failed:",
+                FAKE_OPENAI,
+            ),
+            (
+                "key-only",
+                json!({"account_id": FAKE_KAT_ID, "api_key": FAKE_KAT_KEY}),
+                "saved: 한국AI통신 key (config unchanged); reload failed:",
+                FAKE_KAT_KEY,
+            ),
+        ];
+        for reverse in [false, true] {
+            for (name, req, prefix, secret_in_err) in ordered(&reload_cases, reverse) {
+                let (name, prefix, secret_in_err) = (*name, *prefix, *secret_in_err);
+                let tag = format!("reload-{reverse}-{name}");
+                let file = write_case_config(dir, &tag, Some("phone.zone = \"UTC\"\n"));
+                let plan = plan_setup(&file, req).unwrap();
+                let err = commit_setup(&file, &plan, || async move {
+                    Err(format!("migration broken near {secret_in_err}"))
+                })
+                .await
+                .unwrap_err();
+                assert_no_secret_leak(&err);
+                assert!(err.starts_with(prefix), "got {err}, expected {prefix}");
+                assert!(!err.contains("saved before failure"), "{err}");
+
+                let retry_plan = plan_setup(&file, req).unwrap();
+                let retry_err =
+                    commit_setup(&file, &retry_plan, || async { Err("still broken".into()) })
+                        .await
+                        .unwrap_err();
+                assert_eq!(retry_err, "reload failed: still broken");
+
+                let pass_plan = plan_setup(&file, req).unwrap();
+                commit_setup(&file, &pass_plan, || async { Ok(0) })
+                    .await
+                    .unwrap();
+                let final_text = std::fs::read_to_string(&file).unwrap();
+                assert_eq!(final_text.matches("zone").count(), 1, "{final_text}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn phone_setup_reports_partial_writes_and_reload_failures_safely() {
+        let dir = crate::sys::fs::tests::scratch("phone-setup-partial");
+        assert_partial_secret_failures(&dir).await;
+        assert_config_race_and_reload_failures(&dir).await;
+    }
+
+    const TURN_CONFIG: &str = "[phone]\nprovider = \"twilio\"\nto = \"+15555550100\"\n\
+                               from = \"+15555550111\"\ncall_hours = [\"daily 09:00-18:00\"]\n";
+
+    /// The config, Twilio key file and `OpenAI` key file a setup case left.
+    fn turn_files(file: &std::path::Path) -> [Option<String>; 3] {
+        let secrets = file.parent().unwrap().join("secrets");
+        [
+            file.to_path_buf(),
+            secrets.join("twilio"),
+            secrets.join("phone-key"),
+        ]
+        .map(|path| std::fs::read_to_string(path).ok())
+    }
+
+    /// Runs `first` until it waits in its reload, then polls `second`, which must neither finish
+    /// nor change a file before `first`'s reload returns `reload`.
+    async fn setup_turns(
+        file: &std::path::Path,
+        first: &Value,
+        reload: Result<usize, String>,
+        second: &Value,
+    ) -> [Result<(), String>; 2] {
+        use futures_util::FutureExt as _;
+
+        let turn = tokio::sync::Mutex::new(());
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        let holding = save_setup(&turn, file, first, || async move {
+            held.await.unwrap();
+            reload
+        });
+        let waiting = save_setup(&turn, file, second, || async { Ok(0) });
+        tokio::pin!(holding, waiting);
+        assert!(holding.as_mut().now_or_never().is_none());
+        let during = turn_files(file);
+        assert!(
+            waiting.as_mut().now_or_never().is_none(),
+            "a second setup ran inside the first one's turn"
+        );
+        assert_eq!(turn_files(file), during);
+        release.send(()).unwrap();
+        let (first, second) = tokio::join!(holding, waiting);
+        [first.map(drop), second.map(drop)]
+    }
+
+    #[tokio::test]
+    async fn concurrent_setups_of_each_key_take_turns_and_turn_phone_on() {
+        let dir = crate::sys::fs::tests::scratch("phone-setup-turns");
+        let key_texts = [
+            twilio::Credentials::new(FAKE_SID, Some(FAKE_TOKEN), None)
+                .unwrap()
+                .file_text(),
+            format!("{FAKE_OPENAI}\n"),
+        ];
+        let keys = [
+            json!({"account_sid": FAKE_SID, "auth_token": FAKE_TOKEN}),
+            json!({"openai_key": FAKE_OPENAI}),
+        ];
+        let check = |file: &std::path::Path, saved: [bool; 2], on: bool| {
+            let [config, twilio_file, openai_file] = turn_files(file);
+            let config = config.unwrap();
+            assert_eq!(
+                twilio_file.as_ref() == Some(&key_texts[0]),
+                saved[0],
+                "{config}"
+            );
+            assert_eq!(
+                openai_file.as_ref() == Some(&key_texts[1]),
+                saved[1],
+                "{config}"
+            );
+            let parsed = crate::config::parse(&config).unwrap();
+            assert_eq!(parsed.phone.settings.enabled, on, "{config}");
+        };
+        let retry = |file: PathBuf, input: Value| async move {
+            let turn = tokio::sync::Mutex::new(());
+            save_setup(&turn, &file, &input, || async { Ok(0) })
+                .await
+                .map(drop)
+        };
+        for reverse in [false, true] {
+            let (a, b) = if reverse { (1, 0) } else { (0, 1) };
+            let mut only_a = [false; 2];
+            only_a[a] = true;
+
+            let file = write_case_config(&dir, &format!("both-{reverse}"), Some(TURN_CONFIG));
+            let [first, second] = setup_turns(&file, &keys[a], Ok(0), &keys[b]).await;
+            first.unwrap();
+            second.unwrap();
+            check(&file, [true; 2], true);
+
+            // An explicit off in the later setup still wins once both keys are there.
+            let file = write_case_config(&dir, &format!("off-{reverse}"), Some(TURN_CONFIG));
+            let mut off = keys[b].clone();
+            off["enabled"] = json!(false);
+            let [first, second] = setup_turns(&file, &keys[a], Ok(0), &off).await;
+            first.unwrap();
+            second.unwrap();
+            check(&file, [true; 2], false);
+
+            // A refused later setup writes nothing; its retry completes the pair.
+            let file = write_case_config(&dir, &format!("refused-{reverse}"), Some(TURN_CONFIG));
+            let mut bad = keys[b].clone();
+            bad["zone"] = json!("Mars/Olympus");
+            let [first, second] = setup_turns(&file, &keys[a], Ok(0), &bad).await;
+            first.unwrap();
+            assert_no_secret_leak(&second.unwrap_err());
+            check(&file, only_a, false);
+            retry(file.clone(), keys[b].clone()).await.unwrap();
+            check(&file, [true; 2], true);
+
+            // A failed reload ends the first turn; the next setup still sees its saved key.
+            let file = write_case_config(&dir, &format!("reload-{reverse}"), Some(TURN_CONFIG));
+            let [first, second] =
+                setup_turns(&file, &keys[a], Err("reload broken".into()), &keys[b]).await;
+            let err = first.unwrap_err();
+            assert!(err.ends_with("reload failed: reload broken"), "{err}");
+            second.unwrap();
+            check(&file, [true; 2], true);
+            retry(file.clone(), keys[a].clone()).await.unwrap();
+            check(&file, [true; 2], true);
+        }
+    }
+
+    /// Where an injected publish failure leaves the file it was writing.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum WriteFault {
+        /// A check refused the write.
+        Refused,
+        /// The write failed before its rename or link.
+        BeforeReplace,
+        /// The rename or link landed, then the directory sync or read-back failed.
+        AfterReplace,
+        /// Another writer's edit is in the file.
+        OtherEdit,
+        /// The file no longer reads under its bound.
+        Unreadable,
+    }
+
+    const OTHER_EDIT: &str = "phone = { zone = 'Europe/London' }\n";
+
+    /// Setup's files in write order: file name, reported label and a secret the error names.
+    const SETUP_FILES: [(&str, &str, &str); 4] = [
+        ("twilio", "Twilio key", FAKE_TOKEN),
+        ("koreaaitel", "한국AI통신 key", FAKE_KAT_KEY),
+        ("phone-key", "OpenAI key", FAKE_OPENAI),
+        ("config.toml", "zone", FAKE_TOKEN),
+    ];
+
+    fn inject_fault(
+        fault: WriteFault,
+        path: &std::path::Path,
+        bytes: &[u8],
+        secret: &str,
+    ) -> Result<(), PublishError> {
+        let error = format!("{}: injected failure near {secret}", path.display());
+        let left = match fault {
+            WriteFault::Refused => return Err(PublishError::Refused(error)),
+            WriteFault::BeforeReplace => None,
+            WriteFault::AfterReplace => Some(bytes.to_vec()),
+            WriteFault::OtherEdit => Some(OTHER_EDIT.as_bytes().to_vec()),
+            WriteFault::Unreadable => Some(vec![b'#'; 1024 * 1024 + 1]),
+        };
+        if let Some(left) = left {
+            if path.exists() {
+                crate::sys::fs::write_atomic(path, &left).unwrap();
+            } else {
+                crate::sys::fs::create_atomic(path, &left).unwrap();
+            }
+        }
+        Err(PublishError::Unconfirmed(error))
+    }
+
+    async fn check_write_fault(dir: &std::path::Path, case: &str, fault: WriteFault, at: usize) {
+        let req = json!({
+            "account_sid": FAKE_SID,
+            "auth_token": FAKE_TOKEN,
+            "account_id": FAKE_KAT_ID,
+            "api_key": FAKE_KAT_KEY,
+            "openai_key": FAKE_OPENAI,
+            "zone": "Asia/Seoul",
+        });
+        let initial = "phone = { zone = 'UTC' }\n";
+        let file = write_case_config(dir, case, Some(initial));
+        let secrets_dir = file.parent().unwrap().join("secrets");
+        crate::sys::fs::ensure_private_dir(&secrets_dir).unwrap();
+        let path_of = |name: &str| {
+            if name == "config.toml" {
+                file.clone()
+            } else {
+                secrets_dir.join(name)
+            }
+        };
+        let (name, label, secret) = SETUP_FILES[at];
+        let target = path_of(name);
+        let plan = plan_setup(&file, &req).unwrap();
+        let mut changed = Vec::new();
+        let publish = |path: &std::path::Path, before: &Snapshot, bytes: &[u8]| {
+            if path == target {
+                inject_fault(fault, path, bytes, secret)
+            } else {
+                crate::config::file::publish_reporting(path, before, bytes)
+            }
+        };
+        let err = apply_setup(&file, &plan, publish, &mut changed).unwrap_err();
+        assert_no_secret_leak(&err);
+
+        let mut saved: Vec<&str> = SETUP_FILES[..at].iter().map(|f| f.1).collect();
+        if fault == WriteFault::AfterReplace {
+            saved.push(label);
+        }
+        assert_eq!(changed, saved, "{case}: {err}");
+        let mut expected = String::new();
+        if !saved.is_empty() {
+            expected = format!("saved before failure: {}; ", saved.join(", "));
+        }
+        if matches!(fault, WriteFault::OtherEdit | WriteFault::Unreadable) {
+            expected = format!("{expected}unconfirmed: {label}; ");
+        }
+        let rest = err
+            .strip_prefix(&expected)
+            .unwrap_or_else(|| panic!("{case}: {err}"));
+        assert!(rest.contains("injected failure near"), "{case}: {err}");
+        assert!(!rest.contains("saved before failure"), "{case}: {err}");
+        assert!(!rest.contains("unconfirmed"), "{case}: {err}");
+        let target_kept = matches!(fault, WriteFault::Refused | WriteFault::BeforeReplace);
+        for &(later, ..) in &SETUP_FILES[at..] {
+            if later == name && !target_kept {
+                continue;
+            }
+            if later == "config.toml" {
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), initial, "{case}");
+            } else {
+                assert!(!path_of(later).exists(), "{case}: {later}");
+            }
+        }
+
+        // Once the owner repairs an unreadable file, the same request converges.
+        if fault == WriteFault::Unreadable {
+            crate::sys::fs::write_atomic(&target, OTHER_EDIT.as_bytes()).unwrap();
+        }
+        for _ in 0..2 {
+            let retry = plan_setup(&file, &req).unwrap();
+            commit_setup(&file, &retry, || async { Ok(0) })
+                .await
+                .unwrap();
+        }
+        let twilio = twilio::Credentials::new(FAKE_SID, Some(FAKE_TOKEN), None).unwrap();
+        let kat = koreaaitel::Credentials::new(FAKE_KAT_ID, FAKE_KAT_KEY).unwrap();
+        let read = |name: &str| std::fs::read_to_string(path_of(name)).unwrap();
+        assert_eq!(read("twilio"), twilio.file_text(), "{case}");
+        assert_eq!(read("koreaaitel"), kat.file_text(), "{case}");
+        assert_eq!(read("phone-key"), format!("{FAKE_OPENAI}\n"), "{case}");
+        let text = read("config.toml");
+        let parsed = crate::config::parse(&text).unwrap();
+        assert_eq!(
+            parsed.phone.settings.zone.as_deref(),
+            Some("Asia/Seoul"),
+            "{text}"
+        );
+        assert_eq!(text.matches("zone").count(), 1, "{text}");
+    }
+
+    #[tokio::test]
+    async fn phone_setup_names_what_a_failed_write_left_in_each_file() {
+        let dir = crate::sys::fs::tests::scratch("phone-setup-fault");
+        let faults = [
+            WriteFault::Refused,
+            WriteFault::BeforeReplace,
+            WriteFault::AfterReplace,
+            WriteFault::OtherEdit,
+            WriteFault::Unreadable,
+        ];
+        for reverse in [false, true] {
+            for (step, &fault) in ordered(&faults, reverse).into_iter().enumerate() {
+                for at in 0..SETUP_FILES.len() {
+                    let case = format!("fault-{reverse}-{step}-{at}");
+                    check_write_fault(&dir, &case, fault, at).await;
+                }
+            }
+        }
     }
 }

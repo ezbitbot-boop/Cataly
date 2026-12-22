@@ -56,7 +56,7 @@ pub(crate) enum StoreError {
     TooNew {
         found: i64,
         known: i64,
-        backup: PathBuf,
+        backup: Option<PathBuf>,
     },
 }
 
@@ -82,12 +82,21 @@ impl fmt::Display for StoreError {
             Self::TooNew {
                 found,
                 known,
-                backup,
+                backup: Some(backup),
             } => write!(
                 f,
                 "store schema v{found} needs a newer cataly (this one knows v{known}); install the newer \
                  version or restore {}",
                 backup.display()
+            ),
+            Self::TooNew {
+                found,
+                known,
+                backup: None,
+            } => write!(
+                f,
+                "store schema v{found} needs a newer cataly (this one knows v{known}); install the newer \
+                 version; no verified compatible backup was found to restore"
             ),
         }
     }

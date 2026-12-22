@@ -42,6 +42,15 @@ impl Snapshot {
             .as_deref()
             .map_or_else(|| "none".to_string(), sha256_hex)
     }
+
+    pub(crate) fn check_size(&self, path: &Path, bytes: &[u8]) -> Result<(), String> {
+        check_size(path, bytes, self.limit)
+    }
+
+    /// The same file as it is now, read under the same bound.
+    pub(crate) fn reread(&self, path: &Path) -> Result<Self, String> {
+        snapshot_bounded(path, self.limit)
+    }
 }
 
 fn size_error(path: &Path, limit: u64) -> String {
@@ -399,29 +408,63 @@ pub(crate) fn edit(
     Ok(text)
 }
 
+/// How far a failed [`publish_reporting`] got.
+#[derive(Debug)]
+pub(crate) enum PublishError {
+    /// A check failed before the write: nothing of this publish reached the file.
+    Refused(String),
+    /// The atomic write began: its rename or link may already have replaced the file.
+    Unconfirmed(String),
+}
+
+impl PublishError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Refused(e) | Self::Unconfirmed(e) => e,
+        }
+    }
+}
+
 /// Re-checks the snapshot, writes atomically (never overwriting a file that appeared meanwhile), and
 /// reads the result back.
 pub(crate) fn publish(path: &Path, before: &Snapshot, bytes: &[u8]) -> Result<(), String> {
-    check_size(path, bytes, before.limit)?;
+    publish_reporting(path, before, bytes).map_err(PublishError::into_message)
+}
+
+/// [`publish`], telling a refusal before the write from a failure once it began.
+pub(crate) fn publish_reporting(
+    path: &Path,
+    before: &Snapshot,
+    bytes: &[u8],
+) -> Result<(), PublishError> {
+    check_size(path, bytes, before.limit).map_err(PublishError::Refused)?;
     if let Some(dir) = path.parent() {
-        crate::sys::fs::ensure_private_dir(dir).map_err(|e| e.to_string())?;
+        crate::sys::fs::ensure_private_dir(dir)
+            .map_err(|e| PublishError::Refused(e.to_string()))?;
     }
-    publish_in_place(path, before, bytes)
+    write_checked(path, before, bytes)
 }
 
 /// [`publish`] without requiring or creating an owner-only parent directory.
 pub(crate) fn publish_in_place(path: &Path, before: &Snapshot, bytes: &[u8]) -> Result<(), String> {
-    check_size(path, bytes, before.limit)?;
-    check_unchanged(path, before)?;
+    write_checked(path, before, bytes).map_err(PublishError::into_message)
+}
+
+fn write_checked(path: &Path, before: &Snapshot, bytes: &[u8]) -> Result<(), PublishError> {
+    check_size(path, bytes, before.limit).map_err(PublishError::Refused)?;
+    check_unchanged(path, before).map_err(PublishError::Refused)?;
     let written = if before.bytes.is_some() {
         write_atomic(path, bytes)
     } else {
         create_atomic(path, bytes)
     };
-    written.map_err(|e| e.to_string())?;
+    written.map_err(|e| PublishError::Unconfirmed(e.to_string()))?;
     match read_private(path, before.limit) {
         Ok(Some(back)) if back == bytes => Ok(()),
-        _ => Err(format!("{} did not read back as written", path.display())),
+        _ => Err(PublishError::Unconfirmed(format!(
+            "{} did not read back as written",
+            path.display()
+        ))),
     }
 }
 
@@ -543,6 +586,28 @@ pub(crate) fn set_voice_setting(text: &str, key: &str, rendered: &str) -> Result
         return set_voice_setting(&remove_voice_setting(text, key)?, key, rendered);
     }
     source::set_table_setting(text, settings, voice.span(), key, rendered, "enabled")
+}
+
+/// Sets a `[phone]` key without changing the spelling of its table or keys.
+pub(crate) fn set_phone_setting(text: &str, key: &str, rendered: &str) -> Result<String, String> {
+    let document = source::document(text)?;
+    let Some(phone) = document.get_ref().get("phone") else {
+        return Ok(append_setting(text, "phone", key, rendered));
+    };
+    let settings = phone
+        .get_ref()
+        .as_table()
+        .ok_or("[phone] must be a table")?;
+    if let Some(value) = settings.get(key)
+        && value.get_ref().as_table().is_some()
+        && !text
+            .get(value.span())
+            .ok_or("invalid phone setting span")?
+            .starts_with('{')
+    {
+        return Err(format!("phone.{key} must not be a table"));
+    }
+    source::set_table_setting(text, settings, phone.span(), key, rendered, "enabled")
 }
 
 #[cfg(test)]
@@ -865,5 +930,127 @@ mod tests {
                 .contains("changed meanwhile")
         );
         assert_eq!(read_private(&path, FILE_MAX).unwrap().unwrap(), b"[hub]\n");
+    }
+
+    fn ordered<T: Copy>(items: &[T], reverse: bool) -> Vec<T> {
+        if reverse {
+            items.iter().copied().rev().collect()
+        } else {
+            items.to_vec()
+        }
+    }
+
+    fn check_phone_table_form(
+        (before, marker, comment, canonical_header): (&str, &str, Option<&str>, bool),
+        edits: &[(&str, &str)],
+    ) {
+        let apply = |start: &str| {
+            let mut text = start.to_owned();
+            for &(key, rendered) in edits {
+                text = set_phone_setting(&text, key, rendered).unwrap();
+            }
+            text
+        };
+        let out = apply(before);
+        let parsed = config::parse(&out).unwrap();
+        assert_eq!(
+            parsed.phone.settings.zone.as_deref(),
+            Some("Asia/Seoul"),
+            "{out}"
+        );
+        assert_eq!(
+            parsed.phone.settings.to.as_deref(),
+            Some("+15555550100"),
+            "{out}"
+        );
+        assert!(!parsed.phone.settings.enabled, "{out}");
+        if before.contains("log_level = \"warn\"") {
+            assert_eq!(parsed.hub.log_level, config::Level::Warn, "{out}");
+        }
+        assert!(out.contains(marker), "missing {marker:?} in {out}");
+        if let Some(comment) = comment {
+            assert!(out.contains(comment), "missing {comment:?} in {out}");
+        }
+        if !canonical_header {
+            assert!(
+                !out.contains("[phone]"),
+                "appended duplicate [phone]: {out}"
+            );
+        }
+        assert_eq!(apply(&out), out, "retry duplicated or shifted settings");
+    }
+
+    #[test]
+    fn phone_settings_preserve_all_toml_table_spellings_and_comments() {
+        let cases = [
+            (
+                "[phone] # header\nzone = \"UTC\" # keep\n",
+                "[phone] # header",
+                Some("# keep"),
+                true,
+            ),
+            (
+                "[ phone ] # header\nzone = \"UTC\" # keep\n",
+                "[ phone ] # header",
+                Some("# keep"),
+                false,
+            ),
+            (
+                "[\"phone\"] # header\r\n'zone' = 'UTC' # keep\r\n",
+                "[\"phone\"] # header",
+                Some("# keep"),
+                false,
+            ),
+            (
+                "phone.zone = \"UTC\" # keep\n[hub]\nlog_level = \"warn\"\n",
+                "phone.",
+                Some("# keep"),
+                false,
+            ),
+            (
+                "'phone' . \"zone\" = 'UTC' # keep\r\n",
+                "'phone' . ",
+                Some("# keep"),
+                false,
+            ),
+            (
+                "phone = { zone = 'UTC' } # keep\n",
+                "phone = {",
+                Some("# keep"),
+                false,
+            ),
+            ("[ phone ] # header\n", "[ phone ] # header", None, false),
+            ("phone = {} # keep\n", "phone = {", Some("# keep"), false),
+            (
+                "[hub]\nlog_level = \"warn\" # keep\n",
+                "[phone]",
+                Some("# keep"),
+                true,
+            ),
+            ("", "[phone]", None, true),
+        ];
+        let edits = [
+            ("zone", "\"Asia/Seoul\""),
+            ("to", "\"+15555550100\""),
+            ("enabled", "false"),
+        ];
+        for reverse_cases in [false, true] {
+            for case in ordered(&cases, reverse_cases) {
+                for reverse_edits in [false, true] {
+                    let seq = ordered(&edits, reverse_edits);
+                    check_phone_table_form(case, &seq);
+                }
+            }
+        }
+        let invalid = [
+            "[phone\n",
+            "phone = 'bad'\n",
+            "[phone]\n[phone.zone]\nx = 1\n",
+        ];
+        for reverse in [false, true] {
+            for bad in ordered(&invalid, reverse) {
+                assert!(set_phone_setting(bad, "zone", "\"UTC\"").is_err(), "{bad}");
+            }
+        }
     }
 }
