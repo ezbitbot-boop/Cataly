@@ -1401,7 +1401,10 @@ Models if the process restarts or the selected conversation changes.
 
 Cataly's model changes three ways: Models changes it live and saves it to the configuration;
 `cataly chat model` changes it only in the running session; the owner's `model.set` saves it
-only for the next start. Saved changes use the section that already configures Cataly.
+only for the next start. `model.set` refuses a model missing from `omp models`, because Cataly
+could not start with it; for a new model, run `omp models refresh` first. When OMP's catalog
+cannot be read, the model is saved unchecked. Saved changes use the section that already
+configures Cataly.
 
 For a headless Cataly chat, Models and `cataly chat model` wait up to 15 seconds for a busy
 session to become idle. You can still interrupt the turn or answer a dialog. If OMP still

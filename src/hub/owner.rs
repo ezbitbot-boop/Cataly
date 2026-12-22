@@ -672,9 +672,21 @@ async fn voice_reply(hub: &Hub, input: &Value) -> Result<String, String> {
     call(hub, method::VOICE_REPLY, params).await
 }
 
-/// `model.set`: write the lead's model as `cataly setup` does, then reload the config.
+/// `model.set`: write the lead's model as `cataly setup` does, then reload the config. A model
+/// missing from OMP's catalog is refused before the write: OMP would exit at the next start, and
+/// Cataly would then be unable to answer the owner who has to correct it.
 async fn model(hub: &Hub, input: &Value) -> Result<String, String> {
-    crate::cli::setup::set_model(&hub.paths, p::MODEL.some(input)?)?;
+    let selector = p::MODEL.some(input)?;
+    let ctx = hub.jobs.ctx();
+    if let Ok(omp) = ctx.omp.session_path(&ctx.config().omp.path)
+        && crate::omp::usage::unlisted(&crate::omp::usage::chat_models(&omp).await, selector)
+    {
+        return Err(format!(
+            "OMP does not list the model {selector}, so Cataly could not start with it. Nothing \
+             was changed. If the model is new, run `omp models refresh` and try again."
+        ));
+    }
+    crate::cli::setup::set_model(&hub.paths, selector)?;
     call(hub, method::CONFIG_RELOAD, json!({})).await?;
     Ok(
         "written to the config and reloaded. The new model applies next time Cataly starts \

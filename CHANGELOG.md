@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `model.set` now refuses a model that OMP does not list and leaves the configuration
+  unchanged. Previously the unknown model was saved, and after a chat restart Cataly
+  stopped before it was ready and could not answer.
+
 ## 0.2.32 (2026-12-21)
 
 - `cataly status` and `cataly health` now distinguish a connected Discord Gateway from
