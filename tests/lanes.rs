@@ -3947,6 +3947,60 @@ fn model_setting_requires_owner_authority_and_preserves_the_live_model() {
     hub.stop();
 }
 
+#[test]
+fn model_setting_rejects_an_unlisted_model_before_writing_the_config() {
+    let (fake, mut hub, _) = discord_lane_hub();
+    let path = hub.config_path();
+    let private = std::fs::Permissions::from_mode(0o700);
+    std::fs::set_permissions(path.parent().unwrap(), private).unwrap();
+    hub.fixture(
+        "omp",
+        "models.json",
+        Some(
+            r#"{"models":[
+                {"provider":"fake","id":"primary","kind":"chat"},
+                {"provider":"fake","id":"backup:high","kind":"chat"},
+                {"provider":"fake","id":"org/model"}
+            ]}"#,
+        ),
+    );
+    let (mut bridge, meta) = lead_bridge(&hub);
+    let mut request = |id: u64, model: &str| {
+        fake.say(FakeDiscord::message(CH, id, OWNER, &format!("set {model}")));
+        hub.until(WAIT, || handed(&hub, id).then_some(()));
+        lead_tool(
+            &mut bridge,
+            &meta["session"],
+            &format!("model-{id}"),
+            json!({"op":"model.set", "model":model, "message":format!("discord:{CH}/{id}")}),
+        )
+    };
+    let before = std::fs::read_to_string(&path).unwrap();
+    let base = 800_000_000_000_000_711;
+    // A literal ID ending in :high does not make its shorter spelling a listed model.
+    let (why, error) = request(base, "fake/backup");
+    assert!(
+        error && why.contains("does not list") && why.contains("fake/backup"),
+        "{why}"
+    );
+    let unchanged = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(unchanged, before);
+    let configured: toml::Value = toml::from_str(&unchanged).unwrap();
+    assert_eq!(configured["lead"]["model"].as_str(), Some("fake/primary"));
+
+    for (id, model) in [
+        (base + 1, "fake/backup:high"),
+        (base + 2, "fake/org/model:auto"),
+    ] {
+        let (saved, error) = request(id, model);
+        assert!(!error, "{saved}");
+        let configured: toml::Value =
+            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(configured["lead"]["model"].as_str(), Some(model));
+    }
+    hub.stop();
+}
+
 fn superkit_message_base() -> u64 {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
