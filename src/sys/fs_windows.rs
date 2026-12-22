@@ -4,7 +4,7 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Write};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -641,6 +641,34 @@ pub(crate) fn open_append_private(path: &Path) -> Result<File, FsError> {
     private_result(path, opened())
 }
 
+/// Overwrites an existing validated file in place, or creates a protected file with `bytes`.
+/// Unlike [`super::write_atomic`], this avoids `MoveFileExW` so an open handle to a log file
+/// does not cause `ERROR_ACCESS_DENIED`.
+pub(crate) fn overwrite_private(path: &Path, bytes: &[u8]) -> Result<(), FsError> {
+    let written = || {
+        let path = local_path(path)?;
+        let _parents = pin_directories(parent_path(&path)?, false)?;
+        let open = || file_options().read(true).write(true).open(&path);
+        let mut file = match open() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let canonical = canonical_leaf(&path)?;
+                match cigar_windows_ipc::create_owner_only_credential_file(&canonical) {
+                    Ok(created) => drop(created),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e),
+                }
+                open()?
+            }
+            result => result?,
+        };
+        check_file(&file)?;
+        file.set_len(0)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    };
+    private_result(path, written())
+}
+
 pub(super) fn publication_path(
     path: &Path,
     replace: bool,
@@ -917,4 +945,19 @@ pub(crate) mod tests {
         crate::sys::tree::make_writable_and_remove(&path).unwrap();
         assert!(!path.exists());
     }
+
+    #[test]
+    fn windows_overwrite_private_succeeds_while_handle_is_open() {
+        let root = scratch("win-overwrite-open");
+        let path = root.join("update.log");
+        overwrite_private(&path, b"first\n").unwrap();
+        let held = OpenOptions::new().append(true).open(&path).unwrap();
+        overwrite_private(&path, b"second\n").unwrap();
+        drop(held);
+        assert_eq!(
+            super::super::read_private(&path, 64).unwrap().unwrap(),
+            b"second\n"
+        );
+    }
 }
+

@@ -22,8 +22,9 @@ pub(crate) use windows::{
     canonical_private_directory, check_owner_handle, check_private_dir, check_private_handle,
     check_transcript_handle, claim_private_dir, create_private, create_private_dir,
     ensure_private_dir, lock_file, needs_private_dir, open_append_private, open_checked_private,
-    open_checked_sidecar, open_workspace_file, owner_sid, pin_private_storage, pin_workspace_dir,
-    set_owner_only, windows_no_reparse, windows_transcript_path, workspace_stream,
+    open_checked_sidecar, open_workspace_file, overwrite_private, owner_sid, pin_private_storage,
+    pin_workspace_dir, set_owner_only, windows_no_reparse, windows_transcript_path,
+    workspace_stream,
 };
 
 /// A file-system operation failed or found a file that is not safely the owner's.
@@ -306,6 +307,14 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), FsError> {
     publish(path, bytes, true)
 }
 
+/// Overwrites an owner-only file with `bytes`, creating it privately if missing. On Unix this
+/// replaces the file atomically; on Windows it truncates the checked file in place so an open
+/// handle to a log file does not block replacement with `ERROR_ACCESS_DENIED`.
+#[cfg(unix)]
+pub(crate) fn overwrite_private(path: &Path, bytes: &[u8]) -> Result<(), FsError> {
+    write_atomic(path, bytes)
+}
+
 /// Creates `path` atomically with `bytes` like [`write_atomic`], but fails when `path` exists.
 pub(crate) fn create_atomic(path: &Path, bytes: &[u8]) -> Result<(), FsError> {
     publish(path, bytes, false)
@@ -554,3 +563,4 @@ pub(crate) mod tests {
         );
     }
 }
+
