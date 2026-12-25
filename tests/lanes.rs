@@ -3753,6 +3753,71 @@ fn resets_do_not_overlap_or_retry_after_a_lost_result() {
     hub.stop();
 }
 
+/// An OMP that refuses an unnamed spend on an account whose resets clear different limits gets
+/// each kind listed; the lead names one, and the account still runs once per owner message.
+#[test]
+fn a_named_reset_kind_spends_its_account_once() {
+    let (fake, mut hub, _work) = discord_lane_hub();
+    let (mut b, meta) = lead_bridge(&hub);
+    let s = &meta["session"];
+    let said = owner_says(
+        &fake,
+        &hub,
+        800_000_000_000_000_501,
+        "use the full reset on Claude",
+    );
+    std::fs::write(data(&hub).join("version"), "19.8.13").unwrap();
+    let listing = json!({"accounts": [{
+        "provider": "anthropic", "credentialId": 2, "email": "owner@example.invalid",
+        "availableCount": 2, "redeemableCount": 1, "nextCreditId": "full-reset-2612",
+        "credits": [
+            {"id": "full-reset-2612", "status": "available", "usable": true,
+             "clears": ["anthropic:5h", "anthropic:7d"]},
+            {"id": "launch-2610-fable", "status": "available", "usable": true,
+             "clears": ["anthropic:7d:fable"]}
+        ]
+    }]});
+    std::fs::write(data(&hub).join("resets.json"), listing.to_string()).unwrap();
+    let reset = |target: Option<&str>| {
+        let mut op = json!({"op": "omp.reset", "message": said.own});
+        if let Some(target) = target {
+            op["reset"] = json!(target);
+        }
+        op
+    };
+    let (listed, err) = lead_tool(&mut b, s, "list", reset(None));
+    assert!(!err, "{listed}");
+    let row: Value = listed
+        .lines()
+        .find_map(|line| serde_json::from_str(line).ok())
+        .unwrap_or_else(|| panic!("no account in {listed}"));
+    assert_eq!(row["reset"], Value::Null, "{listed}");
+    let usable: Vec<_> = row["kinds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|kind| kind["usable"] == true)
+        .filter_map(|kind| kind["reset"].as_str())
+        .collect();
+    assert_eq!(usable, ["anthropic/2:full-reset-2612"], "{listed}");
+    let (why, err) = lead_tool(&mut b, s, "bad", reset(Some("anthropic/2:full reset")));
+    assert!(err && why.contains(":<kind>, not active"), "{why}");
+    let (spent, err) = lead_tool(&mut b, s, "full", reset(Some(usable[0])));
+    assert!(
+        !err && spent.contains("spent anthropic/2:full-reset-2612"),
+        "{spent}"
+    );
+    let other = reset(Some("claude/2:launch-2610-fable"));
+    let (why, err) = lead_tool(&mut b, s, "fable", other);
+    assert!(err && why.contains("once per owner message"), "{why}");
+    assert_eq!(
+        std::fs::read_to_string(data(&hub).join("resets")).unwrap(),
+        "usage reset --json\nusage reset anthropic/2:full-reset-2612\n"
+    );
+    drop(b);
+    hub.stop();
+}
+
 #[test]
 fn hub_restart_delivers_the_explicit_follow_up_to_its_original_request() {
     restart_follow_up_to_origin(Some("Read the isolated Work volume and report the result"));

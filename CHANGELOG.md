@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- A saved reset can be spent when an account holds resets that clear different limits. OMP
+  19.8.10 and later refuse to pick one, so the listing now shows each kind with its own value
+  (`anthropic/2:<kind>`), what it clears and whether it is usable, and `omp.reset` spends the named
+  kind. Each account still runs once per owner message, whichever kind is named.
 - Windows Setup and updates can install a new version while another process still has
   the checked installer files open for reading. This avoids an intermittent “Access is
   denied” error without requiring administrator privileges.

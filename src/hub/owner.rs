@@ -763,15 +763,30 @@ async fn worker_add(input: &Value) -> Result<String, String> {
     child(&argv).await
 }
 
+/// A saved reset the lead named: the account it is claimed under and OMP's spend argument.
+#[derive(Debug, PartialEq, Eq)]
+struct ResetTarget {
+    /// `<provider>/<credential id>`, canonical: one attempt per account per owner message.
+    account: String,
+    /// The account, or `<account>:<credit id>` when the listing named the kind to spend.
+    omp: String,
+}
+
 /// OMP accepts provider aliases and compares decimal IDs as JavaScript numbers. A moving
-/// selector like `active` cannot identify an account across retries.
-fn reset_target(raw: &str) -> Result<String, String> {
-    const INVALID: &str = "reset: use the listed <provider>/<numeric credential id>, not active";
-    let (provider, id) = raw.split_once('/').ok_or(INVALID)?;
+/// selector like `active` cannot identify an account across retries. A credit ID after the colon
+/// names one kind of saved reset; OMP compares it exactly, so its case is kept.
+fn reset_target(raw: &str) -> Result<ResetTarget, String> {
+    const INVALID: &str = "reset: use a listed reset value, <provider>/<numeric credential id> \
+                           or <provider>/<numeric credential id>:<kind>, not active";
+    let (provider, rest) = raw.split_once('/').ok_or(INVALID)?;
     let provider = match provider.trim().to_ascii_lowercase().as_str() {
         "codex" | "openai-codex" => "openai-codex",
         "claude" | "anthropic" => "anthropic",
         _ => return Err(INVALID.into()),
+    };
+    let (id, kind) = match rest.split_once(':') {
+        Some((id, kind)) => (id, Some(kind.trim())),
+        None => (rest, None),
     };
     let id = id.trim();
     if !id.bytes().all(|b| b.is_ascii_digit()) {
@@ -781,11 +796,18 @@ fn reset_target(raw: &str) -> Result<String, String> {
     if id > (1 << 53) - 1 {
         return Err(INVALID.into());
     }
-    Ok(format!("{provider}/{id}"))
+    let account = format!("{provider}/{id}");
+    let omp = match kind {
+        Some(kind) if crate::omp::usage::reset_kind(kind) => format!("{account}:{kind}"),
+        Some(_) => return Err(INVALID.into()),
+        None => account.clone(),
+    };
+    Ok(ResetTarget { account, omp })
 }
 
 /// The lead resolves the accounts the owner named. Claim each before starting OMP, even
-/// if its answer is later lost. Listing never claims a reset (DESIGN 9.2).
+/// if its answer is later lost. Listing never claims a reset (DESIGN 9.2). The claim is the
+/// account, whatever kind is named, so one message never spends two kinds of one account.
 async fn reset(hub: &Hub, word: &Word, input: &Value) -> Result<String, String> {
     let config = hub.config();
     let omp = crate::omp::resolve(&config.omp.path)
@@ -800,7 +822,7 @@ async fn reset(hub: &Hub, word: &Word, input: &Value) -> Result<String, String> 
     })?;
     let claim = LeadWrite::ResetOnce {
         owner: word.admission("omp.reset"),
-        target: target.clone(),
+        target: target.account,
     };
     if let LeadDone::Refused(why) = hub.store.lead(claim).await.map_err(|e| e.to_string())? {
         return Err(format!(
@@ -812,7 +834,7 @@ async fn reset(hub: &Hub, word: &Word, input: &Value) -> Result<String, String> 
         omp.display().to_string(),
         "usage".into(),
         "reset".into(),
-        target,
+        target.omp,
     ])
     .await
 }
@@ -1092,7 +1114,7 @@ mod tests {
         let claim = |w: &Word, raw| {
             store.lead(LeadWrite::ResetOnce {
                 owner: w.admission("omp.reset"),
-                target: reset_target(raw).unwrap(),
+                target: reset_target(raw).unwrap().account,
             })
         };
         // Before the upgrade, the message was spent but its account is unknown.
@@ -1117,6 +1139,19 @@ mod tests {
             claim(&new, "Anthropic/01").await.unwrap(),
             LeadDone::Refused(_)
         ));
+        // A named kind is claimed as its account: one message never spends two kinds of one.
+        assert!(matches!(
+            claim(&new, "anthropic/1:full-reset-2612").await.unwrap(),
+            LeadDone::Refused(_)
+        ));
+        assert_eq!(
+            claim(&new, "claude/3:full-reset-2612").await.unwrap(),
+            LeadDone::Done
+        );
+        assert!(matches!(
+            claim(&new, "anthropic/3:launch-2610-fable").await.unwrap(),
+            LeadDone::Refused(_)
+        ));
         assert_eq!(claim(&later, "codex/1").await.unwrap(), LeadDone::Done);
         later.admitted_ms = 0;
         assert!(matches!(
@@ -1134,17 +1169,55 @@ mod tests {
 
     #[test]
     fn resets_require_a_stable_listed_target() {
+        let long = format!("claude/2:{}", "a".repeat(129));
         for invalid in [
             "codex/active",
             "claude/ACTIVE",
+            "claude/active:full-reset-2612",
             "other/1",
+            "other/1:full-reset-2612",
             "codex/",
             "codex/+1",
             "codex/1/2",
             "codex/9007199254740992",
+            "claude/2:",
+            "claude/2: ",
+            "claude/:full-reset-2612",
+            "claude/2:full reset",
+            "claude/2:full-reset:2612",
+            "claude/2:full/reset",
+            "claude/2:$(true)",
+            "claude/2:é",
+            long.as_str(),
         ] {
             assert!(reset_target(invalid).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn a_reset_names_its_kind_but_is_claimed_as_its_account() {
+        let target = |raw: &str| reset_target(raw).unwrap();
+        assert_eq!(
+            target(" Claude / 02 : full-reset-2612 "),
+            ResetTarget {
+                account: "anthropic/2".into(),
+                omp: "anthropic/2:full-reset-2612".into(),
+            }
+        );
+        // OMP compares credit IDs exactly, so their case is kept.
+        assert_eq!(
+            target("codex/7:Credit_A.1").omp,
+            "openai-codex/7:Credit_A.1"
+        );
+        assert_eq!(
+            target("codex/7"),
+            ResetTarget {
+                account: "openai-codex/7".into(),
+                omp: "openai-codex/7".into(),
+            }
+        );
+        let longest = format!("claude/2:{}", "a".repeat(128));
+        assert_eq!(target(longest.as_str()).account, "anthropic/2");
     }
 
     #[tokio::test]

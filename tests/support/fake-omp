@@ -4,6 +4,7 @@
 #   omp --version            -> "omp/<omp-data/version>" (19.1.1 when the file is absent)
 #   omp usage --json         -> omp-data/usage.json; exit 1 when absent (usage unavailable)
 #   omp usage reset [target|--json] -> logged in omp-data/resets; "spent <target>" or a list
+#                               (omp-data/resets.json when present)
 #   with omp-data/reset-hold   a spend waits for its removal, then fails after recording the attempt
 #   omp session lease --json -> omp-data/lease.json, else {"held":[],"unknown":[]}
 #                               lease-once.json overrides lease.json for one read
@@ -730,7 +731,9 @@ models)
 usage)
     if [ "$2" = reset ]; then
         echo "$*" >> "$dir/resets"
-        if [ "$3" = --json ]; then
+        if [ "$3" = --json ] && [ -f "$dir/resets.json" ]; then
+            cat "$dir/resets.json"
+        elif [ "$3" = --json ]; then
             echo '{"accounts":[{"provider":"openai-codex","credentialId":2,"accountId":"team-id","availableCount":1,"redeemableCount":1},{"provider":"openai-codex","credentialId":1,"email":"PRO@example.invalid","availableCount":1,"redeemableCount":0,"unavailableReason":"limit not reached"}]}'
         elif [ -f "$dir/reset-hold" ]; then
             while [ -f "$dir/reset-hold" ]; do sleep 0.05; done

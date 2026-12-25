@@ -710,11 +710,16 @@ not establish a hard no-spend guarantee:
   An explicit CLI/API request with usable credentials need not consult those settings. The hub runs
   `omp usage reset` only for Cataly's `omp.reset`. The read-only `--json` listing pairs each
   credential ID with its configured `[ops.accounts]` name, saved balance and usable balance.
+  From OMP 19.8.10, which refuses an unnamed spend on an account whose saved resets clear
+  different limits, such an account lists each kind instead (`<provider>/<id>:<credit id>`, what it
+  clears, whether it is usable now) and has no reset value of its own; older OMP lists accounts only.
   The lead matches explicit choices, honors exclusions and asks only about ambiguous names.
   A lost response is not proof that nothing was spent: read the original result and check balances
   without repeating the spend. The hub admits one attempt per
-  canonical provider and numeric credential ID per message, one account at a time. Listing spends
-  nothing. Before starting OMP it records the target and the old message key together in `once_ids`.
+  canonical provider and numeric credential ID per message, one account at a time, whatever kind
+  is named. A kind is a credit ID of ASCII letters, digits, `.`, `_` and `-` passed to OMP
+  unchanged. Listing spends nothing. Before starting OMP it records the target and the old message
+  key together in `once_ids`.
   A companion marker distinguishes these writes from older spends with no known target. Those block
   every account, as does a rollback to a message-only reader. A failed attempt stays claimed.
   The bridge refuses recognizable submitted reset commands from every session as a non-overridable

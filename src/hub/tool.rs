@@ -103,7 +103,8 @@ const BEFORE_WORK_MODEL: &str = "Cataly's records and watches. op is one of: ans
     the hub takes the file and numbered edits from that reply, once), \
     worker.add (host, name?, host_key?, repo?, work?, tailscale?, message), omp.reset (message, reset?: \
     omit reset to list saved resets; for a spend explicitly requested by the owner use the same message \
-    and a listed provider/numeric ID. Respect exclusions, ask only about ambiguous names and spend \
+    and a listed reset value: provider/numeric ID, or provider/numeric ID:kind for an account listing \
+    kinds. Respect exclusions, ask only about ambiguous names and spend \
     sequentially, once per account per message. Use call.result for a missing reply, never repeat a spend). \
     Only the owner changes managed Superkit directly in chat with /superkit on or /superkit off. \
     secret.show (text, message: the owner's message asking to see it unmasked; it goes to him alone by direct \
